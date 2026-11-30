@@ -1,0 +1,61 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- House - smaller and positioned higher -->
+    <group
+        android:translateX="54"
+        android:translateY="48">
+
+        <!-- House roof - smaller, better proportioned -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M0,-18 L-24,4 L24,4 Z" />
+
+        <!-- House base - smaller, better proportioned -->
+        <path
+            android:fillColor="#FFFFFF"
+            android:pathData="M-20,4 L-20,26 L20,26 L20,4 Z" />
+    </group>
+
+    <!-- Microphone silhouette - separate group so it renders ON TOP of house (no clipping) -->
+    <group
+        android:translateX="54"
+        android:translateY="60">
+
+        <!-- Mic capsule -->
+        <path
+            android:fillColor="#0097A7"
+            android:pathData="M-5,-12 Q-8,-12 -8,-9 L-8,0 Q-8,3 -5,3 L5,3 Q8,3 8,0 L8,-9 Q8,-12 5,-12 Z" />
+
+        <!-- Mic stand arc -->
+        <path
+            android:fillColor="@android:color/transparent"
+            android:strokeWidth="2.5"
+            android:strokeColor="#0097A7"
+            android:pathData="M-10,2 Q-10,10 0,10 Q10,10 10,2" />
+
+        <!-- Mic stand pole -->
+        <path
+            android:fillColor="#0097A7"
+            android:pathData="M-1.5,10 L-1.5,16 L1.5,16 L1.5,10 Z" />
+
+        <!-- Mic base -->
+        <path
+            android:fillColor="#0097A7"
+            android:pathData="M-6,16 L-6,18 L6,18 L6,16 Z" />
+    </group>
+
+    <!-- Lightning bolt - golden amber accent in upper right -->
+    <group
+        android:translateX="66"
+        android:translateY="38">
+
+        <path
+            android:fillColor="#FFB74D"
+            android:pathData="M0,-10 L-4,3 L1,3 L-3,13 L8,-3 L3,-3 L6,-10 Z" />
+    </group>
+</vector>

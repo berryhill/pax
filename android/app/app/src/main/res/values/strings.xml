@@ -1,0 +1,106 @@
+<resources>
+    <string name="app_name">Voicerr Live</string>
+
+    <!-- Onboarding -->
+    <string name="onboarding_title">Voicerr Fleet Setup</string>
+    <string name="onboarding_step_1_title">Connect Gemini Live + Fleet MCP</string>
+    <string name="onboarding_step_1_desc">Enter your Gemini API key and Fleet MCP bridge URL.</string>
+    <string name="onboarding_step_2_title">Fleet MCP Bridge</string>
+    <string name="onboarding_step_2_desc">Enter your Fleet MCP bridge URL and optional bearer token.</string>
+    <string name="onboarding_step_3_title">Setup Complete!</string>
+    <string name="onboarding_step_3_desc">Your app is now configured and ready to use.\n\nA default Fleet Assistant profile has been created.</string>
+
+    <!-- Settings -->
+    <string name="settings_title">Settings</string>
+    <string name="settings_profiles_section">Profiles</string>
+    <string name="settings_ha_section">Fleet MCP Bridge</string>
+    <string name="settings_read_only_message">Stop chat to modify settings</string>
+
+    <!-- Camera -->
+    <string name="camera_source_off">Off</string>
+    <string name="camera_source_phone_front">Phone Camera (Front)</string>
+    <string name="camera_source_phone_back">Phone Camera (Back)</string>
+    <string name="camera_source_select">Select Video Source</string>
+    <string name="camera_error_fetch_failed">Failed to fetch camera image</string>
+    <string name="camera_error_unavailable">Camera unavailable</string>
+
+    <!-- Profile Management -->
+    <string name="profile_management_title">Manage Profiles</string>
+    <string name="profile_create_new">Create New Profile</string>
+    <string name="profile_edit">Edit</string>
+    <string name="profile_duplicate">Duplicate</string>
+    <string name="profile_export">Export</string>
+    <string name="profile_delete">Delete</string>
+    <string name="profile_delete_confirm">Delete this profile?</string>
+    <string name="profile_delete_last_error">Cannot delete the last profile. Create another profile first.</string>
+    <string name="profile_default_badge">DEFAULT</string>
+    <string name="profile_active_badge">ACTIVE</string>
+    <string name="active_profile_indicator">Active profile indicator</string>
+    <string name="profile_switch_during_chat_error">Stop chat to switch profiles</string>
+
+    <!-- Profile Editor -->
+    <string name="profile_editor_title_create">Create Profile</string>
+    <string name="profile_editor_title_edit">Edit Profile</string>
+    <string name="profile_editor_name_hint">Profile name</string>
+    <string name="profile_editor_system_prompt_hint">System Prompt</string>
+    <string name="profile_editor_personality_hint">Personality</string>
+    <string name="profile_editor_background_info_hint">Background Info</string>
+    <string name="profile_editor_save">Save</string>
+    <string name="profile_editor_cancel">Cancel</string>
+    <string name="profile_editor_duplicate_name_error">A profile with this name already exists</string>
+    <string name="profile_editor_blank_name_error">Profile name cannot be blank</string>
+    <string name="profile_editor_system_prompt_title">System Prompt</string>
+    <string name="profile_editor_personality_title">Personality</string>
+    <string name="profile_editor_background_info_title">Background Info</string>
+    <string name="profile_editor_initial_message_title">Initial message to the agent</string>
+    <string name="expand_collapse_system_prompt">Expand or collapse system prompt section</string>
+    <string name="expand_collapse_personality">Expand or collapse personality section</string>
+    <string name="expand_collapse_background_info">Expand or collapse background info section</string>
+    <string name="expand_collapse_initial_message">Expand or collapse initial message section</string>
+    <string name="profile_editor_model_label">Model</string>
+    <string name="profile_editor_voice_label">Voice</string>
+    <string name="model_gemini_live_flash">Gemini Live 2.5 Flash</string>
+    <string name="voice_aoede">Aoede</string>
+    <string name="voice_leda">Leda</string>
+    <string name="profile_editor_include_live_context">Include live context with system prompt</string>
+    <string name="profile_editor_auto_start_chat">Auto-start chat when app opens</string>
+
+    <!-- Profile Testing -->
+    <string name="profile_test_button">Test Profile</string>
+    <string name="profile_test_stop">Stop Test</string>
+    <string name="profile_test_initializing">Initializing test session…</string>
+    <string name="profile_test_stopped_with_tools">Test stopped. Tools called:</string>
+    <string name="profile_test_stopped_no_tools">Test stopped. No tools were called.</string>
+    <string name="profile_test_error">Test error: %1$s</string>
+
+    <!-- Export/Import Profiles -->
+    <string name="menu_import_profiles">Import Profiles</string>
+    <string name="menu_export_all_profiles">Export All Profiles</string>
+    <string name="action_export">Export</string>
+    <string name="export_single_success">Profile exported</string>
+    <string name="export_all_success">%d profiles exported</string>
+    <string name="import_success">%d profiles imported</string>
+    <string name="import_success_with_renames">%1$d profiles imported (%2$d renamed)</string>
+    <string name="export_error">Failed to export: %s</string>
+    <string name="import_error">Failed to import: %s</string>
+    <string name="import_error_invalid_format">Invalid profile file format</string>
+    <string name="import_error_read_file">Could not read file</string>
+
+    <!-- Shortcuts -->
+    <string name="profile_add_shortcut">Add shortcut to home screen</string>
+    <string name="shortcut_not_supported">Shortcuts are not supported on this device</string>
+    <string name="shortcut_created">Shortcut for \"%s\" created</string>
+    <string name="shortcut_failed">Failed to create shortcut</string>
+
+    <!-- Pre-chat video button -->
+    <string name="pre_video_button_description">Select video source for next chat</string>
+    <string name="pre_video_button_text_off">Video</string>
+
+    <!-- Wake word menu item -->
+    <string name="menu_wake_word">Wake word detection</string>
+
+    <!-- Video auto-start toasts -->
+    <string name="video_source_unavailable">Camera unavailable, starting without video</string>
+    <string name="video_permission_denied">Camera permission denied, starting without video</string>
+    <string name="camera_list_fetch_error">Could not load Home Assistant cameras</string>
+</resources>

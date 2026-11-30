@@ -1,0 +1,423 @@
+package uk.co.mrsheep.halive.services.mcp
+
+import android.util.Log
+import kotlinx.coroutines.*
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import okhttp3.*
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.sse.EventSource
+import okhttp3.sse.EventSourceListener
+import okhttp3.sse.EventSources
+import uk.co.mrsheep.halive.services.ToolExecutor
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+
+class McpClientManager(
+    baseUrl: String,
+    private val bearerToken: String?,
+    sharedHttpClient: OkHttpClient,
+    private val onServerNotification: ((String) -> Unit)? = null
+) : ToolExecutor {
+
+    private val baseUrl: String = baseUrl.trim().trimEnd('/')
+
+    private val json = Json {
+        encodeDefaults = true
+        ignoreUnknownKeys = true
+        prettyPrint = false
+        isLenient = true
+    }
+
+    // Derive from shared client to reuse connection pool and thread pool
+    private val client = sharedHttpClient.newBuilder()
+        .readTimeout(0, TimeUnit.SECONDS) // Infinite for SSE
+        .build()
+
+    private var eventSource: EventSource? = null
+    private var endpoint: String? = null
+    @Volatile
+    private var isInitialized = false
+    @Volatile
+    var serverInstructions: String? = null
+        private set
+    private val nextRequestId = AtomicInteger(1)
+    private val pendingRequests = ConcurrentHashMap<Int, CompletableDeferred<JsonRpcResponse>>()
+
+    // Coroutine scope for background processing
+    private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
+
+    // Connection state tracking
+    @Volatile
+    private var isConnectionAlive: Boolean = false
+    private val reconnectionMutex = Mutex()
+
+    /**
+     * Phase 1: Initialize the MCP connection.
+     * Opens SSE connection and performs the handshake.
+     */
+    suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
+        reconnectionMutex.withLock {
+            try {
+                connectInternal()
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to initialize MCP connection: $e", e)
+                shutdown()
+                throw McpException("Failed to initialize MCP connection: ${e.message}", e)
+            }
+        }
+    }
+
+    /**
+     * Internal connect routine. MUST be called while holding reconnectionMutex.
+     * Uses postRawMessage directly so it never re-enters reconnectionMutex (no deadlock).
+     */
+    private suspend fun connectInternal(): Boolean {
+        Log.d(TAG, "Connecting to: \"$baseUrl/mcp_server/sse\"")
+
+        // 1. Open SSE connection
+        val requestBuilder = Request.Builder()
+            .url("$baseUrl/mcp_server/sse")
+            .header("Accept", "text/event-stream")
+        if (!bearerToken.isNullOrBlank()) {
+            requestBuilder.header("Authorization", "Bearer $bearerToken")
+        }
+
+        val sseListener = McpEventSourceListener()
+        eventSource = EventSources.createFactory(client)
+            .newEventSource(requestBuilder.build(), sseListener)
+
+        // Wait for connection to open and endpoint event to arrive
+        withTimeout(15_000) {
+            sseListener.waitForConnection()
+            endpoint = sseListener.waitForEndpoint()
+        }
+
+        // 2. Send initialize request directly without re-acquiring reconnectionMutex
+        val initParams = InitializeParams(
+            capabilities = ClientCapabilities(),
+            clientInfo = ClientInfo(
+                name = "VoicerrLiveAndroid",
+                version = "1.0.0"
+            )
+        )
+
+        val initRequest = JsonRpcRequest(
+            id = nextRequestId.getAndIncrement(),
+            method = "initialize",
+            params = json.encodeToJsonElement(InitializeParams.serializer(), initParams)
+        )
+
+        val initResponse = sendAndAwaitResponse(initRequest, allowReconnect = false)
+        if (initResponse.error != null) {
+            throw McpException("Initialize failed: ${initResponse.error.message}")
+        }
+
+        val initResult = json.decodeFromJsonElement(
+            InitializeResult.serializer(),
+            initResponse.result!!
+        )
+        serverInstructions = initResult.instructions
+
+        Log.d(
+            TAG,
+            "MCP initialized with server: ${initResult.serverInfo.name} v${initResult.serverInfo.version} " +
+                "(instructions=${serverInstructions?.length ?: 0} chars)"
+        )
+
+        // 3. Send initialized notification directly
+        val initializedNotification = JsonRpcNotification(
+            method = "notifications/initialized"
+        )
+        postRawMessage(json.encodeToString(initializedNotification))
+
+        isInitialized = true
+        return true
+    }
+
+    /**
+     * Fetch tools from the MCP server.
+     */
+    override suspend fun getTools(): List<McpTool> = withContext(Dispatchers.IO) {
+        require(isInitialized) { "Must call connect() first" }
+
+        val request = JsonRpcRequest(
+            id = nextRequestId.getAndIncrement(),
+            method = "tools/list",
+            params = null
+        )
+
+        val response = sendAndAwaitResponse(request)
+
+        if (response.error != null) {
+            throw McpException("tools/list failed: ${response.error.message}")
+        }
+
+        json.decodeFromJsonElement(
+            McpToolsListResult.serializer(),
+            response.result!!
+        ).tools
+    }
+
+    /**
+     * Execute a tool on the MCP server.
+     */
+    override suspend fun callTool(
+        name: String,
+        arguments: Map<String, JsonElement>
+    ): ToolCallResult = withContext(Dispatchers.IO) {
+        require(isInitialized) { "Must call connect() first" }
+
+        val toolCallParams = ToolCallParams(
+            name = name,
+            arguments = arguments
+        )
+
+        val request = JsonRpcRequest(
+            jsonrpc = "2.0",
+            id = nextRequestId.getAndIncrement(),
+            method = "tools/call",
+            params = json.encodeToJsonElement(ToolCallParams.serializer(), toolCallParams)
+        )
+
+        val response = sendAndAwaitResponse(request, timeout = 60_000)
+
+        if (response.error != null) {
+            throw McpException("tools/call failed: ${response.error.message}")
+        }
+
+        json.decodeFromJsonElement(
+            ToolCallResult.serializer(),
+            response.result!!
+        )
+    }
+
+    /**
+     * Send a JSON-RPC request and suspend until response arrives.
+     */
+    private suspend fun sendAndAwaitResponse(
+        request: JsonRpcRequest,
+        timeout: Long = 30_000,
+        allowReconnect: Boolean = true
+    ): JsonRpcResponse = withTimeout(timeout) {
+        val deferred = CompletableDeferred<JsonRpcResponse>()
+        pendingRequests[request.id] = deferred
+
+        val message = json.encodeToString(request)
+        try {
+            if (allowReconnect) {
+                sendMessage(message)
+            } else {
+                postRawMessage(message)
+            }
+            deferred.await()
+        } finally {
+            pendingRequests.remove(request.id)
+        }
+    }
+
+    /**
+     * Send a raw message over the MCP HTTP POST endpoint.
+     * Reconnects cleanly without re-entering reconnectionMutex.
+     */
+    private suspend fun sendMessage(message: String) = withContext(Dispatchers.IO) {
+        if (!isConnectionAlive) {
+            reconnectionMutex.withLock {
+                if (!isConnectionAlive) {
+                    Log.w(TAG, "SSE connection lost, attempting reconnection...")
+                    try {
+                        resetConnection()
+                        connectInternal()
+                        Log.i(TAG, "Auto-reconnection successful")
+                    } catch (e: Exception) {
+                        Log.e(TAG, "Auto-reconnection failed", e)
+                        throw McpException("Failed to reconnect: ${e.message}", e)
+                    }
+                }
+            }
+        }
+
+        postRawMessage(message)
+    }
+
+    private fun postRawMessage(message: String) {
+        val currentEndpoint = endpoint ?: throw McpException("MCP endpoint not initialized")
+        try {
+            Log.d(TAG, "Sending $message")
+            val targetUrl = if (currentEndpoint.startsWith("http://") || currentEndpoint.startsWith("https://")) {
+                currentEndpoint
+            } else {
+                "$baseUrl$currentEndpoint"
+            }
+
+            val requestBuilder = Request.Builder()
+                .url(targetUrl)
+                .header("Content-Type", "application/json")
+                .post(message.toRequestBody("application/json".toMediaType()))
+
+            if (!bearerToken.isNullOrBlank()) {
+                requestBuilder.header("Authorization", "Bearer $bearerToken")
+            }
+
+            client.newCall(requestBuilder.build()).execute().use { response ->
+                if (response.code == 401) {
+                    Log.w(TAG, "Received 401 Unauthorized from Fleet MCP bridge")
+                    isConnectionAlive = false
+                    throw McpException("Unauthorized (401) - check your Bearer token")
+                }
+
+                if (!response.isSuccessful) {
+                    Log.e(TAG, "Failed to send message: ${response.code}")
+                    throw McpException("Failed to send message: HTTP ${response.code}")
+                }
+            }
+        } catch (e: Exception) {
+            if (e is McpException) throw e
+            Log.e(TAG, "Error sending message", e)
+            throw McpException("Error sending message: ${e.message}", e)
+        }
+    }
+
+    private fun resetConnection() {
+        isInitialized = false
+        isConnectionAlive = false
+        eventSource?.cancel()
+        eventSource = null
+        endpoint = null
+        pendingRequests.values.forEach {
+            it.completeExceptionally(McpException("Connection reset for reconnection"))
+        }
+        pendingRequests.clear()
+        Log.d(TAG, "MCP connection reset for reconnection")
+    }
+
+    fun shutdown() {
+        isInitialized = false
+        isConnectionAlive = false
+        eventSource?.cancel()
+        eventSource = null
+        endpoint = null
+        pendingRequests.values.forEach {
+            it.completeExceptionally(McpException("MCP client shut down"))
+        }
+        pendingRequests.clear()
+        scope.cancel()
+        Log.d(TAG, "MCP client shut down")
+    }
+
+    private inner class McpEventSourceListener : EventSourceListener() {
+        private val connectionEstablished = CompletableDeferred<Unit>()
+        private val endpointSet = CompletableDeferred<String>()
+
+        suspend fun waitForConnection() {
+            connectionEstablished.await()
+        }
+
+        suspend fun waitForEndpoint(): String {
+            return endpointSet.await()
+        }
+
+        override fun onOpen(eventSource: EventSource, response: Response) {
+            Log.d(TAG, "SSE connection opened (HTTP ${response.code})")
+            isConnectionAlive = true
+            connectionEstablished.complete(Unit)
+        }
+
+        override fun onEvent(
+            eventSource: EventSource,
+            id: String?,
+            type: String?,
+            data: String
+        ) {
+            Log.d(TAG, "Received SSE event type=$type id=$id")
+            when (type) {
+                "endpoint" -> {
+                    endpointSet.complete(data.trim())
+                    Log.d(TAG, "Endpoint set to ${data.trim()}")
+                    return
+                }
+            }
+
+            scope.launch {
+                try {
+                    val jsonObject = json.parseToJsonElement(data).jsonObject
+
+                    if (jsonObject.containsKey("id") && (jsonObject.containsKey("result") || jsonObject.containsKey("error"))) {
+                        val response = json.decodeFromString<JsonRpcResponse>(data)
+                        pendingRequests.remove(response.id)?.complete(response)
+                    } else if (jsonObject.containsKey("method")) {
+                        handleServerMessage(data)
+                    }
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to parse SSE message, ignoring: $data", e)
+                }
+            }
+        }
+
+        override fun onFailure(
+            eventSource: EventSource,
+            t: Throwable?,
+            response: Response?
+        ) {
+            val detail = response?.let { "HTTP ${it.code} ${it.message}" } ?: (t?.message ?: "SSE connection failed")
+            Log.e(TAG, "SSE connection failed: $detail", t)
+            isConnectionAlive = false
+            val exception = if (response?.code == 401) {
+                McpException("Unauthorized (401) - check your Bearer token", t)
+            } else {
+                McpException(detail, t)
+            }
+            connectionEstablished.completeExceptionally(exception)
+            endpointSet.completeExceptionally(exception)
+
+            pendingRequests.values.forEach {
+                it.completeExceptionally(exception)
+            }
+            pendingRequests.clear()
+        }
+
+        override fun onClosed(eventSource: EventSource) {
+            Log.d(TAG, "SSE connection closed")
+            isConnectionAlive = false
+
+            pendingRequests.values.forEach {
+                it.completeExceptionally(McpException("Connection closed, will auto-reconnect on retry"))
+            }
+            pendingRequests.clear()
+        }
+    }
+
+    /**
+     * Handle server-initiated JSON-RPC notifications (e.g., notifications/fleet_update).
+     */
+    private fun handleServerMessage(data: String) {
+        Log.d(TAG, "Received server message: $data")
+        try {
+            val obj = json.parseToJsonElement(data).jsonObject
+            val method = obj["method"]?.jsonPrimitive?.content ?: return
+            if (method == "notifications/fleet_update") {
+                val params = obj["params"]?.jsonObject
+                val summary = params?.get("summary")?.jsonPrimitive?.content
+                    ?: params?.toString()
+                    ?: return
+                Log.i(TAG, "Fleet update notification: $summary")
+                onServerNotification?.invoke(summary)
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to handle server message: ${e.message}", e)
+        }
+    }
+
+    companion object {
+        private const val TAG = "McpClientManager"
+    }
+}
+
+class McpException(message: String, cause: Throwable? = null) : Exception(message, cause)

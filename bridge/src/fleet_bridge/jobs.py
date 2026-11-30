@@ -1,0 +1,223 @@
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+import uuid
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field
+from typing import Literal
+
+from .adapters import AgentAdapter, AgentInfo
+from .summarizer import summarize_for_speech
+
+logger = logging.getLogger(__name__)
+
+JobStatus = Literal["running", "completed", "failed", "cancelled"]
+NotificationCallback = Callable[[dict], Awaitable[None]]
+
+
+@dataclass
+class JobRecord:
+    job_id: str
+    agent: str
+    prompt: str
+    status: JobStatus = "running"
+    created_at: float = field(default_factory=time.time)
+    finished_at: float | None = None
+    raw_output: str = ""
+    spoken_summary: str = ""
+    error: str = ""
+    _task: asyncio.Task[None] | None = field(default=None, repr=False)
+
+    def to_status_dict(self) -> dict:
+        elapsed = round((self.finished_at or time.time()) - self.created_at, 1)
+        data: dict = {
+            "job_id": self.job_id,
+            "agent": self.agent,
+            "status": self.status,
+            "elapsed_seconds": elapsed,
+            "task_preview": self.prompt[:80] + ("..." if len(self.prompt) > 80 else ""),
+        }
+        if self.spoken_summary:
+            data["summary"] = self.spoken_summary
+        if self.error:
+            data["error"] = self.error
+        return data
+
+
+class JobManager:
+    def __init__(
+        self,
+        adapters: dict[str, AgentAdapter],
+        on_update: NotificationCallback,
+        max_history: int = 50,
+    ) -> None:
+        self._adapters = adapters
+        self._on_update = on_update
+        self._max_history = max_history
+        self._jobs: OrderedDict[str, JobRecord] = OrderedDict()
+
+    def list_agents(self) -> list[dict]:
+        return [
+            {
+                "name": adapter.info.name,
+                "kind": adapter.info.kind,
+                "available": adapter.info.available,
+                "description": adapter.info.description,
+            }
+            for adapter in self._adapters.values()
+        ]
+
+    def resolve_agent(self, agent_name: str) -> AgentAdapter:
+        key = agent_name.strip().lower()
+        if key in self._adapters:
+            return self._adapters[key]
+        # Friendly aliases for spoken names (e.g. "doer", "antigravity")
+        aliases = {
+            "default": "hermes",
+            "doer": "hermes_doer",
+            "worker": "hermes_worker",
+            "antigravity": "agy",
+            "aggy": "agy",
+        }
+        mapped = aliases.get(key)
+        if mapped and mapped in self._adapters:
+            return self._adapters[mapped]
+        available = ", ".join(self._adapters.keys())
+        raise KeyError(f"Unknown agent '{agent_name}'. Available agents: {available}")
+
+    def dispatch(self, agent_name: str, prompt: str) -> JobRecord:
+        adapter = self.resolve_agent(agent_name)
+        if not adapter.info.available:
+            raise RuntimeError(f"Agent '{adapter.info.name}' is currently unavailable.")
+
+        job_id = f"job-{uuid.uuid4().hex[:6]}"
+        record = JobRecord(
+            job_id=job_id,
+            agent=adapter.info.name,
+            prompt=prompt.strip(),
+        )
+        self._jobs[job_id] = record
+        self._trim_history()
+
+        record._task = asyncio.create_task(
+            self._execute_job(record, adapter),
+            name=f"fleet-{job_id}",
+        )
+        return record
+
+    async def _execute_job(self, record: JobRecord, adapter: AgentAdapter) -> None:
+        try:
+            raw = await adapter.run(record.prompt)
+            record.raw_output = raw
+            record.spoken_summary = summarize_for_speech(raw)
+            record.status = "completed"
+            record.finished_at = time.time()
+            elapsed = round(record.finished_at - record.created_at, 1)
+            logger.info(
+                "Job %s (%s) completed in %.1fs (raw=%d chars, handoff=%d chars)",
+                record.job_id,
+                record.agent,
+                elapsed,
+                len(raw),
+                len(record.spoken_summary),
+            )
+            await self._emit_update(
+                record,
+                f"Update from {record.agent}: {record.spoken_summary}",
+            )
+        except asyncio.CancelledError:
+            record.status = "cancelled"
+            record.finished_at = time.time()
+            record.spoken_summary = f"Cancelled {record.agent} task."
+            logger.info("Job %s (%s) cancelled", record.job_id, record.agent)
+            # Cancelled explicitly by user; no surprise push-back needed
+            raise
+        except asyncio.TimeoutError:
+            record.status = "failed"
+            record.finished_at = time.time()
+            record.error = "Timed out"
+            record.spoken_summary = f"{record.agent} timed out before finishing."
+            logger.warning("Job %s (%s) timed out", record.job_id, record.agent)
+            await self._emit_update(record, record.spoken_summary)
+        except Exception as exc:
+            record.status = "failed"
+            record.finished_at = time.time()
+            record.error = str(exc)[:300]
+            record.spoken_summary = summarize_for_speech(
+                f"{record.agent} hit an error: {exc}"
+            )
+            logger.exception("Job %s (%s) failed", record.job_id, record.agent)
+            await self._emit_update(record, record.spoken_summary)
+
+    async def _emit_update(self, record: JobRecord, summary: str) -> None:
+        payload = {
+            "jsonrpc": "2.0",
+            "method": "notifications/fleet_update",
+            "params": {
+                "job_id": record.job_id,
+                "agent": record.agent,
+                "status": record.status,
+                "summary": summary,
+            },
+        }
+        try:
+            await self._on_update(payload)
+        except Exception:
+            logger.exception("Failed to emit fleet_update for %s", record.job_id)
+
+    def check_status(self, job_id: str | None = None) -> dict:
+        if job_id:
+            rec = self._jobs.get(job_id.strip())
+            if not rec:
+                return {"found": False, "message": f"No job found with ID {job_id}."}
+            return {"found": True, "job": rec.to_status_dict()}
+
+        recent = list(reversed(self._jobs.values()))[:8]
+        running = [j.to_status_dict() for j in recent if j.status == "running"]
+        completed = [j.to_status_dict() for j in recent if j.status != "running"]
+        return {
+            "running_count": len(running),
+            "running": running,
+            "recent": completed[:5],
+        }
+
+    def cancel(self, job_id: str) -> dict:
+        rec = self._jobs.get(job_id.strip())
+        if not rec:
+            return {"cancelled": False, "message": f"No job found with ID {job_id}."}
+        if rec.status != "running" or rec._task is None or rec._task.done():
+            return {
+                "cancelled": False,
+                "job_id": rec.job_id,
+                "status": rec.status,
+                "message": f"Job {rec.job_id} is already {rec.status}.",
+            }
+        rec._task.cancel()
+        return {
+            "cancelled": True,
+            "job_id": rec.job_id,
+            "agent": rec.agent,
+            "message": f"Cancellation requested for {rec.agent} job {rec.job_id}.",
+        }
+
+    def active_job_count(self) -> int:
+        return sum(1 for j in self._jobs.values() if j.status == "running")
+
+    async def shutdown(self) -> None:
+        tasks = [
+            j._task for j in self._jobs.values() if j._task is not None and not j._task.done()
+        ]
+        for task in tasks:
+            task.cancel()
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _trim_history(self) -> None:
+        while len(self._jobs) > self._max_history:
+            oldest_id, oldest = next(iter(self._jobs.items()))
+            if oldest.status == "running":
+                break
+            self._jobs.pop(oldest_id, None)
