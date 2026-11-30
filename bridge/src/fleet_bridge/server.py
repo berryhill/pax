@@ -16,11 +16,12 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .adapters import build_default_registry
 from .config import BridgeConfig
 from .jobs import JobManager
+from .skills import SkillRegistry
 
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "voicerr-fleet-bridge", "version": "0.2.0"}
+SERVER_INFO = {"name": "voicerr-fleet-bridge", "version": "0.3.0"}
 BRIDGE_ROOT = Path(__file__).resolve().parents[2]
 FLEET_CONTEXT_PATH = BRIDGE_ROOT / "fleet_context.md"
 AUDIT_LOG_PATH = BRIDGE_ROOT / "logs" / "events.jsonl"
@@ -55,8 +56,40 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Direct, specific instructions for the agent (include relevant names/hosts).",
                 },
+                "skills": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional skill names (from manage_skills) to preload into Hermes for this task.",
+                },
             },
             "required": ["agent", "prompt"],
+        },
+    },
+    {
+        "name": "manage_skills",
+        "description": (
+            "Discover and load local SKILL.md workflows (voice, Antigravity, and Hermes skills) "
+            "into your active session context. Use action='search' with a query to find relevant "
+            "skills, action='list' to browse categories, or action='load' with an exact skill name."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["search", "load", "list"],
+                    "description": "Operation: 'search' by topic, 'load' full skill instructions, or 'list' categories.",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords (for action='search') or optional category filter (for action='list').",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Exact skill name to load (required for action='load').",
+                },
+            },
+            "required": ["action"],
         },
     },
     {
@@ -174,6 +207,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     cfg = config or BridgeConfig.from_env()
     sessions = SseSessionRegistry()
     adapters = build_default_registry(cfg)
+    skills = SkillRegistry(list(cfg.skill_dirs))
     jobs = JobManager(
         adapters=adapters,
         on_update=sessions.broadcast,
@@ -187,9 +221,10 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "FLEET_BEARER_TOKEN is unset — MCP endpoints allow unauthenticated requests!"
             )
         logger.info(
-            "Fleet MCP bridge v%s ready (context=%s, agents=%s)",
+            "Fleet MCP bridge v%s ready (context=%s, skills=%d, agents=%s)",
             SERVER_INFO["version"],
             FLEET_CONTEXT_PATH.name if FLEET_CONTEXT_PATH.is_file() else "fallback",
+            skills.count(),
             ", ".join(
                 f"{a.info.name}({'ok' if a.info.available else 'missing'})"
                 for a in adapters.values()
@@ -204,6 +239,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     app.state.config = cfg
     app.state.sessions = sessions
     app.state.jobs = jobs
+    app.state.skills = skills
 
     def _require_auth(request: Request) -> None:
         expected = cfg.bearer_token
@@ -224,6 +260,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "server": SERVER_INFO,
                 "auth_enabled": bool(cfg.bearer_token),
                 "fleet_context_chars": len(_load_fleet_instructions()),
+                "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
                 "active_jobs": jobs.active_job_count(),
                 "agents": jobs.list_agents(),
@@ -292,7 +329,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             logger.debug("Received MCP notification: %s", method)
             return Response(status_code=202)
 
-        response_payload = _handle_rpc_request(msg_id, method, params, jobs, session_id)
+        response_payload = _handle_rpc_request(msg_id, method, params, jobs, skills, session_id)
         await queue.put(response_payload)
         return Response(status_code=202)
 
@@ -304,6 +341,7 @@ def _handle_rpc_request(
     method: str | None,
     params: dict[str, Any],
     jobs: JobManager,
+    skills: SkillRegistry,
     session_id: str,
 ) -> dict[str, Any]:
     if method == "initialize":
@@ -338,7 +376,7 @@ def _handle_rpc_request(
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {}
-        result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs)
+        result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs, skills)
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
             "TOOL CALL %s(%s) -> err=%s in %.1fms",
@@ -386,17 +424,35 @@ def _execute_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
     jobs: JobManager,
+    skills: SkillRegistry,
 ) -> tuple[dict[str, Any], bool]:
     try:
         if tool_name == "list_agents":
             return {"agents": jobs.list_agents()}, False
 
+        if tool_name == "manage_skills":
+            action = str(arguments.get("action") or "search").strip().lower()
+            query = str(arguments.get("query") or "").strip()
+            name = str(arguments.get("name") or "").strip()
+            if action == "list":
+                return skills.list_categories(category_filter=query or None), False
+            if action == "search":
+                return skills.search(query or name), False
+            if action == "load":
+                if not name:
+                    return {"error": "name is required for action='load'"}, True
+                res = skills.load(name)
+                return res, not bool(res.get("found"))
+            return {"error": f"Unknown manage_skills action '{action}'. Use search, load, or list."}, True
+
         if tool_name == "dispatch_task":
             agent = str(arguments.get("agent") or "hermes")
             prompt = str(arguments.get("prompt") or "").strip()
+            raw_skills = arguments.get("skills")
+            skill_list = [str(s) for s in raw_skills] if isinstance(raw_skills, list) else None
             if not prompt:
                 return {"error": "prompt is required"}, True
-            rec = jobs.dispatch(agent, prompt)
+            rec = jobs.dispatch(agent, prompt, skills=skill_list)
             overflow_note = (
                 f" ({rec.overflowed_from} was busy, so routed in parallel to {rec.agent})"
                 if rec.overflowed_from

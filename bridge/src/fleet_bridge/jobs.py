@@ -29,6 +29,7 @@ class JobRecord:
     current_step: str = "starting"
     step_count: int = 0
     overflowed_from: str | None = None
+    skills: tuple[str, ...] = ()
     raw_output: str = ""
     spoken_summary: str = ""
     error: str = ""
@@ -95,7 +96,12 @@ class JobManager:
         available = ", ".join(self._adapters.keys())
         raise KeyError(f"Unknown agent '{agent_name}'. Available agents: {available}")
 
-    def dispatch(self, agent_name: str, prompt: str) -> JobRecord:
+    def dispatch(
+        self,
+        agent_name: str,
+        prompt: str,
+        skills: list[str] | None = None,
+    ) -> JobRecord:
         adapter = self.resolve_agent(agent_name)
         if not adapter.info.available:
             raise RuntimeError(f"Agent '{adapter.info.name}' is currently unavailable.")
@@ -111,11 +117,13 @@ class JobManager:
                 logger.info("hermes is busy; auto-overflowing task to parallel hermes_worker")
 
         job_id = f"job-{uuid.uuid4().hex[:6]}"
+        clean_skills = tuple(str(s).strip() for s in (skills or []) if str(s).strip())
         record = JobRecord(
             job_id=job_id,
             agent=adapter.info.name,
             prompt=prompt.strip(),
             overflowed_from=overflowed_from,
+            skills=clean_skills,
         )
         self._jobs[job_id] = record
         self._trim_history()
@@ -126,14 +134,36 @@ class JobManager:
         )
         return record
 
+    def _short_topic(self, prompt: str, max_chars: int = 75) -> str:
+        flat = " ".join(prompt.split()).replace('"', "'")
+        if len(flat) <= max_chars:
+            return flat
+        return flat[: max_chars - 3].rsplit(" ", 1)[0].rstrip(" ,;:-") + "..."
+
+    def _pending_jobs_note(self, exclude_job_id: str) -> str:
+        others = [
+            j
+            for j in self._jobs.values()
+            if j.status == "running" and j.job_id != exclude_job_id
+        ]
+        if not others:
+            return ""
+        items = [f"{j.agent} ({self._short_topic(j.prompt, 45)})" for j in others[:3]]
+        return f" [Still running: {'; '.join(items)}]"
+
     async def _execute_job(self, record: JobRecord, adapter: AgentAdapter) -> None:
         def _on_progress(step: str) -> None:
             record.current_step = step
             record.step_count += 1
             logger.debug("Job %s (%s) progress #%d: %s", record.job_id, record.agent, record.step_count, step)
 
+        topic = self._short_topic(record.prompt)
         try:
-            raw = await adapter.run(record.prompt, on_progress=_on_progress)
+            raw = await adapter.run(
+                record.prompt,
+                on_progress=_on_progress,
+                skills=list(record.skills) if record.skills else None,
+            )
             record.raw_output = raw
             record.spoken_summary = summarize_for_speech(raw)
             record.status = "completed"
@@ -149,9 +179,10 @@ class JobManager:
                 len(raw),
                 len(record.spoken_summary),
             )
+            pending = self._pending_jobs_note(record.job_id)
             await self._emit_update(
                 record,
-                f"Update from {record.agent}: {record.spoken_summary}",
+                f"Update from {record.agent} (answering: \"{topic}\"): {record.spoken_summary}{pending}",
             )
         except asyncio.CancelledError:
             record.status = "cancelled"
@@ -165,19 +196,21 @@ class JobManager:
             record.current_step = "timed out"
             record.finished_at = time.time()
             record.error = "Timed out"
-            record.spoken_summary = f"{record.agent} timed out before finishing."
+            record.spoken_summary = f"{record.agent} timed out on \"{topic}\"."
             logger.warning("Job %s (%s) timed out", record.job_id, record.agent)
-            await self._emit_update(record, record.spoken_summary)
+            pending = self._pending_jobs_note(record.job_id)
+            await self._emit_update(record, f"{record.spoken_summary}{pending}")
         except Exception as exc:
             record.status = "failed"
             record.current_step = "failed"
             record.finished_at = time.time()
             record.error = str(exc)[:300]
             record.spoken_summary = summarize_for_speech(
-                f"{record.agent} hit an error: {exc}"
+                f"{record.agent} hit an error on \"{topic}\": {exc}"
             )
             logger.exception("Job %s (%s) failed", record.job_id, record.agent)
-            await self._emit_update(record, record.spoken_summary)
+            pending = self._pending_jobs_note(record.job_id)
+            await self._emit_update(record, f"{record.spoken_summary}{pending}")
 
     async def _emit_update(self, record: JobRecord, summary: str) -> None:
         payload = {

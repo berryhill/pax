@@ -22,6 +22,7 @@ class BridgeConfig:
     remote_ssh_host: str = ""
     remote_agent_name: str = "remote_hermes"
     remote_hermes_bin: str = "~/.local/bin/hermes"
+    skill_dirs: tuple[tuple[str, Path], ...] = field(default_factory=tuple)
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
     enable_doer: bool = True
@@ -34,7 +35,22 @@ class BridgeConfig:
         _load_dotenv_if_present()
 
         default_workdir = str(Path(__file__).resolve().parents[3])
+        bridge_root = Path(__file__).resolve().parents[2]
         hermes_profiles_dir = Path.home() / ".hermes" / "profiles" / "doer"
+
+        raw_skill_dirs = os.environ.get("FLEET_SKILL_DIRS", "").strip()
+        if raw_skill_dirs:
+            parsed_skill_dirs = tuple(
+                (Path(p).expanduser().parent.name or "custom", Path(p).expanduser())
+                for p in raw_skill_dirs.split(":")
+                if p.strip()
+            )
+        else:
+            parsed_skill_dirs = (
+                ("voice", bridge_root / "skills"),
+                ("agents", Path.home() / ".agents" / "skills"),
+                ("hermes", Path.home() / ".hermes" / "skills"),
+            )
 
         return cls(
             host=os.environ.get("FLEET_BRIDGE_HOST", "0.0.0.0"),
@@ -56,6 +72,7 @@ class BridgeConfig:
             remote_hermes_bin=os.environ.get(
                 "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
             ).strip(),
+            skill_dirs=parsed_skill_dirs,
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),
             enable_doer=os.environ.get(

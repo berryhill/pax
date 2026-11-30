@@ -5,6 +5,7 @@ import datetime
 import json
 import logging
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -37,6 +38,20 @@ _TOOL_PROGRESS_LABELS: dict[str, str] = {
 }
 
 
+_SAFE_SKILL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
+
+
+def _sanitize_skills(skills: list[str] | None) -> list[str]:
+    if not skills:
+        return []
+    clean: list[str] = []
+    for s in skills:
+        val = str(s).strip()
+        if val and _SAFE_SKILL_RE.match(val):
+            clean.append(val)
+    return clean
+
+
 @dataclass(frozen=True)
 class AgentInfo:
     name: str
@@ -53,7 +68,12 @@ class AgentAdapter(ABC):
         return False
 
     @abstractmethod
-    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
+    async def run(
+        self,
+        prompt: str,
+        on_progress: ProgressCallback | None = None,
+        skills: list[str] | None = None,
+    ) -> str:
         """Execute a prompt asynchronously and return raw text output."""
 
 
@@ -161,11 +181,17 @@ class HermesAdapter(AgentAdapter):
             return f"{self._session_prefix}-{datetime.date.today().isoformat()}"
         return self._session_prefix
 
-    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
+    async def run(
+        self,
+        prompt: str,
+        on_progress: ProgressCallback | None = None,
+        skills: list[str] | None = None,
+    ) -> str:
         if not self.info.available:
             raise RuntimeError(f"Hermes binary not found: {self._bin}")
 
         session_name = self._effective_session_name()
+        safe_skills = _sanitize_skills(skills)
         cmd: list[str] = [self._bin]
         if self._profile:
             cmd.extend(["-p", self._profile])
@@ -176,6 +202,8 @@ class HermesAdapter(AgentAdapter):
             cmd.extend(["--continue", session_name, "--create-if-missing"])
         else:
             cmd.extend(["--source", "tool"])
+        if safe_skills:
+            cmd.extend(["-s", ",".join(safe_skills)])
 
         voice_prompt = _VOICE_HERMES_PREAMBLE + prompt
 
@@ -292,14 +320,21 @@ class RemoteHermesAdapter(AgentAdapter):
             available=bool(ssh_bin and ssh_host),
         )
 
-    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
+    async def run(
+        self,
+        prompt: str,
+        on_progress: ProgressCallback | None = None,
+        skills: list[str] | None = None,
+    ) -> str:
         if not self.info.available:
             raise RuntimeError("Remote SSH Hermes adapter is not configured")
         if on_progress:
             on_progress(f"connecting to {self.info.name}")
 
+        safe_skills = _sanitize_skills(skills)
+        skills_flag = f" -s {shlex.quote(','.join(safe_skills))}" if safe_skills else ""
         remote_cmd = (
-            f"{self._remote_bin} chat -Q --query-file - --format text --source tool"
+            f"{self._remote_bin} chat -Q --query-file - --format text --source tool{skills_flag}"
         )
         cmd = [
             self._ssh_bin,
@@ -365,7 +400,12 @@ class AgyCliAdapter(AgentAdapter):
             logger.debug("Could not fetch agy conversations list", exc_info=True)
         return ""
 
-    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
+    async def run(
+        self,
+        prompt: str,
+        on_progress: ProgressCallback | None = None,
+        skills: list[str] | None = None,
+    ) -> str:
         if not self.info.available:
             raise RuntimeError(f"agy binary not found: {self._bin}")
 

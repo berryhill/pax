@@ -34,7 +34,7 @@ Agent fleet workflow:
     const val DEFAULT_INCLUDE_LIVE_CONTEXT = false
     const val DEFAULT_ENABLE_TRANSCRIPTION = true
     const val DEFAULT_INTERRUPTABLE = true
-    const val DEFAULT_THINKING_LEVEL = "minimal"
+    const val DEFAULT_THINKING_LEVEL = "low"
 
     private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
