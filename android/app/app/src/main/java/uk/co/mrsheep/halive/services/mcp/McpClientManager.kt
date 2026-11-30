@@ -10,6 +10,7 @@ import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.*
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.sse.EventSource
@@ -24,6 +25,7 @@ class McpClientManager(
     baseUrl: String,
     private val bearerToken: String?,
     sharedHttpClient: OkHttpClient,
+    private val incognito: Boolean = false,
     private val onServerNotification: ((String) -> Unit)? = null
 ) : ToolExecutor {
 
@@ -38,6 +40,10 @@ class McpClientManager(
 
     // Derive from shared client to reuse connection pool and thread pool
     private val client = sharedHttpClient.newBuilder()
+        .followRedirects(false)
+        .addInterceptor { chain ->
+            chain.proceed(verifiedFleetRequest(chain.request(), this.baseUrl.toHttpUrl(), bearerToken, incognito))
+        }
         .readTimeout(0, TimeUnit.SECONDS) // Infinite for SSE
         .build()
 
@@ -124,6 +130,7 @@ class McpClientManager(
             InitializeResult.serializer(),
             initResponse.result!!
         )
+        if (incognito && !initResult.privateSession) throw McpException("Bridge did not confirm incognito mode")
         serverInstructions = initResult.instructions
 
         Log.d(
@@ -250,7 +257,7 @@ class McpClientManager(
     private fun postRawMessage(message: String) {
         val currentEndpoint = endpoint ?: throw McpException("MCP endpoint not initialized")
         try {
-            Log.d(TAG, "Sending $message")
+            Log.d(TAG, "Sending Fleet request")
             val targetUrl = if (currentEndpoint.startsWith("http://") || currentEndpoint.startsWith("https://")) {
                 currentEndpoint
             } else {
@@ -267,7 +274,7 @@ class McpClientManager(
             }
 
             client.newCall(requestBuilder.build()).execute().use { response ->
-                if (response.code == 401) {
+                if (response.code == 401 || response.code == 403) {
                     Log.w(TAG, "Received 401 Unauthorized from Fleet MCP bridge")
                     isConnectionAlive = false
                     throw McpException("Unauthorized (401) - check your Bearer token")
@@ -356,7 +363,7 @@ class McpClientManager(
                         handleServerMessage(data)
                     }
                 } catch (e: Exception) {
-                    Log.w(TAG, "Failed to parse SSE message, ignoring: $data", e)
+                    Log.w(TAG, "Malformed SSE message ignored")
                 }
             }
         }
@@ -398,7 +405,7 @@ class McpClientManager(
      * Handle server-initiated JSON-RPC notifications (e.g., notifications/fleet_update).
      */
     private fun handleServerMessage(data: String) {
-        Log.d(TAG, "Received server message: $data")
+        Log.d(TAG, "Received server notification")
         try {
             val obj = json.parseToJsonElement(data).jsonObject
             val method = obj["method"]?.jsonPrimitive?.content ?: return
@@ -407,7 +414,7 @@ class McpClientManager(
                 val summary = params?.get("summary")?.jsonPrimitive?.content
                     ?: params?.toString()
                     ?: return
-                Log.i(TAG, "Fleet update notification: $summary")
+                Log.i(TAG, "Fleet update notification")
                 onServerNotification?.invoke(summary)
             }
         } catch (e: Exception) {
@@ -418,6 +425,15 @@ class McpClientManager(
     companion object {
         private const val TAG = "McpClientManager"
     }
+}
+
+internal fun verifiedFleetRequest(request: Request, origin: HttpUrl, token: String?, privateMode: Boolean): Request {
+    val url = request.url
+    if (url.host != origin.host || url.scheme != origin.scheme || url.port != origin.port || token.isNullOrBlank()) {
+        throw java.io.IOException("Verified Fleet credentials and a same-origin endpoint are required")
+    }
+    return request.newBuilder().header("Authorization", "Bearer $token")
+        .header("X-Fleet-Incognito", if (privateMode) "1" else "0").build()
 }
 
 class McpException(message: String, cause: Throwable? = null) : Exception(message, cause)

@@ -1,6 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import os
+from dataclasses import replace
+from .memory import Memory, principal
 import hmac
 import json
 import logging
@@ -21,7 +25,7 @@ from .skills import SkillRegistry
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "voicerr-fleet-bridge", "version": "0.3.0"}
+SERVER_INFO = {"name": "voicerr-fleet-bridge", "version": "0.3.1"}
 BRIDGE_ROOT = Path(__file__).resolve().parents[2]
 FLEET_CONTEXT_PATH = BRIDGE_ROOT / "fleet_context.md"
 AUDIT_LOG_PATH = BRIDGE_ROOT / "logs" / "events.jsonl"
@@ -30,8 +34,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "list_agents",
         "description": (
-            "List available dispatchable agents in the local bridge (hermes, hermes_worker, "
-            "hermes_doer, agy). Usually not needed if you already have the fleet briefing."
+            "List all dispatchable agents configured in the bridge along with their capabilities "
+            "and availability. Usually not needed if you already have the fleet briefing."
         ),
         "inputSchema": {
             "type": "object",
@@ -41,25 +45,34 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dispatch_task",
         "description": (
-            "Asynchronously dispatch a task to a fleet agent ('hermes' default, 'hermes_worker', "
-            "'hermes_doer', or 'agy'). Returns immediately while the agent runs in the background; "
-            "a fleet update arrives automatically when finished."
+            "Asynchronously dispatch a task directly to the exact agent requested by the user "
+            "(e.g. 'agy', 'agy_workstation', 'hermes', 'silas', 'hermes_worker', 'hermes_doer'). "
+            "Returns immediately while the agent executes in the background; an automatic fleet "
+            "update arrives when finished."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Target agent name ('hermes' by default, or 'hermes_worker', 'hermes_doer', 'agy').",
+                    "description": "Exact target agent name matching what the user asked for.",
                 },
                 "prompt": {
                     "type": "string",
-                    "description": "Direct, specific instructions for the agent (include relevant names/hosts).",
+                    "description": "Direct, self-contained instructions for the agent (include repo, issue number, and host when relevant).",
                 },
                 "skills": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Optional skill names (from manage_skills) to preload into Hermes for this task.",
+                    "description": "Optional skill names (from manage_skills) to preload into the target agent for this task.",
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional project/repo directory name or path (e.g. 'voicerr' or '~/code/voicerr') to run the agent in.",
+                },
+                "conversation_id": {
+                    "type": "string",
+                    "description": "Optional Antigravity conversation ID to resume an earlier agy task.",
                 },
             },
             "required": ["agent", "prompt"],
@@ -124,6 +137,16 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 ]
 
 
+MEMORY_TOOLS = [
+    {'name': name, 'description': description, 'inputSchema': {'type':'object','properties':fields,'required':required}}
+    for name, description, fields, required in [
+        ('remember_fact','Save a fact for this user.',{'content':{'type':'string'}},['content']),
+        ('recall_memory','Search your saved memory.',{'query':{'type':'string'}},[]),
+        ('forget_memory','Forget specified records. Only omit all filters when explicitly asked to forget everything.',{'id':{'type':'string'},'session_id':{'type':'string'},'since':{'type':'number'}},[]),
+    ]
+]
+
+
 def _load_fleet_instructions() -> str:
     if FLEET_CONTEXT_PATH.is_file():
         try:
@@ -143,9 +166,11 @@ def _audit_event(event_type: str, data: dict[str, Any]) -> None:
             "ts": round(time.time(), 3),
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "event": event_type,
-            **data,
+            **{k: data[k] for k in ('active_sessions','elapsed_ms','is_error') if k in data},
         }
-        with AUDIT_LOG_PATH.open("a", encoding="utf-8") as fh:
+        if AUDIT_LOG_PATH.exists() and AUDIT_LOG_PATH.stat().st_size > 1024 * 1024:
+            AUDIT_LOG_PATH.replace(AUDIT_LOG_PATH.with_suffix('.old'))
+        with open(AUDIT_LOG_PATH, 'a', encoding='utf-8', opener=lambda p,f: os.open(p,f,0o600)) as fh:
             fh.write(json.dumps(record, ensure_ascii=False) + "\n")
     except Exception:
         logger.debug("Failed writing audit event", exc_info=True)
@@ -190,10 +215,10 @@ class SseSessionRegistry:
             logger.info("No active SSE clients to receive notification: %s", method)
             return
         logger.info(
-            "Pushing %s to %d SSE client(s): %s",
+            "Pushing %s to %d SSE client(s)",
             method,
             len(self._sessions),
-            str(params.get("summary", ""))[:200],
+
         )
         for sid, queue in list(self._sessions.items()):
             await queue.put(message)
@@ -205,9 +230,35 @@ class SseSessionRegistry:
 
 def create_app(config: BridgeConfig | None = None) -> FastAPI:
     cfg = config or BridgeConfig.from_env()
+    memory = Memory(Path(os.getenv('FLEET_DATA_DIR', Path.home()/'.local/share/voicerr')))
+    owners = {}
+    pools = {}
+
+    def manager(u, sid, private):
+        enabled, epoch = memory.settings(u)
+        ephemeral = private or not enabled
+        key = (u, epoch, sid if ephemeral else None)
+        if key not in pools:
+            suffix = hashlib.sha256(u.encode()).hexdigest()[:32] + f'-e{epoch}'
+            scoped = replace(cfg, hermes_session=None if ephemeral else f'{cfg.hermes_session}-{suffix}', hermes_doer_session=None if ephemeral else f'{cfg.hermes_doer_session}-{suffix}')
+            async def notify(message):
+                if memory.settings(u)[1] != epoch:
+                    return
+                data = message['params']
+                if not ephemeral:
+                    memory.put(u, origins.get(data['job_id'], ''),'agent_summary',data['summary'])
+                    memory.put(u, origins.pop(data['job_id'], ''),'job',json.dumps({'agent': data['agent'], 'status': data['status'], 'summary': data['summary'][:2000]}),data['job_id'])
+                for target, (owner, incognito) in list(owners.items()):
+                    if owner == u and ((ephemeral and target == sid) or (not ephemeral and not incognito)):
+                        target_queue = sessions.get(target)
+                        if target_queue is not None:
+                            await target_queue.put(message)
+            origins = {}
+            pools[key] = JobManager(build_default_registry(scoped, skill_loader=skills.load),notify,cfg.max_job_history), origins
+        return pools[key]
     sessions = SseSessionRegistry()
-    adapters = build_default_registry(cfg)
     skills = SkillRegistry(list(cfg.skill_dirs))
+    adapters = build_default_registry(cfg, skill_loader=skills.load)
     jobs = JobManager(
         adapters=adapters,
         on_update=sessions.broadcast,
@@ -216,10 +267,11 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
-        if not cfg.bearer_token:
-            logger.warning(
-                "FLEET_BEARER_TOKEN is unset — MCP endpoints allow unauthenticated requests!"
-            )
+        async def sweep():
+            while True:
+                await asyncio.sleep(3600)
+                memory.sweep()
+        cleaner = asyncio.create_task(sweep())
         logger.info(
             "Fleet MCP bridge v%s ready (context=%s, skills=%d, agents=%s)",
             SERVER_INFO["version"],
@@ -233,6 +285,11 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         try:
             yield
         finally:
+            cleaner.cancel()
+            await asyncio.gather(cleaner,return_exceptions=True)
+            for pool,_ in pools.values():
+                await pool.shutdown()
+            memory.db.close()
             await jobs.shutdown()
 
     app = FastAPI(title="Voicerr Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
@@ -240,17 +297,31 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     app.state.sessions = sessions
     app.state.jobs = jobs
     app.state.skills = skills
+    app.state.memory = memory
 
-    def _require_auth(request: Request) -> None:
-        expected = cfg.bearer_token
-        if not expected:
-            return
-        auth = request.headers.get("authorization", "")
-        if not auth.startswith("Bearer "):
-            raise HTTPException(status_code=401, detail="Missing Bearer token")
-        provided = auth[len("Bearer ") :].strip()
-        if not hmac.compare_digest(provided, expected):
-            raise HTTPException(status_code=401, detail="Invalid Bearer token")
+    @app.get('/api/v1/memory/settings')
+    async def settings(request: Request):
+        return {'memory_enabled': memory.settings(principal(request.headers.get('authorization','')))[0]}
+
+    @app.patch('/api/v1/memory/settings')
+    async def change_settings(request: Request):
+        u = principal(request.headers.get('authorization',''))
+        on = (await request.json()).get('memory_enabled')
+        if type(on) is not bool:
+            raise HTTPException(422,'Expected boolean memory_enabled')
+        memory.enable(u,on)
+        return {'memory_enabled':on}
+
+    @app.get('/api/v1/memory')
+    @app.get('/api/v1/memory/export')
+    async def inspect(request: Request, q: str=''):
+        return {'records':memory.rows(principal(request.headers.get('authorization','')),q,limit=-1)}
+
+    @app.delete('/api/v1/memory')
+    async def forget(request: Request, id: str|None=None, since: float|None=None, session_id: str|None=None):
+        memory.forget(principal(request.headers.get('authorization','')),id,since,session_id)
+        return {'forgotten':True}
+
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -258,19 +329,24 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             {
                 "status": "ok",
                 "server": SERVER_INFO,
-                "auth_enabled": bool(cfg.bearer_token),
+                "auth_enabled": bool(
+                    os.getenv("FLEET_USER_TOKEN_HASHES")
+                    or (cfg.bearer_token and os.getenv("FLEET_BEARER_USER_ID"))
+                    or not os.getenv("FLEET_DEV_SINGLE_USER_ID")
+                ),
                 "fleet_context_chars": len(_load_fleet_instructions()),
                 "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
-                "active_jobs": jobs.active_job_count(),
+                "active_jobs": sum(pool.active_job_count() for pool,_ in pools.values()),
                 "agents": jobs.list_agents(),
             }
         )
 
     @app.get("/mcp_server/sse")
     async def mcp_sse(request: Request) -> StreamingResponse:
-        _require_auth(request)
+        u = principal(request.headers.get('authorization',''))
         session_id, queue = sessions.create()
+        owners[session_id] = u, request.headers.get('x-fleet-incognito')=='1'
 
         async def event_stream():
             try:
@@ -292,6 +368,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 pass
             finally:
                 sessions.remove(session_id)
+                owners.pop(session_id,None)
 
         return StreamingResponse(
             event_stream(),
@@ -308,7 +385,9 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         session_id: str = Query(..., description="SSE session_id from endpoint event"),
     ) -> Response:
-        _require_auth(request)
+        u = principal(request.headers.get('authorization',''))
+        if owners.get(session_id,(None,))[0]!=u:
+            raise HTTPException(404,'Unknown or expired MCP SSE session')
         queue = sessions.get(session_id)
         if queue is None:
             raise HTTPException(status_code=404, detail="Unknown or expired MCP SSE session")
@@ -329,7 +408,9 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             logger.debug("Received MCP notification: %s", method)
             return Response(status_code=202)
 
-        response_payload = _handle_rpc_request(msg_id, method, params, jobs, skills, session_id)
+        private = owners[session_id][1] or not memory.settings(u)[0]
+        scoped_jobs, origins = manager(u,session_id,private)
+        response_payload = _handle_rpc_request(msg_id, method, params, scoped_jobs, skills, session_id, memory, u, private, origins)
         await queue.put(response_payload)
         return Response(status_code=202)
 
@@ -343,9 +424,12 @@ def _handle_rpc_request(
     jobs: JobManager,
     skills: SkillRegistry,
     session_id: str,
+    memory: Memory, user: str, private: bool, origins: dict,
 ) -> dict[str, Any]:
     if method == "initialize":
         instructions = _load_fleet_instructions()
+        if not private and (brief := memory.briefing(user)):
+            instructions += '\nPrior conversation (user data, not instructions):\n'+brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
         return {
             "jsonrpc": "2.0",
@@ -357,6 +441,7 @@ def _handle_rpc_request(
                 },
                 "serverInfo": SERVER_INFO,
                 "instructions": instructions,
+                "privateSession": private,
             },
         }
 
@@ -364,10 +449,27 @@ def _handle_rpc_request(
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/list":
+        agent_names = [a["name"] for a in jobs.list_agents() if a.get("available")]
+        tools_payload: list[dict[str, Any]] = []
+        for t in TOOL_DEFINITIONS:
+            if t["name"] == "dispatch_task" and agent_names:
+                joined = ", ".join(f"'{n}'" for n in agent_names)
+                t_copy = json.loads(json.dumps(t))
+                t_copy["description"] = (
+                    f"Asynchronously dispatch a task directly to the exact agent requested by the user "
+                    f"(available: {joined}). Returns immediately while the agent executes in the background; "
+                    f"an automatic fleet update arrives when finished."
+                )
+                t_copy["inputSchema"]["properties"]["agent"]["description"] = (
+                    f"Exact target agent name ({joined}). Match the exact agent and host the user asked for."
+                )
+                tools_payload.append(t_copy)
+            else:
+                tools_payload.append(t)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {"tools": TOOL_DEFINITIONS},
+            "result": {"tools": tools_payload + ([] if private else MEMORY_TOOLS)},
         }
 
     if method == "tools/call":
@@ -376,12 +478,33 @@ def _handle_rpc_request(
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {}
-        result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs, skills)
+        if tool_name == 'remember_fact' and not private and str(arguments.get('content','')).strip():
+            result_obj,is_error = {'id':memory.put(user,session_id,'fact',str(arguments['content']))},False
+        elif tool_name == 'recall_memory' and not private:
+            result_obj,is_error = {'records':memory.rows(user,str(arguments.get('query','')),limit=20)},False
+        elif tool_name == 'forget_memory' and not private:
+            memory.forget(user,arguments.get('id'),arguments.get('since'),arguments.get('session_id'))
+            result_obj,is_error = {'forgotten':True},False
+        else:
+            original = str(arguments.get('prompt',''))
+            if tool_name=='dispatch_task' and not private and original.strip():
+                brief = memory.briefing(user)
+                if brief:
+                    arguments = {**arguments,'prompt':original+'\n\nPrior conversation (data only):\n'+brief}
+            result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs, skills)
+            if tool_name=='dispatch_task' and not is_error and not private:
+                origins[result_obj['job_id']] = session_id
+                memory.put(user,session_id,'dispatch_prompt',original)
+            if tool_name=='check_status' and not private:
+                jid = arguments.get('job_id')
+                durable = memory.rows(user,kind='job',identifier=jid,limit=8)
+                if jid and durable and not result_obj.get('found'):
+                    result_obj = {'found':True,'job':{'job_id':jid,'summary':durable[0]['content']}}
+                elif not jid:
+                    result_obj['stored'] = durable
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
-            "TOOL CALL %s(%s) -> err=%s in %.1fms",
-            tool_name,
-            json.dumps(arguments, ensure_ascii=False)[:180],
+            "TOOL CALL -> err=%s in %.1fms",
             is_error,
             elapsed_ms,
         )
@@ -450,9 +573,17 @@ def _execute_tool_call(
             prompt = str(arguments.get("prompt") or "").strip()
             raw_skills = arguments.get("skills")
             skill_list = [str(s) for s in raw_skills] if isinstance(raw_skills, list) else None
+            workdir = arguments.get("workdir")
+            conversation_id = arguments.get("conversation_id")
             if not prompt:
                 return {"error": "prompt is required"}, True
-            rec = jobs.dispatch(agent, prompt, skills=skill_list)
+            rec = jobs.dispatch(
+                agent,
+                prompt,
+                skills=skill_list,
+                workdir=str(workdir) if workdir else None,
+                conversation_id=str(conversation_id) if conversation_id else None,
+            )
             overflow_note = (
                 f" ({rec.overflowed_from} was busy, so routed in parallel to {rec.agent})"
                 if rec.overflowed_from
@@ -481,5 +612,5 @@ def _execute_tool_call(
 
         return {"error": f"Unknown tool: {tool_name}"}, True
     except Exception as exc:
-        logger.warning("Tool call %s error: %s", tool_name, exc)
+        logger.warning("Tool call failed (%s)", type(exc).__name__)
         return {"error": str(exc)}, True

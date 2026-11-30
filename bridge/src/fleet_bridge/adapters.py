@@ -39,6 +39,8 @@ _TOOL_PROGRESS_LABELS: dict[str, str] = {
 
 
 _SAFE_SKILL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
+_SAFE_CONVO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
+_SAFE_REMOTE_DIR_RE = re.compile(r"^[A-Za-z0-9._/~-]{1,200}$")
 
 
 def _sanitize_skills(skills: list[str] | None) -> list[str]:
@@ -50,6 +52,87 @@ def _sanitize_skills(skills: list[str] | None) -> list[str]:
         if val and _SAFE_SKILL_RE.match(val):
             clean.append(val)
     return clean
+
+
+def _sanitize_conversation_id(conversation_id: str | None) -> str | None:
+    if not conversation_id:
+        return None
+    val = str(conversation_id).strip()
+    return val if _SAFE_CONVO_ID_RE.match(val) else None
+
+
+def _resolve_local_workdir(requested: str | None, fallback: str | None) -> str | None:
+    if requested:
+        raw = str(requested).strip()
+        home = os.path.realpath(os.path.expanduser("~"))
+        candidates = [
+            os.path.expanduser(raw),
+            os.path.join(home, "code", raw),
+            os.path.join(home, raw),
+        ]
+        for cand in candidates:
+            real = os.path.realpath(cand)
+            if (real == home or real.startswith(home + os.sep)) and os.path.isdir(real):
+                return real
+    if fallback and os.path.isdir(fallback):
+        return fallback
+    return None
+
+
+def _format_skills_context(
+    skills: list[str] | None,
+    skill_loader: Callable[[str], dict] | None,
+) -> str:
+    safe_skills = _sanitize_skills(skills)
+    if not safe_skills:
+        return ""
+    if skill_loader is None:
+        return f"Requested skills to follow if available: {', '.join(safe_skills)}"
+    blocks: list[str] = []
+    for skill_name in safe_skills[:3]:
+        try:
+            loaded = skill_loader(skill_name)
+        except Exception:
+            loaded = {}
+        if loaded.get("found") and loaded.get("instructions"):
+            instr = str(loaded["instructions"]).strip()[:3200]
+            blocks.append(f"### Skill: {loaded.get('name', skill_name)}\n{instr}")
+        else:
+            blocks.append(f"### Skill requested: {skill_name} (not found locally)")
+    return "\n\n".join(blocks)
+
+
+def _parse_agy_json_output(raw: str, rc: int, stderr: str) -> str:
+    stripped = raw.strip()
+    if stripped:
+        try:
+            payload = json.loads(stripped)
+            if isinstance(payload, dict):
+                if payload.get("error"):
+                    raise RuntimeError(f"agy error: {str(payload['error'])[:300]}")
+                resp = payload.get("response")
+                if isinstance(resp, str) and resp.strip():
+                    return resp.strip()
+                denied = payload.get("denied_actions") or []
+                if denied:
+                    names = ", ".join(
+                        str(d.get("display_name") or d.get("action") or "tool")
+                        for d in denied
+                        if isinstance(d, dict)
+                    )
+                    return (
+                        f"Antigravity could not complete that automatically because a tool "
+                        f"action ({names}) requires interactive approval in headless mode."
+                    )
+                return "Antigravity finished without returning a text response."
+        except json.JSONDecodeError:
+            pass
+
+    if rc != 0:
+        detail = (stderr or stripped).strip()
+        raise RuntimeError(f"agy exited with code {rc}: {detail[:300]}")
+
+    return stripped
 
 
 @dataclass(frozen=True)
@@ -73,6 +156,8 @@ class AgentAdapter(ABC):
         prompt: str,
         on_progress: ProgressCallback | None = None,
         skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
     ) -> str:
         """Execute a prompt asynchronously and return raw text output."""
 
@@ -186,18 +271,21 @@ class HermesAdapter(AgentAdapter):
         prompt: str,
         on_progress: ProgressCallback | None = None,
         skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError(f"Hermes binary not found: {self._bin}")
 
         session_name = self._effective_session_name()
         safe_skills = _sanitize_skills(skills)
+        effective_workdir = _resolve_local_workdir(workdir, self._workdir)
         cmd: list[str] = [self._bin]
         if self._profile:
             cmd.extend(["-p", self._profile])
         cmd.extend(["chat", "-Q", "--query-file", "-", "--format", "stream-json"])
-        if self._workdir and os.path.isdir(self._workdir):
-            cmd.extend(["--in", self._workdir])
+        if effective_workdir:
+            cmd.extend(["--in", effective_workdir])
         if session_name:
             cmd.extend(["--continue", session_name, "--create-if-missing"])
         else:
@@ -214,7 +302,7 @@ class HermesAdapter(AgentAdapter):
 
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
-                cwd=self._workdir if self._workdir and os.path.isdir(self._workdir) else None,
+                cwd=effective_workdir,
                 stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
@@ -325,6 +413,8 @@ class RemoteHermesAdapter(AgentAdapter):
         prompt: str,
         on_progress: ProgressCallback | None = None,
         skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError("Remote SSH Hermes adapter is not configured")
@@ -371,6 +461,7 @@ class AgyCliAdapter(AgentAdapter):
         timeout_sec: int = 240,
         effort: str = "low",
         skip_permissions: bool = False,
+        skill_loader: Callable[[str], dict] | None = None,
     ) -> None:
         resolved = shutil.which(agy_bin)
         self._bin = resolved or agy_bin
@@ -378,6 +469,7 @@ class AgyCliAdapter(AgentAdapter):
         self._timeout_sec = timeout_sec
         self._effort = effort
         self._skip_permissions = skip_permissions
+        self._skill_loader = skill_loader
         self.info = AgentInfo(
             name=name,
             kind="agy",
@@ -385,47 +477,43 @@ class AgyCliAdapter(AgentAdapter):
             available=resolved is not None,
         )
 
-    async def _get_recent_conversations_context(self) -> str:
-        """Fetch recent Antigravity conversation titles so headless agy can answer history questions without Bash."""
-        try:
-            rc, stdout, _ = await _run_subprocess(
-                [self._bin, "conversations", "list"],
-                cwd=self._workdir,
-                timeout_sec=10,
-            )
-            if rc == 0 and stdout.strip():
-                lines = stdout.strip().splitlines()[:18]
-                return "\n".join(lines)
-        except Exception:
-            logger.debug("Could not fetch agy conversations list", exc_info=True)
-        return ""
-
     async def run(
         self,
         prompt: str,
         on_progress: ProgressCallback | None = None,
         skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError(f"agy binary not found: {self._bin}")
 
         if on_progress:
             on_progress("loading Antigravity context")
-        recent_convos = await self._get_recent_conversations_context()
-        context_parts = [
-            "You are answering a live voice request via headless CLI. "
-            "Respond quickly and concisely in 2-4 plain spoken sentences (no markdown). "
-            "If the recent conversations snapshot below already answers the question, reply immediately without running tools."
-        ]
-        if not self._skip_permissions:
-            context_parts.append(
+
+        effective_workdir = _resolve_local_workdir(workdir, self._workdir)
+        safe_conv_id = _sanitize_conversation_id(conversation_id)
+        skills_ctx = _format_skills_context(skills, self._skill_loader)
+
+        if self._skip_permissions:
+            context_parts = [
+                "You are executing a live voice-dispatched task via Antigravity CLI on this machine. "
+                "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
+                "the requested task (don't just describe a plan unless asked for a plan). "
+                "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
+                "or raw paths) summarizing exactly what you did, verification results, and any PR/commit/issue status."
+            ]
+        else:
+            context_parts = [
+                "You are answering a live voice request via headless CLI. "
+                "Respond quickly and concisely in 2-4 plain spoken sentences (no markdown).",
                 "Note: Shell/Bash commands require interactive approval and will be denied in this "
-                "headless mode — never call Bash; only use read-only file tools if truly needed."
-            )
-        if recent_convos:
-            context_parts.append(
-                f"Recent saved Antigravity conversations (local machine):\n{recent_convos}"
-            )
+                "headless mode — never call Bash; only use read-only file tools if truly needed.",
+            ]
+
+        if skills_ctx:
+            context_parts.append(f"Preloaded skills:\n{skills_ctx}")
+
         context_parts.append(f"User request: {prompt}")
         full_prompt = "\n\n".join(context_parts)
 
@@ -433,66 +521,170 @@ class AgyCliAdapter(AgentAdapter):
             self._bin,
             "--output-format",
             "json",
-            "--disable-slash-commands",
             "--print-timeout",
             f"{self._timeout_sec}s",
         ]
+        if not self._skip_permissions:
+            cmd.append("--disable-slash-commands")
         if self._effort:
             cmd.extend(["--effort", self._effort])
         if self._skip_permissions:
             cmd.append("--dangerously-skip-permissions")
+        if safe_conv_id:
+            cmd.extend(["--resume", safe_conv_id])
         cmd.append(f"-p={full_prompt}")
 
         if on_progress:
             on_progress("running agy")
-        logger.info("Running agy adapter %s (skip_permissions=%s)", self.info.name, self._skip_permissions)
+        logger.info(
+            "Running agy adapter %s (cwd=%s, skip_permissions=%s, resume=%s)",
+            self.info.name,
+            effective_workdir,
+            self._skip_permissions,
+            bool(safe_conv_id),
+        )
         rc, stdout, stderr = await _run_subprocess(
             cmd,
-            cwd=self._workdir,
+            cwd=effective_workdir,
             stdin_text=None,
             timeout_sec=self._timeout_sec + 30,
         )
-
-        raw = stdout.strip()
-        if raw:
-            try:
-                payload = json.loads(raw)
-                if isinstance(payload, dict):
-                    if payload.get("error"):
-                        raise RuntimeError(f"agy error: {str(payload['error'])[:300]}")
-                    resp = payload.get("response")
-                    if isinstance(resp, str) and resp.strip():
-                        return resp.strip()
-                    denied = payload.get("denied_actions") or []
-                    if denied:
-                        names = ", ".join(
-                            str(d.get("display_name") or d.get("action") or "tool")
-                            for d in denied
-                            if isinstance(d, dict)
-                        )
-                        return (
-                            f"Antigravity could not complete that automatically because a tool "
-                            f"action ({names}) requires interactive approval in headless mode."
-                        )
-                    return "Antigravity finished without returning a text response."
-            except json.JSONDecodeError:
-                pass
-
-        if rc != 0:
-            detail = (stderr or stdout).strip()
-            raise RuntimeError(f"agy exited with code {rc}: {detail[:300]}")
-
-        return raw
+        return _parse_agy_json_output(stdout, rc, stderr)
 
 
-def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
+class RemoteAgyAdapter(AgentAdapter):
+    """Direct SSH adapter to run Antigravity CLI (`agy`) on a remote workstation without a Hermes hop."""
+
+    def __init__(
+        self,
+        *,
+        name: str = "agy_workstation",
+        ssh_host: str,
+        remote_agy_bin: str = "~/.local/bin/agy",
+        default_workdir: str = "",
+        timeout_sec: int = 300,
+        effort: str = "medium",
+        skip_permissions: bool = False,
+        skill_loader: Callable[[str], dict] | None = None,
+    ) -> None:
+        ssh_bin = shutil.which("ssh")
+        self._ssh_bin = ssh_bin or "ssh"
+        self._ssh_host = ssh_host
+        self._remote_bin = remote_agy_bin
+        self._default_workdir = default_workdir.strip()
+        self._timeout_sec = timeout_sec
+        self._effort = effort
+        self._skip_permissions = skip_permissions
+        self._skill_loader = skill_loader
+        mode_note = (
+            "full autonomous coding, git/gh, and shell execution"
+            if skip_permissions
+            else "read-only codebase analysis"
+        )
+        self.info = AgentInfo(
+            name=name,
+            kind="remote_agy",
+            description=(
+                f"Direct remote Antigravity (`agy` CLI) over SSH ({mode_note}, "
+                "no Hermes middleman)."
+            ),
+            available=bool(ssh_bin and ssh_host and remote_agy_bin),
+        )
+
+    def _safe_cd_prefix(self, requested: str | None) -> str:
+        raw = (requested or self._default_workdir or "").strip()
+        if not raw or not _SAFE_REMOTE_DIR_RE.match(raw):
+            return ""
+        if raw == "~":
+            return 'cd "$HOME" && '
+        if raw.startswith("~/"):
+            return f'cd "$HOME"/{shlex.quote(raw[2:])} && '
+        return f"cd {shlex.quote(raw)} && "
+
+    async def run(
+        self,
+        prompt: str,
+        on_progress: ProgressCallback | None = None,
+        skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
+    ) -> str:
+        if not self.info.available:
+            raise RuntimeError("Remote SSH agy adapter is not configured")
+        if on_progress:
+            on_progress(f"connecting to {self.info.name}")
+
+        safe_conv_id = _sanitize_conversation_id(conversation_id)
+        skills_ctx = _format_skills_context(skills, self._skill_loader)
+
+        if self._skip_permissions:
+            context_parts = [
+                "You are executing a live voice-dispatched task via Antigravity CLI on this workstation. "
+                "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
+                "the requested task (don't just describe a plan unless asked for a plan). "
+                "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
+                "or raw paths) summarizing exactly what you did and any PR/commit/issue status."
+            ]
+        else:
+            context_parts = [
+                "You are answering a live voice request via headless CLI on this workstation. "
+                "Respond concisely in 2-4 plain spoken sentences (no markdown)."
+            ]
+
+        if skills_ctx:
+            context_parts.append(f"Preloaded skills:\n{skills_ctx}")
+        context_parts.append(f"User request: {prompt}")
+        full_prompt = "\n\n".join(context_parts)
+
+        flags = [
+            "--output-format",
+            "json",
+            "--print-timeout",
+            f"{self._timeout_sec}s",
+        ]
+        if not self._skip_permissions:
+            flags.append("--disable-slash-commands")
+        if self._effort:
+            flags.extend(["--effort", shlex.quote(self._effort)])
+        if self._skip_permissions:
+            flags.append("--dangerously-skip-permissions")
+        if safe_conv_id:
+            flags.extend(["--resume", shlex.quote(safe_conv_id)])
+
+        cd_prefix = self._safe_cd_prefix(workdir)
+        remote_script = (
+            f'{cd_prefix}PROMPT="$(cat)" && '
+            f'{self._remote_bin} {" ".join(flags)} -p="$PROMPT"'
+        )
+        cmd = [
+            self._ssh_bin,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            self._ssh_host,
+            remote_script,
+        ]
+        logger.info("Running RemoteAgyAdapter %s via SSH (skip_permissions=%s)", self.info.name, self._skip_permissions)
+        rc, stdout, stderr = await _run_subprocess(
+            cmd,
+            stdin_text=full_prompt,
+            timeout_sec=self._timeout_sec + 30,
+        )
+        return _parse_agy_json_output(stdout, rc, stderr)
+
+
+def build_default_registry(
+    config: BridgeConfig,
+    skill_loader: Callable[[str], dict] | None = None,
+) -> dict[str, AgentAdapter]:
     adapters: dict[str, AgentAdapter] = {}
 
     hermes_default = HermesAdapter(
         name="hermes",
         description=(
-            f"Primary Hermes agent (default profile, daily-rotated '{config.hermes_session}' "
-            "session). Best for shell/GitHub/network tasks, system checks, and remote fleet ops."
+            f"Primary local Hermes agent (default profile, daily-rotated '{config.hermes_session}' "
+            "session). Great for local shell/system checks, GitHub CLI, and Hermes workflows."
         ),
         hermes_bin=config.hermes_bin,
         profile=None,
@@ -506,7 +698,7 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
     hermes_worker = HermesAdapter(
         name="hermes_worker",
         description=(
-            "Fresh parallel Hermes agent (one-shot session). Used automatically when "
+            "Fresh parallel local Hermes agent (one-shot session). Used automatically when "
             "'hermes' is busy or for concurrent independent tasks."
         ),
         hermes_bin=config.hermes_bin,
@@ -522,7 +714,7 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
         hermes_doer = HermesAdapter(
             name="hermes_doer",
             description=(
-                f"Hermes 'doer' profile (daily-rotated '{config.hermes_doer_session}' session)."
+                f"Local Hermes 'doer' profile (daily-rotated '{config.hermes_doer_session}' session)."
             ),
             hermes_bin=config.hermes_bin,
             profile="doer",
@@ -544,15 +736,36 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
         adapters[remote.info.name] = remote
 
     if config.enable_agy:
+        agy_desc = (
+            "Local Antigravity coding agent (`agy` CLI) with full autonomous execution "
+            "(code edits, GitHub issues/PRs via gh, tests, git, and session history)."
+            if config.agy_skip_permissions
+            else "Local Antigravity agent (`agy` CLI) for read-only codebase analysis."
+        )
         agy = AgyCliAdapter(
             name="agy",
-            description="Antigravity agent (`agy` CLI) for local codebase analysis and Antigravity session history.",
+            description=agy_desc,
             agy_bin=config.agy_bin,
             workdir=config.workdir,
             timeout_sec=config.agy_timeout_sec,
             effort=config.agy_effort,
             skip_permissions=config.agy_skip_permissions,
+            skill_loader=skill_loader,
         )
         adapters[agy.info.name] = agy
+
+    if config.remote_ssh_host and config.remote_agy_bin:
+        remote_agy_name = shlex.quote(config.remote_agy_name).strip("'")
+        remote_agy = RemoteAgyAdapter(
+            name=remote_agy_name,
+            ssh_host=config.remote_ssh_host,
+            remote_agy_bin=config.remote_agy_bin,
+            default_workdir=config.remote_agy_workdir,
+            timeout_sec=config.agy_timeout_sec,
+            effort=config.agy_effort,
+            skip_permissions=config.remote_agy_skip_permissions,
+            skill_loader=skill_loader,
+        )
+        adapters[remote_agy.info.name] = remote_agy
 
     return adapters

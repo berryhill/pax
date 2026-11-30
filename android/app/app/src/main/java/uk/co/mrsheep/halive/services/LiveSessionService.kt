@@ -246,13 +246,14 @@ class LiveSessionService : Service(), AppLogger {
                 val mcp = McpClientManager(
                     baseUrl = fleetUrl,
                     bearerToken = app.fleetBearerToken,
+                    incognito = uk.co.mrsheep.halive.core.FleetConfig.incognito(this@LiveSessionService),
                     sharedHttpClient = app.sharedHttpClient,
                     onServerNotification = { summary ->
                         serviceScope.launch {
                             if (_isSessionActive.value) {
                                 val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
                                     .format(java.util.Date())
-                                Log.i(TAG, "Queueing Fleet SSE update for Gemini Live: $summary")
+                                Log.i(TAG, "Queueing Fleet SSE update for Gemini Live")
                                 try {
                                     conversationService?.sendFleetUpdate("[Fleet update]: $summary")
                                     addLogEntry(

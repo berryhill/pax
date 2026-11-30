@@ -22,6 +22,10 @@ class BridgeConfig:
     remote_ssh_host: str = ""
     remote_agent_name: str = "remote_hermes"
     remote_hermes_bin: str = "~/.local/bin/hermes"
+    remote_agy_name: str = "agy_workstation"
+    remote_agy_bin: str = ""
+    remote_agy_workdir: str = ""
+    remote_agy_skip_permissions: bool = False
     skill_dirs: tuple[tuple[str, Path], ...] = field(default_factory=tuple)
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
@@ -72,6 +76,15 @@ class BridgeConfig:
             remote_hermes_bin=os.environ.get(
                 "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
             ).strip(),
+            remote_agy_name=os.environ.get("FLEET_REMOTE_AGY_NAME", "agy_workstation").strip()
+            or "agy_workstation",
+            remote_agy_bin=os.environ.get("FLEET_REMOTE_AGY_BIN", "").strip(),
+            remote_agy_workdir=os.environ.get("FLEET_REMOTE_AGY_WORKDIR", "").strip(),
+            remote_agy_skip_permissions=os.environ.get(
+                "FLEET_REMOTE_AGY_SKIP_PERMISSIONS",
+                os.environ.get("AGY_SKIP_PERMISSIONS", "0"),
+            ).lower()
+            in ("1", "true", "yes"),
             skill_dirs=parsed_skill_dirs,
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),

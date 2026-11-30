@@ -118,7 +118,7 @@ class SessionPreparer(
                             toolName = "System Startup",
                             parameters = "Model: $model, Voice: $voice",
                             success = true,
-                            result = "$toolsSection\n\nGenerated System Prompt:\n\n$systemPrompt"
+                            result = toolsSection
                     )
             )
 

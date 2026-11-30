@@ -30,6 +30,8 @@ class JobRecord:
     step_count: int = 0
     overflowed_from: str | None = None
     skills: tuple[str, ...] = ()
+    workdir: str | None = None
+    conversation_id: str | None = None
     raw_output: str = ""
     spoken_summary: str = ""
     error: str = ""
@@ -83,12 +85,30 @@ class JobManager:
         key = agent_name.strip().lower()
         if key in self._adapters:
             return self._adapters[key]
+        remote_agy_name = next(
+            (name for name, a in self._adapters.items() if a.info.kind == "remote_agy"),
+            "agy_workstation",
+        )
+        remote_hermes_name = next(
+            (name for name, a in self._adapters.items() if a.info.kind == "remote_hermes"),
+            "remote_hermes",
+        )
         aliases = {
             "default": "hermes",
+            "local_hermes": "hermes",
+            "hermes_local": "hermes",
             "doer": "hermes_doer",
             "worker": "hermes_worker",
             "antigravity": "agy",
             "aggy": "agy",
+            "local_agy": "agy",
+            "agy_local": "agy",
+            "laptop_agy": "agy",
+            "agy_laptop": "agy",
+            "remote_agy": remote_agy_name,
+            "workstation_agy": remote_agy_name,
+            "agy_remote": remote_agy_name,
+            "remote_hermes": remote_hermes_name,
         }
         mapped = aliases.get(key)
         if mapped and mapped in self._adapters:
@@ -101,6 +121,8 @@ class JobManager:
         agent_name: str,
         prompt: str,
         skills: list[str] | None = None,
+        workdir: str | None = None,
+        conversation_id: str | None = None,
     ) -> JobRecord:
         adapter = self.resolve_agent(agent_name)
         if not adapter.info.available:
@@ -116,7 +138,7 @@ class JobManager:
                 adapter = worker
                 logger.info("hermes is busy; auto-overflowing task to parallel hermes_worker")
 
-        job_id = f"job-{uuid.uuid4().hex[:6]}"
+        job_id = f"job-{uuid.uuid4().hex}"
         clean_skills = tuple(str(s).strip() for s in (skills or []) if str(s).strip())
         record = JobRecord(
             job_id=job_id,
@@ -124,6 +146,12 @@ class JobManager:
             prompt=prompt.strip(),
             overflowed_from=overflowed_from,
             skills=clean_skills,
+            workdir=workdir.strip() if isinstance(workdir, str) and workdir.strip() else None,
+            conversation_id=(
+                conversation_id.strip()
+                if isinstance(conversation_id, str) and conversation_id.strip()
+                else None
+            ),
         )
         self._jobs[job_id] = record
         self._trim_history()
@@ -163,6 +191,8 @@ class JobManager:
                 record.prompt,
                 on_progress=_on_progress,
                 skills=list(record.skills) if record.skills else None,
+                workdir=record.workdir,
+                conversation_id=record.conversation_id,
             )
             record.raw_output = raw
             record.spoken_summary = summarize_for_speech(raw)
@@ -208,7 +238,7 @@ class JobManager:
             record.spoken_summary = summarize_for_speech(
                 f"{record.agent} hit an error on \"{topic}\": {exc}"
             )
-            logger.exception("Job %s (%s) failed", record.job_id, record.agent)
+            logger.warning("Job %s (%s) failed: %s", record.job_id, record.agent, type(exc).__name__)
             pending = self._pending_jobs_note(record.job_id)
             await self._emit_update(record, f"{record.spoken_summary}{pending}")
 

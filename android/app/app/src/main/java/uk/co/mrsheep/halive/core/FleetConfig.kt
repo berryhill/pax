@@ -39,6 +39,11 @@ object FleetConfig {
         return getPrefs(context).getString(KEY_BEARER_TOKEN, null)?.takeIf { it.isNotBlank() }
     }
 
+    fun incognito(context: Context) = getPrefs(context).getBoolean("incognito", false)
+    fun setIncognito(context: Context, enabled: Boolean) {
+        getPrefs(context).edit().putBoolean("incognito", enabled).apply()
+    }
+
     fun hasBearerToken(context: Context): Boolean {
         return !getBearerToken(context).isNullOrBlank()
     }

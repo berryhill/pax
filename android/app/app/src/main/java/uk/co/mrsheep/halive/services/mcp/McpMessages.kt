@@ -59,6 +59,7 @@ data class InitializeResult(
     val protocolVersion: String,
     val capabilities: ServerCapabilities,
     val serverInfo: ServerInfo,
+    val privateSession: Boolean = false,
     val instructions: String? = null
 )
 
