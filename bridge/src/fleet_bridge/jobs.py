@@ -9,7 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Literal
 
-from .adapters import AgentAdapter, AgentInfo
+from .adapters import AgentAdapter
 from .summarizer import summarize_for_speech
 
 logger = logging.getLogger(__name__)
@@ -26,6 +26,9 @@ class JobRecord:
     status: JobStatus = "running"
     created_at: float = field(default_factory=time.time)
     finished_at: float | None = None
+    current_step: str = "starting"
+    step_count: int = 0
+    overflowed_from: str | None = None
     raw_output: str = ""
     spoken_summary: str = ""
     error: str = ""
@@ -40,6 +43,10 @@ class JobRecord:
             "elapsed_seconds": elapsed,
             "task_preview": self.prompt[:80] + ("..." if len(self.prompt) > 80 else ""),
         }
+        if self.status == "running":
+            data["current_step"] = self.current_step
+            if self.step_count > 0:
+                data["steps_completed"] = self.step_count
         if self.spoken_summary:
             data["summary"] = self.spoken_summary
         if self.error:
@@ -65,6 +72,7 @@ class JobManager:
                 "name": adapter.info.name,
                 "kind": adapter.info.kind,
                 "available": adapter.info.available,
+                "busy": adapter.is_busy,
                 "description": adapter.info.description,
             }
             for adapter in self._adapters.values()
@@ -74,7 +82,6 @@ class JobManager:
         key = agent_name.strip().lower()
         if key in self._adapters:
             return self._adapters[key]
-        # Friendly aliases for spoken names (e.g. "doer", "antigravity")
         aliases = {
             "default": "hermes",
             "doer": "hermes_doer",
@@ -93,11 +100,22 @@ class JobManager:
         if not adapter.info.available:
             raise RuntimeError(f"Agent '{adapter.info.name}' is currently unavailable.")
 
+        # Busy-overflow: if primary persistent 'hermes' is currently locked on a long task,
+        # route the new request in parallel to 'hermes_worker' so it never stalls in a queue.
+        overflowed_from: str | None = None
+        if adapter.info.name == "hermes" and adapter.is_busy:
+            worker = self._adapters.get("hermes_worker")
+            if worker and worker.info.available:
+                overflowed_from = "hermes"
+                adapter = worker
+                logger.info("hermes is busy; auto-overflowing task to parallel hermes_worker")
+
         job_id = f"job-{uuid.uuid4().hex[:6]}"
         record = JobRecord(
             job_id=job_id,
             agent=adapter.info.name,
             prompt=prompt.strip(),
+            overflowed_from=overflowed_from,
         )
         self._jobs[job_id] = record
         self._trim_history()
@@ -109,18 +127,25 @@ class JobManager:
         return record
 
     async def _execute_job(self, record: JobRecord, adapter: AgentAdapter) -> None:
+        def _on_progress(step: str) -> None:
+            record.current_step = step
+            record.step_count += 1
+            logger.debug("Job %s (%s) progress #%d: %s", record.job_id, record.agent, record.step_count, step)
+
         try:
-            raw = await adapter.run(record.prompt)
+            raw = await adapter.run(record.prompt, on_progress=_on_progress)
             record.raw_output = raw
             record.spoken_summary = summarize_for_speech(raw)
             record.status = "completed"
+            record.current_step = "completed"
             record.finished_at = time.time()
             elapsed = round(record.finished_at - record.created_at, 1)
             logger.info(
-                "Job %s (%s) completed in %.1fs (raw=%d chars, handoff=%d chars)",
+                "Job %s (%s) completed in %.1fs (%d steps, raw=%d chars, handoff=%d chars)",
                 record.job_id,
                 record.agent,
                 elapsed,
+                record.step_count,
                 len(raw),
                 len(record.spoken_summary),
             )
@@ -130,13 +155,14 @@ class JobManager:
             )
         except asyncio.CancelledError:
             record.status = "cancelled"
+            record.current_step = "cancelled"
             record.finished_at = time.time()
             record.spoken_summary = f"Cancelled {record.agent} task."
             logger.info("Job %s (%s) cancelled", record.job_id, record.agent)
-            # Cancelled explicitly by user; no surprise push-back needed
             raise
         except asyncio.TimeoutError:
             record.status = "failed"
+            record.current_step = "timed out"
             record.finished_at = time.time()
             record.error = "Timed out"
             record.spoken_summary = f"{record.agent} timed out before finishing."
@@ -144,6 +170,7 @@ class JobManager:
             await self._emit_update(record, record.spoken_summary)
         except Exception as exc:
             record.status = "failed"
+            record.current_step = "failed"
             record.finished_at = time.time()
             record.error = str(exc)[:300]
             record.spoken_summary = summarize_for_speech(
@@ -200,7 +227,7 @@ class JobManager:
             "cancelled": True,
             "job_id": rec.job_id,
             "agent": rec.agent,
-            "message": f"Cancellation requested for {rec.agent} job {rec.job_id}.",
+            "message": f"Cancellation requested for {rec.agent} task.",
         }
 
     def active_job_count(self) -> int:

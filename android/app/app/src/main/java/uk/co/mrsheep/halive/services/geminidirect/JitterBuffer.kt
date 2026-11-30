@@ -24,6 +24,7 @@ import kotlin.concurrent.withLock
 class JitterBuffer(
     private val capacity: Int,
     private val preBufferThreshold: Int,
+    private val reBufferThreshold: Int = preBufferThreshold / 2,
     private val sampleRate: Int = 24000,
     private val bytesPerSample: Int = 2
 ) {
@@ -45,12 +46,14 @@ class JitterBuffer(
 
     /**
      * Whether enough audio has been buffered to start playback.
-     * Reset by [clear] and by an underrun (empty buffer during playback), so
-     * each resumption accumulates a fresh cushion.
+     * Reset by [clear] and by an underrun (empty buffer during playback).
      */
     @Volatile
     var isPreBuffered = false
         private set
+
+    /** Active threshold: full [preBufferThreshold] on turn start, lighter [reBufferThreshold] after mid-turn dips. */
+    private var activeThreshold: Int = preBufferThreshold
 
     /** When pre-buffering was last (re-)armed, for the flush timeout. */
     private var preBufferArmedAtNs = System.nanoTime()
@@ -81,8 +84,8 @@ class JitterBuffer(
             writePos = (writePos + length) % capacity
             bufferedBytes += length
 
-            // Check if we've reached pre-buffer threshold
-            if (!isPreBuffered && bufferedBytes >= preBufferThreshold) {
+            // Check if we've reached active pre-buffer threshold
+            if (!isPreBuffered && bufferedBytes >= activeThreshold) {
                 isPreBuffered = true
             }
 
@@ -103,7 +106,7 @@ class JitterBuffer(
      * @param maxWaitMs Maximum time to wait for data if buffer is empty
      * @return Number of bytes read (0 if underrun after wait)
      */
-    fun read(dest: ByteArray, maxWaitMs: Long = 10): Int {
+    fun read(dest: ByteArray, maxWaitMs: Long = 35): Int {
         lock.withLock {
             // Don't start reading until pre-buffered
             if (!isPreBuffered) {
@@ -126,16 +129,15 @@ class JitterBuffer(
 
             val toRead = minOf(dest.size, bufferedBytes)
             if (toRead == 0) {
-                // Underrun - wait briefly for more data
+                // Underrun - wait briefly for in-flight packet before re-arming
                 dataAvailable.await(maxWaitMs, TimeUnit.MILLISECONDS)
                 val availableAfterWait = minOf(dest.size, bufferedBytes)
                 if (availableAfterWait > 0) {
                     return copyOut(dest, availableAfterWait)
                 }
-                // True underrun: re-arm pre-buffering so playback resumes with
-                // a full cushion instead of chunk-by-chunk micro-gaps, which
-                // sound like clipped words
+                // True underrun: re-arm with lighter mid-turn cushion to minimize audible stutter
                 isPreBuffered = false
+                activeThreshold = reBufferThreshold
                 preBufferArmedAtNs = System.nanoTime()
                 return 0
             }
@@ -171,6 +173,7 @@ class JitterBuffer(
             readPos = 0
             bufferedBytes = 0
             isPreBuffered = false
+            activeThreshold = preBufferThreshold
             preBufferArmedAtNs = System.nanoTime()
         }
     }

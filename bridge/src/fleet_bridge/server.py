@@ -397,12 +397,17 @@ def _execute_tool_call(
             if not prompt:
                 return {"error": "prompt is required"}, True
             rec = jobs.dispatch(agent, prompt)
+            overflow_note = (
+                f" ({rec.overflowed_from} was busy, so routed in parallel to {rec.agent})"
+                if rec.overflowed_from
+                else ""
+            )
             return {
                 "job_id": rec.job_id,
                 "agent": rec.agent,
                 "status": "dispatched",
                 "message": (
-                    f"Task sent to {rec.agent}. Briefly acknowledge to the user without "
+                    f"Task sent to {rec.agent}{overflow_note}. Briefly acknowledge to the user without "
                     "reading the job_id aloud, keep chatting naturally, and wait for the "
                     "automatic fleet update."
                 ),

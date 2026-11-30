@@ -1,17 +1,40 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
 import json
 import logging
 import os
+import shlex
 import shutil
 import signal
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
 
 from .config import BridgeConfig
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[str], None]
+
+_VOICE_HERMES_PREAMBLE = (
+    "[Voice request: reply concisely in 3-5 clear spoken sentences with key findings first. "
+    "Avoid markdown/tables/long paths, and aim to answer within ~25 seconds rather than "
+    "exhaustively scanning dozens of files unless explicitly asked.]\n\n"
+)
+
+_TOOL_PROGRESS_LABELS: dict[str, str] = {
+    "terminal": "running shell check",
+    "session_search": "searching past sessions",
+    "search_files": "searching files",
+    "read_file": "reading files",
+    "write_file": "updating files",
+    "patch": "editing code",
+    "skill_view": "loading skill context",
+    "delegate_task": "checking subagents",
+    "web_search": "searching the web",
+}
 
 
 @dataclass(frozen=True)
@@ -25,8 +48,12 @@ class AgentInfo:
 class AgentAdapter(ABC):
     info: AgentInfo
 
+    @property
+    def is_busy(self) -> bool:
+        return False
+
     @abstractmethod
-    async def run(self, prompt: str) -> str:
+    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
         """Execute a prompt asynchronously and return raw text output."""
 
 
@@ -94,7 +121,7 @@ async def _terminate_process_group(proc: asyncio.subprocess.Process) -> None:
 
 
 class HermesAdapter(AgentAdapter):
-    """Runs Hermes Agent non-interactively against a persistent or one-shot session."""
+    """Runs Hermes Agent non-interactively with stream-json live step progress."""
 
     def __init__(
         self,
@@ -103,18 +130,19 @@ class HermesAdapter(AgentAdapter):
         description: str,
         hermes_bin: str,
         profile: str | None = None,
-        session_name: str | None = None,
+        session_prefix: str | None = None,
+        rotate_daily: bool = True,
         workdir: str | None = None,
         run_budget_sec: int = 240,
     ) -> None:
         resolved = shutil.which(hermes_bin)
         self._bin = resolved or hermes_bin
         self._profile = profile
-        self._session_name = session_name
+        self._session_prefix = session_prefix
+        self._rotate_daily = rotate_daily
         self._workdir = workdir
         self._run_budget_sec = run_budget_sec
-        # Serialize turns on the same persistent Hermes session to prevent state races
-        self._session_lock = asyncio.Lock() if session_name else None
+        self._session_lock = asyncio.Lock() if session_prefix else None
         self.info = AgentInfo(
             name=name,
             kind="hermes",
@@ -122,46 +150,177 @@ class HermesAdapter(AgentAdapter):
             available=resolved is not None,
         )
 
-    async def run(self, prompt: str) -> str:
+    @property
+    def is_busy(self) -> bool:
+        return self._session_lock is not None and self._session_lock.locked()
+
+    def _effective_session_name(self) -> str | None:
+        if not self._session_prefix:
+            return None
+        if self._rotate_daily:
+            return f"{self._session_prefix}-{datetime.date.today().isoformat()}"
+        return self._session_prefix
+
+    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
         if not self.info.available:
             raise RuntimeError(f"Hermes binary not found: {self._bin}")
 
+        session_name = self._effective_session_name()
         cmd: list[str] = [self._bin]
         if self._profile:
             cmd.extend(["-p", self._profile])
-        cmd.extend(
-            [
-                "chat",
-                "-Q",
-                "--query-file",
-                "-",
-                "--format",
-                "text",
-                "--no-restore-cwd",
-            ]
-        )
-        if self._session_name:
-            cmd.extend(["--continue", self._session_name, "--create-if-missing"])
+        cmd.extend(["chat", "-Q", "--query-file", "-", "--format", "stream-json"])
+        if self._workdir and os.path.isdir(self._workdir):
+            cmd.extend(["--in", self._workdir])
+        if session_name:
+            cmd.extend(["--continue", session_name, "--create-if-missing"])
         else:
-            cmd.extend(["--source", "tool", "--run-budget", str(self._run_budget_sec)])
+            cmd.extend(["--source", "tool"])
 
-        async def _exec() -> str:
-            logger.info("Running Hermes adapter %s: %s", self.info.name, " ".join(cmd))
-            rc, stdout, stderr = await _run_subprocess(
-                cmd,
-                cwd=self._workdir,
-                stdin_text=prompt,
-                timeout_sec=self._run_budget_sec + 30,
+        voice_prompt = _VOICE_HERMES_PREAMBLE + prompt
+
+        async def _exec_stream() -> str:
+            logger.info("Running Hermes adapter %s (session=%s)", self.info.name, session_name or "oneshot")
+            if on_progress:
+                on_progress("starting Hermes")
+
+            proc = await asyncio.create_subprocess_exec(
+                *cmd,
+                cwd=self._workdir if self._workdir and os.path.isdir(self._workdir) else None,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                start_new_session=True,
             )
-            if rc != 0:
-                detail = (stderr or stdout).strip()
-                raise RuntimeError(f"Hermes exited with code {rc}: {detail[:300]}")
-            return stdout.strip()
+
+            assert proc.stdin is not None
+            assert proc.stdout is not None
+            assert proc.stderr is not None
+
+            try:
+                proc.stdin.write(voice_prompt.encode("utf-8"))
+                await proc.stdin.drain()
+                proc.stdin.close()
+
+                text_parts: list[str] = []
+                result_text: str | None = None
+                result_error: str | None = None
+                raw_fallback_lines: list[str] = []
+
+                async def _read_stream() -> None:
+                    nonlocal result_text, result_error
+                    while True:
+                        line_b = await proc.stdout.readline()
+                        if not line_b:
+                            break
+                        line = line_b.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        try:
+                            ev = json.loads(line)
+                        except json.JSONDecodeError:
+                            raw_fallback_lines.append(line)
+                            continue
+                        if not isinstance(ev, dict):
+                            continue
+                        ev_type = ev.get("type")
+                        if ev_type == "tool_use":
+                            tool_name = str(ev.get("name") or "tool")
+                            label = _TOOL_PROGRESS_LABELS.get(tool_name, f"using {tool_name}")
+                            if on_progress:
+                                on_progress(label)
+                        elif ev_type == "text":
+                            chunk = ev.get("text")
+                            if isinstance(chunk, str):
+                                text_parts.append(chunk)
+                        elif ev_type == "result":
+                            if isinstance(ev.get("text"), str) and ev["text"].strip():
+                                result_text = ev["text"].strip()
+                            if ev.get("error"):
+                                result_error = str(ev["error"])
+
+                await asyncio.wait_for(_read_stream(), timeout=self._run_budget_sec + 30)
+                stderr_b = await asyncio.wait_for(proc.stderr.read(), timeout=10)
+                rc = await asyncio.wait_for(proc.wait(), timeout=10)
+
+                if result_error:
+                    raise RuntimeError(f"Hermes error: {result_error[:300]}")
+                if rc != 0:
+                    stderr_txt = stderr_b.decode("utf-8", errors="replace").strip()
+                    detail = stderr_txt or " ".join(raw_fallback_lines)
+                    raise RuntimeError(f"Hermes exited with code {rc}: {detail[:300]}")
+
+                if result_text:
+                    return result_text
+                joined = "".join(text_parts).strip()
+                if joined:
+                    return joined
+                return "\n".join(raw_fallback_lines).strip()
+            except (asyncio.CancelledError, asyncio.TimeoutError):
+                await _terminate_process_group(proc)
+                raise
 
         if self._session_lock is not None:
             async with self._session_lock:
-                return await _exec()
-        return await _exec()
+                return await _exec_stream()
+        return await _exec_stream()
+
+
+class RemoteHermesAdapter(AgentAdapter):
+    """Optional fast-path SSH adapter for a remote Hermes host (configured via env vars)."""
+
+    def __init__(
+        self,
+        *,
+        name: str,
+        ssh_host: str,
+        remote_hermes_bin: str = "~/.local/bin/hermes",
+        timeout_sec: int = 180,
+    ) -> None:
+        ssh_bin = shutil.which("ssh")
+        self._ssh_bin = ssh_bin or "ssh"
+        self._ssh_host = ssh_host
+        self._remote_bin = remote_hermes_bin
+        self._timeout_sec = timeout_sec
+        self.info = AgentInfo(
+            name=name,
+            kind="remote_hermes",
+            description=(
+                "Direct fast-path remote Hermes host over SSH (skips local Hermes hop "
+                "for faster remote workstation status and fleet checks)."
+            ),
+            available=bool(ssh_bin and ssh_host),
+        )
+
+    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
+        if not self.info.available:
+            raise RuntimeError("Remote SSH Hermes adapter is not configured")
+        if on_progress:
+            on_progress(f"connecting to {self.info.name}")
+
+        remote_cmd = (
+            f"{self._remote_bin} chat -Q --query-file - --format text --source tool"
+        )
+        cmd = [
+            self._ssh_bin,
+            "-o",
+            "BatchMode=yes",
+            "-o",
+            "ConnectTimeout=10",
+            self._ssh_host,
+            remote_cmd,
+        ]
+        voice_prompt = _VOICE_HERMES_PREAMBLE + prompt
+        logger.info("Running RemoteHermesAdapter %s via SSH", self.info.name)
+        rc, stdout, stderr = await _run_subprocess(
+            cmd,
+            stdin_text=voice_prompt,
+            timeout_sec=self._timeout_sec,
+        )
+        if rc != 0:
+            detail = (stderr or stdout).strip()
+            raise RuntimeError(f"Remote Hermes ({self.info.name}) failed (rc={rc}): {detail[:300]}")
+        return stdout.strip()
 
 
 class AgyCliAdapter(AgentAdapter):
@@ -206,10 +365,12 @@ class AgyCliAdapter(AgentAdapter):
             logger.debug("Could not fetch agy conversations list", exc_info=True)
         return ""
 
-    async def run(self, prompt: str) -> str:
+    async def run(self, prompt: str, on_progress: ProgressCallback | None = None) -> str:
         if not self.info.available:
             raise RuntimeError(f"agy binary not found: {self._bin}")
 
+        if on_progress:
+            on_progress("loading Antigravity context")
         recent_convos = await self._get_recent_conversations_context()
         context_parts = [
             "You are answering a live voice request via headless CLI. "
@@ -242,6 +403,8 @@ class AgyCliAdapter(AgentAdapter):
             cmd.append("--dangerously-skip-permissions")
         cmd.append(f"-p={full_prompt}")
 
+        if on_progress:
+            on_progress("running agy")
         logger.info("Running agy adapter %s (skip_permissions=%s)", self.info.name, self._skip_permissions)
         rc, stdout, stderr = await _run_subprocess(
             cmd,
@@ -250,7 +413,6 @@ class AgyCliAdapter(AgentAdapter):
             timeout_sec=self._timeout_sec + 30,
         )
 
-        # agy returns structured JSON even on errors or denied actions; parse first
         raw = stdout.strip()
         if raw:
             try:
@@ -289,12 +451,13 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
     hermes_default = HermesAdapter(
         name="hermes",
         description=(
-            f"Primary Hermes agent (default profile, persistent '{config.hermes_session}' "
-            "session). Best for general tasks, shell/files, research, and ongoing context."
+            f"Primary Hermes agent (default profile, daily-rotated '{config.hermes_session}' "
+            "session). Best for shell/GitHub/network tasks, system checks, and remote fleet ops."
         ),
         hermes_bin=config.hermes_bin,
         profile=None,
-        session_name=config.hermes_session,
+        session_prefix=config.hermes_session,
+        rotate_daily=True,
         workdir=config.workdir,
         run_budget_sec=config.hermes_run_budget_sec,
     )
@@ -303,12 +466,13 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
     hermes_worker = HermesAdapter(
         name="hermes_worker",
         description=(
-            "Fresh parallel Hermes agent (default profile, one-shot session). "
-            "Best when dispatching multiple independent tasks in parallel."
+            "Fresh parallel Hermes agent (one-shot session). Used automatically when "
+            "'hermes' is busy or for concurrent independent tasks."
         ),
         hermes_bin=config.hermes_bin,
         profile=None,
-        session_name=None,
+        session_prefix=None,
+        rotate_daily=False,
         workdir=config.workdir,
         run_budget_sec=config.hermes_run_budget_sec,
     )
@@ -318,20 +482,31 @@ def build_default_registry(config: BridgeConfig) -> dict[str, AgentAdapter]:
         hermes_doer = HermesAdapter(
             name="hermes_doer",
             description=(
-                f"Hermes 'doer' profile (persistent '{config.hermes_doer_session}' session)."
+                f"Hermes 'doer' profile (daily-rotated '{config.hermes_doer_session}' session)."
             ),
             hermes_bin=config.hermes_bin,
             profile="doer",
-            session_name=config.hermes_doer_session,
+            session_prefix=config.hermes_doer_session,
+            rotate_daily=True,
             workdir=config.workdir,
             run_budget_sec=config.hermes_run_budget_sec,
         )
         adapters[hermes_doer.info.name] = hermes_doer
 
+    if config.remote_ssh_host:
+        remote_name = shlex.quote(config.remote_agent_name).strip("'")
+        remote = RemoteHermesAdapter(
+            name=remote_name,
+            ssh_host=config.remote_ssh_host,
+            remote_hermes_bin=config.remote_hermes_bin,
+            timeout_sec=config.hermes_run_budget_sec,
+        )
+        adapters[remote.info.name] = remote
+
     if config.enable_agy:
         agy = AgyCliAdapter(
             name="agy",
-            description="Antigravity agent (`agy` CLI) for coding, repo analysis, and workflows.",
+            description="Antigravity agent (`agy` CLI) for local codebase analysis and Antigravity session history.",
             agy_bin=config.agy_bin,
             workdir=config.workdir,
             timeout_sec=config.agy_timeout_sec,

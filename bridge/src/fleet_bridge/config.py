@@ -19,6 +19,9 @@ class BridgeConfig:
     agy_timeout_sec: int = 240
     agy_effort: str = "low"
     agy_skip_permissions: bool = False
+    remote_ssh_host: str = ""
+    remote_agent_name: str = "remote_hermes"
+    remote_hermes_bin: str = "~/.local/bin/hermes"
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
     enable_doer: bool = True
@@ -47,6 +50,12 @@ class BridgeConfig:
             agy_effort=os.environ.get("AGY_EFFORT", "low").strip(),
             agy_skip_permissions=os.environ.get("AGY_SKIP_PERMISSIONS", "0").lower()
             in ("1", "true", "yes"),
+            remote_ssh_host=os.environ.get("FLEET_REMOTE_SSH_HOST", "").strip(),
+            remote_agent_name=os.environ.get("FLEET_REMOTE_AGENT_NAME", "remote_hermes").strip()
+            or "remote_hermes",
+            remote_hermes_bin=os.environ.get(
+                "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
+            ).strip(),
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),
             enable_doer=os.environ.get(

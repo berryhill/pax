@@ -20,7 +20,12 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineName
 import kotlinx.coroutines.asCoroutineDispatcher
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import kotlinx.coroutines.channels.Channel.Factory.UNLIMITED
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -101,14 +106,20 @@ class GeminiLiveSession(
 
         // Audio configuration
         private const val SAMPLE_RATE = 24000
+        private const val MIC_SAMPLE_RATE = 16000
         private const val BYTES_PER_SAMPLE = 2 // 16-bit mono
 
-        // Pre-buffer 200ms of audio before starting playback (also re-armed
-        // after each underrun). This absorbs network/decode jitter - observed
-        // streams can run ~200ms behind real-time while ramping up at the
-        // start of a turn.
-        private const val PRE_BUFFER_MS = 200
+        // Send 100ms microphone chunks (3,200 bytes @ 16kHz 16-bit mono) instead of
+        // AudioTrack.getMinBufferSize (which was 23,040 bytes = 720ms on Pixel!).
+        private const val MIC_CHUNK_MS = 100
+        private const val MIC_CHUNK_BYTES = MIC_CHUNK_MS * MIC_SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
+
+        // Pre-buffer 300ms on turn start to absorb network/decode jitter cleanly,
+        // and use a lighter 120ms cushion if a brief mid-turn underrun occurs.
+        private const val PRE_BUFFER_MS = 300
         private val PRE_BUFFER_BYTES = PRE_BUFFER_MS * SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
+        private const val RE_BUFFER_MS = 120
+        private val RE_BUFFER_BYTES = RE_BUFFER_MS * SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
 
         // Total jitter buffer capacity: 30 seconds
         // Gemini generates audio faster than real-time, so we need to buffer
@@ -177,6 +188,12 @@ class GeminiLiveSession(
      */
     private val currentCaptureId = AtomicLong(0)
 
+    // Audio routing state for hardware AEC + Bluetooth/speakerphone management
+    private var audioManager: AudioManager? = null
+    private var previousAudioMode: Int = AudioManager.MODE_NORMAL
+    private var audioRoutingConfigured: Boolean = false
+    private var audioDeviceCallback: AudioDeviceCallback? = null
+
     // New audio pipeline components for playback
     private var jitterBuffer: JitterBuffer? = null
     private var decodeStage: AudioDecodeStage? = null
@@ -232,6 +249,10 @@ class GeminiLiveSession(
 
         sessionScope =
             CoroutineScope(Dispatchers.Default + SupervisorJob() + CoroutineName("LiveSession Network"))
+
+        // Configure MODE_IN_COMMUNICATION + Bluetooth/speakerphone routing BEFORE creating
+        // AudioRecord/AudioTrack so Android's hardware DSP AcousticEchoCanceler engages properly.
+        configureCommunicationAudio()
 
         // Initialize recording (microphone)
         if (externalMicrophoneHelper != null) {
@@ -371,16 +392,15 @@ class GeminiLiveSession(
 
     /** Listen to the user's microphone and send the data to the model. */
     private fun recordUserAudio() {
-        // Buffer the recording so we can keep recording while data is sent to the server
+        // Buffer the recording so we can keep recording while data is sent to the server.
+        // Emit 100ms chunks (MIC_CHUNK_BYTES = 3,200B) for snappy VAD & low-latency barge-in.
         microphoneHelper
             ?.listenToRecording()
             ?.buffer(UNLIMITED)
             ?.flowOn(audioDispatcher)
-            ?.accumulateUntil(MIN_BUFFER_SIZE)
+            ?.accumulateUntil(MIC_CHUNK_BYTES)
             ?.onEach {
                 sendAudioRealtime(it)
-                // delay uses a different scheduler in the backend, so it's "stickier" in its enforcement
-                // when compared to yield.
                 delay(0)
             }
             ?.launchIn(sessionScope)
@@ -521,7 +541,7 @@ class GeminiLiveSession(
 
         playbackAudioTrack = AudioTrack(
             AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
                 .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                 .build(),
             AudioFormat.Builder()
@@ -533,16 +553,17 @@ class GeminiLiveSession(
             AudioTrack.MODE_STREAM,
             sessionId
         )
-        Log.d(TAG, "AudioTrack created with buffer size: $trackBufferSize bytes, sessionId: $sessionId")
+        Log.d(TAG, "AudioTrack created (USAGE_VOICE_COMMUNICATION) buffer=$trackBufferSize, sessionId=$sessionId")
 
-        // Create jitter buffer with pre-buffering
+        // Create jitter buffer with smooth turn-start pre-buffering and lighter mid-turn re-buffering
         jitterBuffer = JitterBuffer(
             capacity = BUFFER_CAPACITY_BYTES,
             preBufferThreshold = PRE_BUFFER_BYTES,
+            reBufferThreshold = RE_BUFFER_BYTES,
             sampleRate = SAMPLE_RATE,
             bytesPerSample = BYTES_PER_SAMPLE
         )
-        Log.d(TAG, "JitterBuffer created: capacity=${BUFFER_CAPACITY_MS}ms, preBuffer=${PRE_BUFFER_MS}ms")
+        Log.d(TAG, "JitterBuffer created: capacity=${BUFFER_CAPACITY_MS}ms, preBuffer=${PRE_BUFFER_MS}ms, reBuffer=${RE_BUFFER_MS}ms")
 
         // Create decode stage (writes decoded audio to jitter buffer)
         decodeStage = AudioDecodeStage(jitterBuffer!!, logger)
@@ -562,6 +583,89 @@ class GeminiLiveSession(
             }
         )
         Log.d(TAG, "Playback thread created with chunk size: ${PLAYBACK_CHUNK_MS}ms")
+    }
+
+    private fun configureCommunicationAudio() {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return
+            audioManager = am
+            previousAudioMode = am.mode
+            am.mode = AudioManager.MODE_IN_COMMUNICATION
+            audioRoutingConfigured = true
+
+            selectBestCommunicationDevice(am)
+
+            val callback = object : AudioDeviceCallback() {
+                override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+                    if (isSessionActive) selectBestCommunicationDevice(am)
+                }
+
+                override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+                    if (isSessionActive) selectBestCommunicationDevice(am)
+                }
+            }
+            am.registerAudioDeviceCallback(callback, Handler(Looper.getMainLooper()))
+            audioDeviceCallback = callback
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to configure communication audio routing: ${e.message}")
+        }
+    }
+
+    private fun selectBestCommunicationDevice(am: AudioManager) {
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val devices = am.availableCommunicationDevices
+                val priorityOrder = listOf(
+                    AudioDeviceInfo.TYPE_BLE_HEADSET,
+                    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
+                    AudioDeviceInfo.TYPE_USB_HEADSET,
+                    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+                    AudioDeviceInfo.TYPE_BUILTIN_SPEAKER
+                )
+                val chosen = priorityOrder.firstNotNullOfOrNull { targetType ->
+                    devices.firstOrNull { it.type == targetType }
+                }
+                if (chosen != null) {
+                    val ok = am.setCommunicationDevice(chosen)
+                    Log.i(TAG, "Communication audio routed to ${chosen.productName} (type=${chosen.type}, ok=$ok)")
+                }
+            } else {
+                @Suppress("DEPRECATION")
+                val hasExternal = am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ||
+                        it.type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        it.type == AudioDeviceInfo.TYPE_USB_HEADSET
+                }
+                @Suppress("DEPRECATION")
+                am.isSpeakerphoneOn = !hasExternal
+                Log.i(TAG, "Legacy communication audio routing: speakerphone=${!hasExternal}")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed selecting communication device: ${e.message}")
+        }
+    }
+
+    private fun restoreCommunicationAudio() {
+        val am = audioManager ?: return
+        try {
+            audioDeviceCallback?.let { am.unregisterAudioDeviceCallback(it) }
+            audioDeviceCallback = null
+            if (audioRoutingConfigured) {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    am.clearCommunicationDevice()
+                } else {
+                    @Suppress("DEPRECATION")
+                    am.isSpeakerphoneOn = false
+                }
+                am.mode = previousAudioMode
+                audioRoutingConfigured = false
+                Log.d(TAG, "Restored audio mode to $previousAudioMode")
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Error restoring communication audio: ${e.message}")
+        } finally {
+            audioManager = null
+        }
     }
 
     /**
@@ -913,6 +1017,9 @@ class GeminiLiveSession(
             // Don't null out microphoneHelper - leave it for yieldMicrophoneHelper() to return
             Log.d(TAG, "Not releasing MicrophoneHelper (external ownership, available for yield)")
         }
+
+        // Restore AudioManager mode and release communication device routing
+        restoreCommunicationAudio()
 
         // Launch close in a separate scope so it isn't cancelled by sessionScope.cancel()
         CoroutineScope(Dispatchers.IO).launch {
