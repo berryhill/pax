@@ -242,7 +242,7 @@ class GlassesCaptureCoordinatorTest {
             override fun listProfiles() = emptyList<Profile>()
             override fun getActiveProfileId(): String? = null
             override suspend fun createProfile(name: String, voice: String?, model: String?, systemPrompt: String?, thinkingLevel: String?) = Profile(id = "1", name = name)
-            override suspend fun updateProfile(profile: Profile, name: String?, voice: String?, model: String?, systemPrompt: String?, thinkingLevel: String?, allowInterruptions: Boolean?, transcriptionLogging: Boolean?, autoStartChat: Boolean?) = profile
+            override suspend fun updateProfile(profile: Profile, name: String?, voice: String?, model: String?, systemPrompt: String?, thinkingLevel: String?, allowInterruptions: Boolean?, transcriptionLogging: Boolean?, autoStartChat: Boolean?, toolFilterMode: uk.co.mrsheep.halive.core.ToolFilterMode?, skillActivationMode: uk.co.mrsheep.halive.core.SkillActivationMode?) = profile
             override suspend fun duplicateProfile(profileId: String, newName: String) = Profile(id = "2", name = newName)
             override suspend fun deleteProfile(profileId: String) = false
             override suspend fun toggleProfileSkill(profile: Profile, skillName: String, mode: String) = profile

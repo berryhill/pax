@@ -26,6 +26,11 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import uk.co.mrsheep.halive.BuildConfig
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.CameraConfig
@@ -44,6 +49,8 @@ import uk.co.mrsheep.halive.core.QuickMessageConfig
 import uk.co.mrsheep.halive.core.ThemeConfig
 import uk.co.mrsheep.halive.core.WakeWordConfig
 import uk.co.mrsheep.halive.core.WakeWordRuntime
+import uk.co.mrsheep.halive.services.bridge.BridgeConfigFieldSchema
+import uk.co.mrsheep.halive.services.bridge.BridgeConfigSnapshot
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
 import uk.co.mrsheep.halive.ui.DebugLogsBottomSheet
@@ -117,6 +124,9 @@ class SettingsTabRenderer(
 
         // 1b. Paired Machines Management (Simultaneous Multi-Bridge Registry)
         renderPairedMachinesCard(container, app, locked)
+
+        // 1c. Bridge Runtime Config (Live read/edit/reset for voice & UI parity)
+        renderBridgeRuntimeConfigCard(container, app)
 
         // 2. Gemini Live API status + Edit/Rotate Key
         val geminiCard = makeCard()
@@ -669,6 +679,321 @@ class SettingsTabRenderer(
 
         machinesCard.addView(col)
         container.addView(machinesCard)
+    }
+
+    private fun renderBridgeRuntimeConfigCard(
+        container: LinearLayout,
+        app: HAGeminiApp
+    ) {
+        val card = makeCard()
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(sectionTitle("Bridge Runtime Config"))
+
+        val enabledBridges = FleetConfig.getEnabledBridges(context)
+        if (enabledBridges.isEmpty()) {
+            col.addView(TextView(context).apply {
+                text = "Enable or pair a Fleet bridge to inspect and edit live runtime settings."
+                textSize = 12f
+                setPadding(0, 0, 0, 4)
+            })
+            card.addView(col)
+            container.addView(card)
+            return
+        }
+
+        var selectedBridge = enabledBridges.first()
+        var currentSnapshot: BridgeConfigSnapshot? = null
+
+        val statusText = TextView(context).apply {
+            text = "Loading runtime config from ${selectedBridge.name}..."
+            textSize = 12f
+            setPadding(0, 2, 0, 6)
+        }
+        val summaryText = TextView(context).apply {
+            textSize = 12f
+            visibility = android.view.View.GONE
+            setPadding(0, 0, 0, 8)
+        }
+        val editBtn = smallBtn("Edit Setting") {
+            val snap = currentSnapshot ?: return@smallBtn
+            showEditBridgeConfigDialog(selectedBridge, app, snap) {
+                render(container)
+            }
+        }.apply { isEnabled = false }
+        val resetBtn = smallBtn("Reset Overrides") {
+            val snap = currentSnapshot ?: return@smallBtn
+            showResetBridgeConfigDialog(selectedBridge, app, snap) {
+                render(container)
+            }
+        }.apply { isEnabled = false }
+
+        fun loadConfigFor(bridge: FleetConfig.PairedBridge) {
+            selectedBridge = bridge
+            currentSnapshot = null
+            editBtn.isEnabled = false
+            resetBtn.isEnabled = false
+            statusText.text = "Loading runtime config from ${bridge.name}..."
+            summaryText.visibility = android.view.View.GONE
+            scope.launch {
+                val client = app.createBridgeClient(bridge)
+                client.getBridgeConfig().onSuccess { snap ->
+                    currentSnapshot = snap
+                    val overrideCount = snap.overrides.size
+                    statusText.text = if (overrideCount > 0) {
+                        "${bridge.name}: $overrideCount active override${if (overrideCount == 1) "" else "s"} (hot-applied)"
+                    } else {
+                        "${bridge.name}: using startup .env defaults"
+                    }
+                    summaryText.text = formatBridgeConfigSummary(snap)
+                    summaryText.visibility = android.view.View.VISIBLE
+                    editBtn.isEnabled = snap.schema.isNotEmpty()
+                    resetBtn.isEnabled = overrideCount > 0
+                }.onFailure { err ->
+                    statusText.text = "${bridge.name}: unavailable (${err.message ?: "error"})"
+                    summaryText.visibility = android.view.View.GONE
+                }
+            }
+        }
+
+        if (enabledBridges.size > 1) {
+            val bridgeSpinner = Spinner(context).apply {
+                val labels = enabledBridges.map { it.name.ifBlank { it.bridgeId } }
+                adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, labels)
+            }
+            var initialSelect = true
+            bridgeSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+                override fun onItemSelected(
+                    parent: android.widget.AdapterView<*>?,
+                    view: android.view.View?,
+                    position: Int,
+                    id: Long
+                ) {
+                    if (initialSelect) {
+                        initialSelect = false
+                        return
+                    }
+                    enabledBridges.getOrNull(position)?.let { loadConfigFor(it) }
+                }
+
+                override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+            }
+            col.addView(bridgeSpinner)
+        }
+
+        col.addView(statusText)
+        col.addView(summaryText)
+
+        val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        actionRow.addView(smallBtn("Refresh") { loadConfigFor(selectedBridge) })
+        actionRow.addView(editBtn)
+        actionRow.addView(resetBtn)
+        col.addView(actionRow)
+
+        card.addView(col)
+        container.addView(card)
+
+        loadConfigFor(selectedBridge)
+    }
+
+    private fun formatBridgeConfigSummary(snap: BridgeConfigSnapshot): String {
+        val priorityKeys = listOf(
+            "agy_timeout_sec",
+            "hermes_run_budget_sec",
+            "agy_effort",
+            "enable_agy",
+            "enable_doer",
+            "memory_chars",
+            "room_idle_ttl_sec"
+        )
+        val displayKeys = linkedSetOf<String>()
+        for (k in priorityKeys) {
+            if (snap.effective.containsKey(k)) displayKeys.add(k)
+        }
+        for (k in snap.overrides.keys.sorted()) {
+            displayKeys.add(k)
+        }
+        if (displayKeys.isEmpty()) {
+            displayKeys.addAll(snap.effective.keys.sorted().take(8))
+        }
+        return displayKeys.joinToString("\n") { key ->
+            val current = snap.effective[key]?.let(::formatJsonPrimitive) ?: "unset"
+            val isOverridden = snap.overrides.containsKey(key)
+            if (isOverridden) {
+                val def = snap.defaults[key]?.let(::formatJsonPrimitive) ?: "default"
+                "• $key = $current (overridden, default $def)"
+            } else {
+                "• $key = $current"
+            }
+        }
+    }
+
+    private fun formatJsonPrimitive(elem: JsonElement): String {
+        return runCatching { elem.jsonPrimitive.contentOrNull }.getOrNull() ?: elem.toString()
+    }
+
+    private fun showEditBridgeConfigDialog(
+        bridge: FleetConfig.PairedBridge,
+        app: HAGeminiApp,
+        snapshot: BridgeConfigSnapshot,
+        onApplied: () -> Unit
+    ) {
+        val keys = snapshot.schema.keys.sortedWith(
+            compareBy<String>({ snapshot.schema[it]?.tier ?: 1 }, { it })
+        )
+        if (keys.isEmpty()) return
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 12)
+        }
+        val keyLabels = keys.map { k ->
+            val tier = snapshot.schema[k]?.tier ?: 1
+            val ov = if (snapshot.overrides.containsKey(k)) " *" else ""
+            if (tier == 2) "$k [Tier 2]$ov" else "$k$ov"
+        }
+        val keySpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, keyLabels)
+        }
+        val metaText = TextView(context).apply {
+            textSize = 12f
+            setPadding(0, 8, 0, 8)
+        }
+        val valueInput = EditText(context).apply {
+            setSingleLine(true)
+            hint = "New value"
+        }
+
+        fun bindSelectedKey(idx: Int) {
+            val key = keys.getOrNull(idx) ?: return
+            val spec: BridgeConfigFieldSchema? = snapshot.schema[key]
+            val currentVal = snapshot.effective[key]?.let(::formatJsonPrimitive).orEmpty()
+            val defVal = snapshot.defaults[key]?.let(::formatJsonPrimitive).orEmpty()
+            val bounds = buildList {
+                if (spec?.choices?.isNotEmpty() == true) add("choices: ${spec.choices.joinToString(", ")}")
+                if (spec?.min != null || spec?.max != null) add("range: ${spec.min ?: ""}..${spec.max ?: ""}")
+                if (spec?.type == "bool") add("true or false")
+            }.joinToString(" · ")
+            metaText.text = buildString {
+                if (!spec?.description.isNullOrBlank()) append(spec!!.description).append("\n")
+                append("Current: $currentVal · Default: $defVal")
+                if (bounds.isNotBlank()) append("\n$bounds")
+                if (spec?.tier == 2) append("\nTier-2 privileged setting (confirmation required)")
+            }
+            valueInput.setText(currentVal)
+            valueInput.inputType = when (spec?.type) {
+                "int" -> InputType.TYPE_CLASS_NUMBER
+                "float" -> InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_FLAG_DECIMAL
+                else -> InputType.TYPE_CLASS_TEXT
+            }
+        }
+
+        keySpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: android.widget.AdapterView<*>?,
+                view: android.view.View?,
+                position: Int,
+                id: Long
+            ) {
+                bindSelectedKey(position)
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        bindSelectedKey(0)
+
+        layout.addView(keySpinner)
+        layout.addView(metaText)
+        layout.addView(valueInput)
+
+        AlertDialog.Builder(context)
+            .setTitle("Edit ${bridge.name} Config")
+            .setView(layout)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Apply") { _, _ ->
+                val key = keys.getOrNull(keySpinner.selectedItemPosition) ?: return@setPositiveButton
+                val spec = snapshot.schema[key]
+                val raw = valueInput.text?.toString()?.trim().orEmpty()
+                val parsed = parseConfigValueForSchema(raw, spec)
+                if (parsed == null) {
+                    Toast.makeText(context, "Invalid value for $key (${spec?.type ?: "string"})", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val submitUpdate: (Boolean) -> Unit = { confirmed ->
+                    scope.launch {
+                        val client = app.createBridgeClient(bridge)
+                        client.updateBridgeConfig(mapOf(key to parsed), confirmed = confirmed)
+                            .onSuccess { res ->
+                                if (res.confirmationRequired && !confirmed) {
+                                    AlertDialog.Builder(context)
+                                        .setTitle("Confirm Tier-2 Change")
+                                        .setMessage(res.message ?: "Updating '$key' requires explicit confirmation.")
+                                        .setNegativeButton("Cancel", null)
+                                        .setPositiveButton("Confirm") { _, _ ->
+                                            scope.launch {
+                                                client.updateBridgeConfig(mapOf(key to parsed), confirmed = true)
+                                                    .onSuccess {
+                                                        Toast.makeText(context, "Updated $key", Toast.LENGTH_SHORT).show()
+                                                        onApplied()
+                                                    }
+                                                    .onFailure { err ->
+                                                        Toast.makeText(context, "Update failed: ${err.message}", Toast.LENGTH_LONG).show()
+                                                    }
+                                            }
+                                        }
+                                        .show()
+                                } else {
+                                    Toast.makeText(context, "Updated $key (hot-applied)", Toast.LENGTH_SHORT).show()
+                                    onApplied()
+                                }
+                            }
+                            .onFailure { err ->
+                                Toast.makeText(context, "Update failed: ${err.message}", Toast.LENGTH_LONG).show()
+                            }
+                    }
+                }
+                submitUpdate(false)
+            }
+            .show()
+    }
+
+    private fun parseConfigValueForSchema(raw: String, spec: BridgeConfigFieldSchema?): JsonElement? {
+        return when (spec?.type) {
+            "int" -> raw.toIntOrNull()?.let { JsonPrimitive(it) }
+            "float" -> raw.toDoubleOrNull()?.let { JsonPrimitive(it) }
+            "bool" -> when (raw.lowercase()) {
+                "true", "1", "yes", "on" -> JsonPrimitive(true)
+                "false", "0", "no", "off" -> JsonPrimitive(false)
+                else -> null
+            }
+            else -> JsonPrimitive(raw)
+        }
+    }
+
+    private fun showResetBridgeConfigDialog(
+        bridge: FleetConfig.PairedBridge,
+        app: HAGeminiApp,
+        snapshot: BridgeConfigSnapshot,
+        onReset: () -> Unit
+    ) {
+        val keysList = snapshot.overrides.keys.sorted().joinToString(", ")
+        AlertDialog.Builder(context)
+            .setTitle("Reset ${bridge.name} Overrides?")
+            .setMessage("Revert ${snapshot.overrides.size} overridden setting(s) ($keysList) back to startup .env defaults?")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Reset All") { _, _ ->
+                scope.launch {
+                    val client = app.createBridgeClient(bridge)
+                    client.resetBridgeConfig()
+                        .onSuccess {
+                            Toast.makeText(context, "Reset bridge runtime overrides", Toast.LENGTH_SHORT).show()
+                            onReset()
+                        }
+                        .onFailure { err ->
+                            Toast.makeText(context, "Reset failed: ${err.message}", Toast.LENGTH_LONG).show()
+                        }
+                }
+            }
+            .show()
     }
 
     private fun showAddManualBridgeDialog(

@@ -13,6 +13,8 @@ import org.junit.Test
 import uk.co.mrsheep.halive.core.AppLogger
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
+import uk.co.mrsheep.halive.core.SkillActivationMode
+import uk.co.mrsheep.halive.core.ToolFilterMode
 import uk.co.mrsheep.halive.core.control.PaxSheet
 import uk.co.mrsheep.halive.core.control.PaxTab
 import uk.co.mrsheep.halive.core.control.UiCommand
@@ -25,6 +27,7 @@ import uk.co.mrsheep.halive.services.bridge.BridgeMemoryStatus
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillDetail
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillSummary
 import uk.co.mrsheep.halive.services.control.AppControlRuntime
+import uk.co.mrsheep.halive.services.control.BridgeStatusSummary
 import uk.co.mrsheep.halive.services.control.LocalDatabaseBackupResult
 import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.control.RedactedSettingsSnapshot
@@ -57,6 +60,26 @@ class LocalUiControlToolsTest {
         var currentProfileId: String? = "p1"
         val logEntries = mutableListOf(
             LogEntry("12:00:01", "dispatch_agent", """{"api_key":"$fakeGeminiKey"}""", true, "oauth=$fakeOAuth Bearer $fakeBearer")
+        )
+        val bridges = mutableListOf(
+            BridgeStatusSummary(
+                bridgeId = "bridge_1",
+                name = "Workstation",
+                url = "https://workstation.example.ts.net:8765",
+                enabled = true,
+                authType = "ed25519",
+                runtimes = listOf("agy", "hermes"),
+                enabledRuntimes = listOf("agy", "hermes")
+            ),
+            BridgeStatusSummary(
+                bridgeId = "local_termux",
+                name = "Local Termux",
+                url = "http://127.0.0.1:8765",
+                enabled = false,
+                authType = "loopback",
+                runtimes = listOf("hermes"),
+                enabledRuntimes = listOf("hermes")
+            )
         )
 
         override fun getKnownSecrets(): List<String> = listOf(fakeGeminiKey, fakeBearer, fakeOAuth)
@@ -108,9 +131,15 @@ class LocalUiControlToolsTest {
         }
         override suspend fun updateProfile(
             profile: Profile, name: String?, voice: String?, model: String?, systemPrompt: String?,
-            thinkingLevel: String?, allowInterruptions: Boolean?, transcriptionLogging: Boolean?, autoStartChat: Boolean?
+            thinkingLevel: String?, allowInterruptions: Boolean?, transcriptionLogging: Boolean?, autoStartChat: Boolean?,
+            toolFilterMode: ToolFilterMode?, skillActivationMode: SkillActivationMode?
         ): Profile {
-            val updated = profile.copy(name = name ?: profile.name, voice = voice ?: profile.voice)
+            val updated = profile.copy(
+                name = name ?: profile.name,
+                voice = voice ?: profile.voice,
+                toolFilterMode = toolFilterMode ?: profile.toolFilterMode,
+                skillActivationMode = skillActivationMode ?: profile.skillActivationMode
+            )
             val idx = profiles.indexOfFirst { it.id == profile.id }
             if (idx >= 0) profiles[idx] = updated
             return updated
@@ -154,6 +183,43 @@ class LocalUiControlToolsTest {
         override fun updateWakeWordSettings(enabled: Boolean?, mode: String?) = "wake enabled=$enabled mode=$mode"
         override fun updateCameraSettings(resolution: String?, frameRate: String?) = "cam res=$resolution fps=$frameRate"
         override fun manageQuickMessages(action: String, label: String?, message: String?, id: String?) = Result.success("qm $action ok")
+        override fun listBridges(): List<BridgeStatusSummary> = bridges.toList()
+        override fun setBridgeEnabled(bridgeQuery: String, enabled: Boolean): Result<BridgeStatusSummary> = runCatching {
+            val idx = bridges.indexOfFirst { it.bridgeId.equals(bridgeQuery, true) || it.name.equals(bridgeQuery, true) }
+            require(idx >= 0) { "Paired bridge '$bridgeQuery' not found." }
+            val updated = bridges[idx].copy(enabled = enabled)
+            bridges[idx] = updated
+            updated
+        }
+        override fun renameBridge(bridgeQuery: String, newName: String): Result<BridgeStatusSummary> = runCatching {
+            val idx = bridges.indexOfFirst { it.bridgeId.equals(bridgeQuery, true) || it.name.equals(bridgeQuery, true) }
+            require(idx >= 0) { "Paired bridge '$bridgeQuery' not found." }
+            val trimmed = newName.trim()
+            require(trimmed.isNotEmpty()) { "Invalid bridge name." }
+            val updated = bridges[idx].copy(name = trimmed)
+            bridges[idx] = updated
+            updated
+        }
+        override fun toggleBridgeRuntime(bridgeQuery: String, runtime: String, enabled: Boolean): Result<BridgeStatusSummary> = runCatching {
+            val idx = bridges.indexOfFirst { it.bridgeId.equals(bridgeQuery, true) || it.name.equals(bridgeQuery, true) }
+            require(idx >= 0) { "Paired bridge '$bridgeQuery' not found." }
+            val rt = runtime.trim().lowercase()
+            val existing = bridges[idx]
+            val nextEnabled = if (enabled) {
+                (existing.enabledRuntimes + rt).distinct()
+            } else {
+                val rem = existing.enabledRuntimes.filterNot { it == rt }
+                require(rem.isNotEmpty()) { "Cannot disable the last enabled runtime." }
+                rem
+            }
+            val updated = existing.copy(
+                runtimes = if (enabled && rt !in existing.runtimes) existing.runtimes + rt else existing.runtimes,
+                enabledRuntimes = nextEnabled
+            )
+            bridges[idx] = updated
+            updated
+        }
+
         override suspend fun testBridgeConnection() = Result.success(
             BridgeHealthResult(ok = true, status = "ok", latencyMs = 14, skillsIndexed = 15, activeJobs = 1)
         )
@@ -182,7 +248,8 @@ class LocalUiControlToolsTest {
             "list_skills", "inspect_skill", "toggle_profile_skill", "invoke_skill",
             // 6. Settings & Diagnostics
             "get_settings", "update_wake_word_settings", "update_camera_settings",
-            "manage_quick_messages", "list_bridges", "set_bridge_enabled", "test_bridge_connection",
+            "manage_quick_messages", "list_bridges", "set_bridge_enabled", "rename_bridge",
+            "toggle_bridge_runtime", "test_bridge_connection",
             "toggle_debug_option", "get_debug_logs"
         )
         for (name in expected) {
@@ -370,5 +437,100 @@ class LocalUiControlToolsTest {
         val result = executor.callTool("backup_local_database", emptyMap())
         assertFalse(result.isError == true)
         assertEquals(listOf("flush:syncToBridge=false", "backup:false"), events)
+    }
+
+    @Test
+    fun multiBridgeVoiceToolsListRenameAndToggleRuntimes() = runBlocking {
+        val runtime = FakeAppControlRuntime()
+        val tools = LocalUiControlToolProvider.buildAll(runtime)
+
+        val listed = tools["list_bridges"]!!.execute("list_bridges", emptyMap())
+        assertFalse(listed.isError == true)
+        val listedText = listed.content.first().text!!
+        assertTrue(listedText.contains("\"count\":2"))
+        assertTrue(listedText.contains("\"enabled_runtimes\":[\"agy\",\"hermes\"]"))
+
+        val renamed = tools["rename_bridge"]!!.execute(
+            "rename_bridge",
+            mapOf("bridge" to JsonPrimitive("Workstation"), "new_name" to JsonPrimitive("Studio Rig"))
+        )
+        assertFalse(renamed.isError == true)
+        assertTrue(renamed.content.first().text!!.contains("\"name\":\"Studio Rig\""))
+        assertEquals("Studio Rig", runtime.bridges.first().name)
+
+        val disabledAgy = tools["toggle_bridge_runtime"]!!.execute(
+            "toggle_bridge_runtime",
+            mapOf(
+                "bridge" to JsonPrimitive("Studio Rig"),
+                "runtime" to JsonPrimitive("agy"),
+                "enabled" to JsonPrimitive(false)
+            )
+        )
+        assertFalse(disabledAgy.isError == true)
+        assertTrue(disabledAgy.content.first().text!!.contains("\"enabled_runtimes\":[\"hermes\"]"))
+
+        val disabledLast = tools["toggle_bridge_runtime"]!!.execute(
+            "toggle_bridge_runtime",
+            mapOf(
+                "bridge" to JsonPrimitive("Studio Rig"),
+                "runtime" to JsonPrimitive("hermes"),
+                "enabled" to JsonPrimitive(false)
+            )
+        )
+        assertTrue(disabledLast.isError == true)
+        assertTrue(disabledLast.content.first().text!!.contains("last enabled runtime"))
+
+        val reEnabledAgy = tools["toggle_bridge_runtime"]!!.execute(
+            "toggle_bridge_runtime",
+            mapOf(
+                "bridge" to JsonPrimitive("bridge_1"),
+                "runtime" to JsonPrimitive("agy"),
+                "enabled" to JsonPrimitive(true)
+            )
+        )
+        assertFalse(reEnabledAgy.isError == true)
+        assertTrue(reEnabledAgy.content.first().text!!.contains("\"agy\""))
+    }
+
+    @Test
+    fun updateProfileSupportsToolFilterModeAndSkillActivationMode() = runBlocking {
+        val runtime = FakeAppControlRuntime()
+        val tools = LocalUiControlToolProvider.buildAll(runtime)
+        val updateTool = tools["update_profile"]!!
+
+        val updated = updateTool.execute(
+            "update_profile",
+            mapOf(
+                "profile" to JsonPrimitive("Pax"),
+                "tool_filter_mode" to JsonPrimitive("selected"),
+                "skill_activation_mode" to JsonPrimitive("pinned_only")
+            )
+        )
+        assertFalse(updated.isError == true)
+        val body = updated.content.first().text!!
+        assertTrue(body.contains("\"tool_filter_mode\":\"selected\""))
+        assertTrue(body.contains("\"skill_activation_mode\":\"pinned_only\""))
+        assertEquals(ToolFilterMode.SELECTED, runtime.profiles.first().toolFilterMode)
+        assertEquals(SkillActivationMode.PINNED_ONLY, runtime.profiles.first().skillActivationMode)
+
+        val badToolFilter = updateTool.execute(
+            "update_profile",
+            mapOf(
+                "profile" to JsonPrimitive("Pax"),
+                "tool_filter_mode" to JsonPrimitive("invalid_mode")
+            )
+        )
+        assertTrue(badToolFilter.isError == true)
+        assertTrue(badToolFilter.content.first().text!!.contains("Invalid tool_filter_mode"))
+
+        val badSkillMode = updateTool.execute(
+            "update_profile",
+            mapOf(
+                "profile" to JsonPrimitive("Pax"),
+                "skill_activation_mode" to JsonPrimitive("unknown")
+            )
+        )
+        assertTrue(badSkillMode.isError == true)
+        assertTrue(badSkillMode.content.first().text!!.contains("Invalid skill_activation_mode"))
     }
 }

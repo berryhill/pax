@@ -12,6 +12,7 @@ import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.SecretRedactor
 import uk.co.mrsheep.halive.core.SkillActivationMode
+import uk.co.mrsheep.halive.core.ToolFilterMode
 import uk.co.mrsheep.halive.core.control.PaxSheet
 import uk.co.mrsheep.halive.core.control.PaxTab
 import uk.co.mrsheep.halive.core.control.UiCommand
@@ -56,7 +57,8 @@ data class BridgeStatusSummary(
     val url: String,
     val enabled: Boolean,
     val authType: String,
-    val runtimes: List<String> = emptyList()
+    val runtimes: List<String> = emptyList(),
+    val enabledRuntimes: List<String> = runtimes
 )
 
 data class LocalDatabaseBackupResult(
@@ -123,7 +125,9 @@ interface AppControlRuntime {
         thinkingLevel: String?,
         allowInterruptions: Boolean?,
         transcriptionLogging: Boolean?,
-        autoStartChat: Boolean?
+        autoStartChat: Boolean?,
+        toolFilterMode: ToolFilterMode? = null,
+        skillActivationMode: SkillActivationMode? = null
     ): Profile
     suspend fun duplicateProfile(profileId: String, newName: String): Profile
     suspend fun deleteProfile(profileId: String): Boolean
@@ -137,6 +141,10 @@ interface AppControlRuntime {
     fun listBridges(): List<BridgeStatusSummary> = emptyList()
     fun setBridgeEnabled(bridgeQuery: String, enabled: Boolean): Result<BridgeStatusSummary> =
         Result.failure(UnsupportedOperationException("Multi-bridge toggle is not configured in this runtime."))
+    fun renameBridge(bridgeQuery: String, newName: String): Result<BridgeStatusSummary> =
+        Result.failure(UnsupportedOperationException("Multi-bridge rename is not configured in this runtime."))
+    fun toggleBridgeRuntime(bridgeQuery: String, runtime: String, enabled: Boolean): Result<BridgeStatusSummary> =
+        Result.failure(UnsupportedOperationException("Bridge runtime toggle is not configured in this runtime."))
     suspend fun testBridgeConnection(): Result<BridgeHealthResult>
     suspend fun testAllBridges(): List<Pair<BridgeStatusSummary, Result<BridgeHealthResult>>> = emptyList()
     fun toggleDebugOption(option: String, enabled: Boolean): Result<String>
@@ -899,7 +907,9 @@ object LocalUiControlToolProvider {
                         "thinking_level" to McpProperty("string", "minimal, low, medium, or high"),
                         "allow_interruptions" to McpProperty("boolean", "Barge-in toggle"),
                         "transcription_logging" to McpProperty("boolean", "Transcript logging toggle"),
-                        "auto_start_chat" to McpProperty("boolean", "Auto-start chat toggle")
+                        "auto_start_chat" to McpProperty("boolean", "Auto-start chat toggle"),
+                        "tool_filter_mode" to McpProperty("string", "Tool filtering mode: all or selected"),
+                        "skill_activation_mode" to McpProperty("string", "Skill activation mode: default, pinned_only, or all")
                     ),
                     required = listOf("profile")
                 )
@@ -908,6 +918,23 @@ object LocalUiControlToolProvider {
                 val query = args.str("profile") ?: return@LocalTool errJson("profile is required.")
                 val found = resolveProfile(runtime.listProfiles(), query)
                     ?: return@LocalTool errJson("Profile '$query' not found.")
+                val toolFilterRaw = args.str("tool_filter_mode")
+                val parsedToolFilter = toolFilterRaw?.let { raw ->
+                    when (raw.trim().lowercase()) {
+                        "all" -> ToolFilterMode.ALL
+                        "selected" -> ToolFilterMode.SELECTED
+                        else -> return@LocalTool errJson("Invalid tool_filter_mode '$raw'. Use all or selected.")
+                    }
+                }
+                val skillModeRaw = args.str("skill_activation_mode")
+                val parsedSkillMode = skillModeRaw?.let { raw ->
+                    when (raw.trim().lowercase()) {
+                        "default" -> SkillActivationMode.DEFAULT
+                        "pinned_only", "pinned" -> SkillActivationMode.PINNED_ONLY
+                        "all" -> SkillActivationMode.ALL
+                        else -> return@LocalTool errJson("Invalid skill_activation_mode '$raw'. Use default, pinned_only, or all.")
+                    }
+                }
                 val updated = runtime.updateProfile(
                     profile = found,
                     name = args.str("name"),
@@ -917,9 +944,20 @@ object LocalUiControlToolProvider {
                     thinkingLevel = args.str("thinking_level"),
                     allowInterruptions = args.bool("allow_interruptions"),
                     transcriptionLogging = args.bool("transcription_logging"),
-                    autoStartChat = args.bool("auto_start_chat")
+                    autoStartChat = args.bool("auto_start_chat"),
+                    toolFilterMode = parsedToolFilter,
+                    skillActivationMode = parsedSkillMode
                 )
-                okJson(buildJsonObject { put("ok", true); put("id", updated.id); put("name", updated.name); put("voice", updated.voice) }.toString())
+                okJson(
+                    buildJsonObject {
+                        put("ok", true)
+                        put("id", updated.id)
+                        put("name", updated.name)
+                        put("voice", updated.voice)
+                        put("tool_filter_mode", updated.toolFilterMode.name.lowercase())
+                        put("skill_activation_mode", updated.skillActivationMode.name.lowercase())
+                    }.toString()
+                )
             }
         ),
         "preview_voice" to LocalTool(
@@ -1269,6 +1307,12 @@ object LocalUiControlToolProvider {
                                                     b.runtimes.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
                                                 }
                                             )
+                                            put(
+                                                "enabled_runtimes",
+                                                buildJsonArray {
+                                                    b.enabledRuntimes.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                                                }
+                                            )
                                         }
                                     )
                                 }
@@ -1294,19 +1338,94 @@ object LocalUiControlToolProvider {
             execute = { _, args ->
                 val bridgeQuery = args.str("bridge") ?: return@LocalTool errJson("bridge is required.")
                 val enabled = args.bool("enabled") ?: return@LocalTool errJson("enabled boolean is required.")
+                val secrets = runtime.getKnownSecrets()
                 runtime.setBridgeEnabled(bridgeQuery, enabled).fold(
                     onSuccess = { updated ->
                         okJson(
                             buildJsonObject {
                                 put("ok", true)
                                 put("bridge_id", updated.bridgeId)
-                                put("name", updated.name)
+                                put("name", SecretRedactor.redact(updated.name, secrets))
                                 put("enabled", updated.enabled)
                                 put("apply_mode", "hot_apply")
                             }.toString()
                         )
                     },
-                    onFailure = { errJson(it.message ?: "Failed updating bridge enabled state") }
+                    onFailure = { errJson(SecretRedactor.redact(it.message ?: "Failed updating bridge enabled state", secrets)) }
+                )
+            }
+        ),
+        "rename_bridge" to LocalTool(
+            definition = McpTool(
+                name = "rename_bridge",
+                description = "Rename a paired Fleet MCP bridge by machine name or bridge_id.",
+                inputSchema = McpInputSchema(
+                    type = "object",
+                    properties = mapOf(
+                        "bridge" to McpProperty("string", "Current machine name or bridge_id"),
+                        "new_name" to McpProperty("string", "New display name for the paired bridge")
+                    ),
+                    required = listOf("bridge", "new_name")
+                )
+            ),
+            execute = { _, args ->
+                val bridgeQuery = args.str("bridge") ?: return@LocalTool errJson("bridge is required.")
+                val newName = args.str("new_name") ?: return@LocalTool errJson("new_name is required.")
+                val secrets = runtime.getKnownSecrets()
+                runtime.renameBridge(bridgeQuery, newName).fold(
+                    onSuccess = { updated ->
+                        okJson(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("bridge_id", updated.bridgeId)
+                                put("name", SecretRedactor.redact(updated.name, secrets))
+                                put("apply_mode", "hot_apply")
+                            }.toString()
+                        )
+                    },
+                    onFailure = { errJson(SecretRedactor.redact(it.message ?: "Failed renaming bridge", secrets)) }
+                )
+            }
+        ),
+        "toggle_bridge_runtime" to LocalTool(
+            definition = McpTool(
+                name = "toggle_bridge_runtime",
+                description = "Enable or disable a specific runtime (e.g. agy or hermes) on a paired Fleet MCP bridge.",
+                inputSchema = McpInputSchema(
+                    type = "object",
+                    properties = mapOf(
+                        "bridge" to McpProperty("string", "Machine name or bridge_id"),
+                        "runtime" to McpProperty("string", "Runtime name to toggle (e.g. agy, hermes)"),
+                        "enabled" to McpProperty("boolean", "true to enable runtime, false to disable")
+                    ),
+                    required = listOf("bridge", "runtime", "enabled")
+                )
+            ),
+            execute = { _, args ->
+                val bridgeQuery = args.str("bridge") ?: return@LocalTool errJson("bridge is required.")
+                val runtimeName = args.str("runtime") ?: return@LocalTool errJson("runtime is required.")
+                val enabled = args.bool("enabled") ?: return@LocalTool errJson("enabled boolean is required.")
+                val secrets = runtime.getKnownSecrets()
+                runtime.toggleBridgeRuntime(bridgeQuery, runtimeName, enabled).fold(
+                    onSuccess = { updated ->
+                        okJson(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("bridge_id", updated.bridgeId)
+                                put("name", SecretRedactor.redact(updated.name, secrets))
+                                put("runtime", runtimeName.trim().lowercase())
+                                put("enabled", enabled)
+                                put(
+                                    "enabled_runtimes",
+                                    buildJsonArray {
+                                        updated.enabledRuntimes.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                                    }
+                                )
+                                put("apply_mode", "hot_apply")
+                            }.toString()
+                        )
+                    },
+                    onFailure = { errJson(SecretRedactor.redact(it.message ?: "Failed updating bridge runtime", secrets)) }
                 )
             }
         ),
