@@ -45,6 +45,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import uk.co.mrsheep.halive.R
+import uk.co.mrsheep.halive.core.CrashLogger
+import uk.co.mrsheep.halive.core.DebugConfig
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
@@ -1078,12 +1080,86 @@ class MainActivity : AppCompatActivity() {
             }
         })
         settingsTabContent.addView(MaterialButton(this).apply {
+            text = "Always-On Memory (SQLite v2)"
+            isAllCaps = false
+            setOnClickListener {
+                MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
+            }
+        })
+        settingsTabContent.addView(MaterialButton(this).apply {
             text = "Open Debug Logs"
             isAllCaps = false
             setOnClickListener {
                 DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
             }
         })
+        settingsTabContent.addView(
+            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
+                text = "Use Dummy Tools (Diagnostics)"
+                isChecked = DummyToolsConfig.isEnabled(this@MainActivity)
+                setOnCheckedChangeListener { _, isChecked ->
+                    DummyToolsConfig.setEnabled(this@MainActivity, isChecked)
+                    refreshPaxHeaderBadges()
+                }
+            }
+        )
+        settingsTabContent.addView(
+            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
+                text = "Save Received Model Audio (WAV)"
+                isChecked = DebugConfig.isSaveReceivedAudioEnabled(this@MainActivity)
+                setOnCheckedChangeListener { _, isChecked ->
+                    DebugConfig.setSaveReceivedAudioEnabled(this@MainActivity, isChecked)
+                }
+            }
+        )
+        settingsTabContent.addView(
+            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "View / Share Crash Logs"
+                isAllCaps = false
+                setOnClickListener { showCrashLogsQuickDialog() }
+            }
+        )
+    }
+
+    private fun showCrashLogsQuickDialog() {
+        val logContent = CrashLogger.readLog(this)
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(TextView(this@MainActivity).apply {
+                text = logContent
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(24, 16, 24, 16)
+                setTextIsSelectable(true)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Crash Logs")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Share") { _, _ ->
+                val logFile = CrashLogger.getLogFile(this)
+                if (!logFile.exists() || logFile.length() == 0L) {
+                    Toast.makeText(this, "No crash logs to share", Toast.LENGTH_SHORT).show()
+                } else {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        this,
+                        "${packageName}.fileprovider",
+                        logFile
+                    )
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "Pax Crash Logs")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(intent, "Share crash logs"))
+                }
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                CrashLogger.clearLog(this)
+                Toast.makeText(this, "Crash logs cleared", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun showQuickProfilePicker() {
@@ -1125,6 +1201,9 @@ class MainActivity : AppCompatActivity() {
                 when (command.sheet) {
                     PaxSheet.DEBUG_LOGS -> {
                         DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+                    }
+                    PaxSheet.MEMORY -> {
+                        MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
                     }
                     PaxSheet.TRANSCRIPT_READER -> {
                         if (!command.targetId.isNullOrBlank()) {

@@ -507,6 +507,14 @@ class FleetBridgeClient(
         obj.bool("forgotten") ?: true
     }
 
+    suspend fun forgetAllMemory(): Result<Boolean> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "memory"),
+            method = "DELETE"
+        )
+        obj.bool("forgotten") ?: true
+    }
+
     suspend fun fetchVoicePreviewBytes(
         voiceName: String,
         text: String? = null,
