@@ -339,3 +339,117 @@ def test_default_startup_skills_include_retrieval_within_budget():
     assert "[skill: web-search-ddg]" in prompt
     assert len(prompt) <= 2600
     assert not prompt.endswith("...\n</active_skills>")
+
+
+def test_phone_harness_core_skills_schema_and_dependency_health():
+    core_skills = {
+        "app-ui-control",
+        "phone-vision-inspector",
+        "local-web-design-viewer",
+        "transcript-memory-analyst",
+        "fleet-coordinator",
+        "device-ops-termux",
+        "profile-architect",
+    }
+    registry = SkillRegistry([("voice", SKILLS_ROOT)])
+    all_meta = {s["name"]: s for s in registry.list_skills_metadata()}
+    assert core_skills.issubset(all_meta.keys())
+
+    for name in core_skills:
+        meta = all_meta[name]
+        assert meta["locality"] in {"on-device", "local-bridge", "remote-fleet"}
+        assert isinstance(meta["default_active"], bool)
+        assert isinstance(meta["required_local_tools"], list)
+        assert isinstance(meta["required_mcp"], list)
+        assert meta["prompt_budget_tier"] in {"compact-startup", "on-demand"}
+
+    # Missing local tools flags phone-vision-inspector as not ready
+    degraded = {
+        s["name"]: s
+        for s in registry.list_skills_metadata(
+            available_mcp_servers=set(),
+            available_local_tools={"toggle_camera"},
+        )
+    }
+    vision = degraded["phone-vision-inspector"]
+    assert vision["ready"] is False
+    assert "flip_camera" in vision["missing_local_tools"]
+    assert "select_video_source" in vision["missing_local_tools"]
+
+    # Providing required local tools marks phone-vision-inspector ready
+    ready_map = {
+        s["name"]: s
+        for s in registry.list_skills_metadata(
+            available_mcp_servers={"ddg-search"},
+            available_local_tools={"toggle_camera", "flip_camera", "select_video_source"},
+        )
+    }
+    assert ready_map["phone-vision-inspector"]["ready"] is True
+    assert ready_map["phone-vision-inspector"]["missing_local_tools"] == []
+    assert ready_map["local-web-design-viewer"]["ready"] is True
+
+
+def test_skills_rest_api_endpoints_auth_filtering_and_detail(tmp_path):
+    from fastapi.testclient import TestClient
+    from fleet_bridge.config import BridgeConfig
+    from fleet_bridge.server import create_app
+
+    cfg = BridgeConfig(
+        host="127.0.0.1",
+        port=8765,
+        bearer_token="test-skills-token",
+        data_dir=tmp_path,
+        skill_dirs=(("voice", SKILLS_ROOT),),
+        mcp_servers_file=tmp_path / "no-mcp.json",
+    )
+    app = create_app(cfg)
+    client = TestClient(app)
+    headers = {"Authorization": "Bearer test-skills-token"}
+
+    # Fail-closed Bearer auth on both /api/v1/skills and /skills
+    assert client.get("/api/v1/skills").status_code == 401
+    assert client.get("/skills").status_code == 401
+    assert client.get("/api/v1/skills/app-ui-control").status_code == 401
+
+    # List skills with locality & search filters
+    resp = client.get("/api/v1/skills", headers=headers)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["count"] == len(body["skills"])
+    names = {s["name"] for s in body["skills"]}
+    assert "app-ui-control" in names
+    assert "phone-vision-inspector" in names
+    assert "spotify-control" in names
+
+    # Alias /skills returns the same contract
+    resp_alias = client.get("/skills?locality=on-device", headers=headers)
+    assert resp_alias.status_code == 200
+    assert all(s["locality"] == "on-device" for s in resp_alias.json()["skills"])
+    assert any(s["name"] == "app-ui-control" for s in resp_alias.json()["skills"])
+
+    # Query filter (?q=) and dependency health (?local_tools=)
+    resp_q = client.get("/api/v1/skills?q=vision&local_tools=toggle_camera", headers=headers)
+    assert resp_q.status_code == 200
+    q_items = resp_q.json()["skills"]
+    assert any(s["name"] == "phone-vision-inspector" for s in q_items)
+    vision_item = next(s for s in q_items if s["name"] == "phone-vision-inspector")
+    assert vision_item["ready"] is False
+    assert "flip_camera" in vision_item["missing_local_tools"]
+
+    # Detail endpoint (both /api/v1/skills/{name} and /skills/{name})
+    resp_detail = client.get(
+        "/api/v1/skills/phone-vision-inspector?local_tools=toggle_camera,flip_camera,select_video_source",
+        headers=headers,
+    )
+    assert resp_detail.status_code == 200
+    detail = resp_detail.json()
+    assert detail["name"] == "phone-vision-inspector"
+    assert detail["ready"] is True
+    assert isinstance(detail["body"], str) and len(detail["body"]) > 50
+
+    resp_detail_alias = client.get("/skills/app-ui-control", headers=headers)
+    assert resp_detail_alias.status_code == 200
+    assert resp_detail_alias.json()["name"] == "app-ui-control"
+
+    # Unknown skill returns 404
+    assert client.get("/api/v1/skills/does-not-exist", headers=headers).status_code == 404

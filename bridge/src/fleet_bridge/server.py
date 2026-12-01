@@ -1056,6 +1056,74 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         pool_jobs, _, _ = manager(session_id or "rest", private)
         return JSONResponse(pool_jobs.cancel(session=ref))
 
+    @app.get("/api/v1/skills")
+    @app.get("/skills")
+    async def api_list_skills(
+        request: Request,
+        q: str | None = None,
+        locality: str | None = None,
+        category: str | None = None,
+        local_tools: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        available_mcp = {
+            name
+            for name, info in mcp_proxy.health().items()
+            if info.get("status") not in {"error", "disabled"}
+        }
+        available_local = (
+            {t.strip() for t in local_tools.split(",") if t.strip()}
+            if local_tools is not None
+            else None
+        )
+        items = skills.list_skills_metadata(
+            available_mcp_servers=available_mcp,
+            available_local_tools=available_local,
+        )
+        if locality:
+            loc = locality.strip().lower()
+            items = [s for s in items if str(s.get("locality", "")).lower() == loc]
+        if category:
+            cat = category.strip().lower()
+            items = [s for s in items if str(s.get("category", "")).lower() == cat]
+        if q:
+            needle = q.strip().lower()
+            items = [
+                s
+                for s in items
+                if needle in str(s.get("name", "")).lower()
+                or needle in str(s.get("description", "")).lower()
+                or any(needle in str(t).lower() for t in s.get("tags", ()))
+            ]
+        return JSONResponse({"skills": items, "count": len(items)})
+
+    @app.get("/api/v1/skills/{skill_name}")
+    @app.get("/skills/{skill_name}")
+    async def api_get_skill_detail(
+        request: Request,
+        skill_name: str,
+        local_tools: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        available_mcp = {
+            name
+            for name, info in mcp_proxy.health().items()
+            if info.get("status") not in {"error", "disabled"}
+        }
+        available_local = (
+            {t.strip() for t in local_tools.split(",") if t.strip()}
+            if local_tools is not None
+            else None
+        )
+        detail = skills.get_skill_detail(
+            skill_name,
+            available_mcp_servers=available_mcp,
+            available_local_tools=available_local,
+        )
+        if detail is None:
+            raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
+        return JSONResponse(detail)
+
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse(
