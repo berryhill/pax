@@ -255,6 +255,113 @@ class MultiBridgeMcpManagerTest {
         assertTrue(notif.formatForVoice().startsWith("[Fleet update | Linux Box | S1 | agy | completed]:"))
     }
 
+    @Test
+    fun browserStatusFansOutAndBrowserToolsAutoRouteToConnectedBrowserBridge() = runBlocking {
+        val b1 = bridge("brg_headless", "Headless Box", "https://headless.example")
+        val b2 = bridge("brg_laptop", "Laptop", "https://laptop.example")
+
+        val browserTools = defaultTools() + listOf(
+            McpTool("browser_status", "Browser status", McpInputSchema("object", emptyMap())),
+            McpTool("browser_inspect", "Browser inspect", McpInputSchema("object", mapOf("tab_id" to McpProperty("integer", "Tab")))),
+            McpTool("browser_command", "Browser command", McpInputSchema("object", mapOf("method" to McpProperty("string", "Method"))))
+        )
+
+        val epHeadless = FakeEndpoint("brg_headless", "Headless Box", "sess_h", tools = browserTools) { name, _ ->
+            when (name) {
+                "browser_status" -> ok("""{"connected":false,"clients":[]}""")
+                "browser_inspect", "browser_command" -> ToolCallResult(
+                    isError = true,
+                    content = listOf(ToolContent(type = "text", text = """{"error":"No browser extension connected","code":"NO_EXTENSION"}"""))
+                )
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val epLaptop = FakeEndpoint("brg_laptop", "Laptop", "sess_l", tools = browserTools) { name, _ ->
+            when (name) {
+                "browser_status" -> ok(
+                    """{"connected":true,"clients":[{"clientId":"pax-ext-1","sessionId":"s1"}],"tabs":{"tabs":[{"id":42,"title":"RayNeo","url":"https://rayneo.com","active":true}]}}"""
+                )
+                "browser_inspect" -> ok("""{"title":"RayNeo","url":"https://rayneo.com","text":"Smart glasses"}""")
+                "browser_command" -> ok("""{"ok":true,"method":"tabs.list","result":{"tabs":[]}}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager { if (it.bridgeId == "brg_headless") epHeadless else epLaptop }
+        manager.connectAll(listOf(b1, b2))
+
+        // 1. browser_inspect gets optional `bridge` param injected
+        val tools = manager.getTools()
+        assertTrue(tools.first { it.name == "browser_inspect" }.inputSchema.properties?.containsKey("bridge") == true)
+
+        // 2. browser_inspect auto-discovers and routes to Laptop even before browser_status is called
+        val inspectRes = manager.callTool("browser_inspect", emptyMap())
+        assertFalse(inspectRes.isError == true)
+        val inspectJson = json.parseToJsonElement(inspectRes.content.first().text!!).jsonObject
+        assertEquals("RayNeo", inspectJson["title"]?.jsonPrimitive?.content)
+        assertEquals("Laptop", inspectJson["bridge_name"]?.jsonPrimitive?.content)
+        assertEquals(0, epHeadless.receivedCalls.count { it.first == "browser_inspect" })
+        assertEquals(1, epLaptop.receivedCalls.count { it.first == "browser_inspect" })
+
+        // 3. browser_status fans out across both bridges and reports connected=true with bridge attribution
+        val statusRes = manager.callTool("browser_status", emptyMap())
+        assertFalse(statusRes.isError == true)
+        val statusJson = json.parseToJsonElement(statusRes.content.first().text!!).jsonObject
+        assertEquals("true", statusJson["connected"]?.jsonPrimitive?.content)
+        val clients = statusJson["clients"]!!.jsonArray
+        assertEquals(1, clients.size)
+        assertEquals("pax-ext-1", clients[0].jsonObject["clientId"]?.jsonPrimitive?.content)
+        assertEquals("Laptop", clients[0].jsonObject["bridge_name"]?.jsonPrimitive?.content)
+        val tabs = statusJson["tabs"]!!.jsonArray
+        assertEquals(1, tabs.size)
+        assertEquals("Laptop", tabs[0].jsonObject["bridge_name"]?.jsonPrimitive?.content)
+
+        // 4. browser_command routes cleanly to Laptop without explicit bridge
+        val cmdRes = manager.callTool("browser_command", mapOf("method" to JsonPrimitive("tabs.list")))
+        assertFalse(cmdRes.isError == true)
+        assertEquals(1, epLaptop.receivedCalls.count { it.first == "browser_command" })
+        assertEquals(0, epHeadless.receivedCalls.count { it.first == "browser_command" })
+    }
+
+    @Test
+    fun browserToolsDisambiguateWhenMultipleBridgesHaveConnectedBrowsers() = runBlocking {
+        val b1 = bridge("brg_a", "Machine A", "https://a.example")
+        val b2 = bridge("brg_b", "Machine B", "https://b.example")
+
+        val epA = FakeEndpoint("brg_a", "Machine A", "sess_a") { name, _ ->
+            when (name) {
+                "browser_status" -> ok("""{"connected":true,"clients":[{"clientId":"ext-a"}]}""")
+                "browser_inspect" -> ok("""{"title":"Tab A","url":"https://a.example"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val epB = FakeEndpoint("brg_b", "Machine B", "sess_b") { name, _ ->
+            when (name) {
+                "browser_status" -> ok("""{"connected":true,"clients":[{"clientId":"ext-b"}]}""")
+                "browser_inspect" -> ok("""{"title":"Tab B","url":"https://b.example"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager { if (it.bridgeId == "brg_a") epA else epB }
+        manager.connectAll(listOf(b1, b2))
+
+        // Ambiguous without bridge or client_id
+        val ambig = manager.callTool("browser_inspect", emptyMap())
+        assertTrue(ambig.isError == true)
+        assertTrue(ambig.content.first().text!!.contains("Multiple connected bridges"))
+
+        // Disambiguated by client_id
+        val byClient = manager.callTool("browser_inspect", mapOf("client_id" to JsonPrimitive("ext-b")))
+        assertFalse(byClient.isError == true)
+        assertTrue(byClient.content.first().text!!.contains("Tab B"))
+
+        // Disambiguated by explicit bridge parameter
+        val byBridge = manager.callTool("browser_inspect", mapOf("bridge" to JsonPrimitive("Machine A")))
+        assertFalse(byBridge.isError == true)
+        assertTrue(byBridge.content.first().text!!.contains("Tab A"))
+    }
+
     companion object {
         private fun ok(text: String) = ToolCallResult(
             isError = false,
