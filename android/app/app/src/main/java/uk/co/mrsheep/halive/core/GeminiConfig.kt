@@ -36,6 +36,13 @@ object GeminiConfig {
         }
     }
 
+    internal fun setPrefsForTesting(prefs: SharedPreferences?) {
+        synchronized(this) {
+            cachedPrefs = prefs
+            cachedSharedKey = null
+        }
+    }
+
     /**
      * Initialize shared key from persisted storage.
      * Call this on app startup before checking isConfigured().
@@ -43,6 +50,7 @@ object GeminiConfig {
     fun initialize(context: Context) {
         if (cachedSharedKey == null) {
             cachedSharedKey = getPrefs(context).getString(KEY_SHARED_API_KEY, null)
+                ?.takeIf { it.isNotBlank() }
         }
     }
 
@@ -88,7 +96,7 @@ object GeminiConfig {
         }
 
         // Fall back to local key
-        return prefs.getString(KEY_API_KEY, null)
+        return prefs.getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() }
     }
 
     /**
@@ -101,15 +109,22 @@ object GeminiConfig {
     }
 
     /**
-     * Get the local API key (device-specific).
+     * Get the local API key (device-specific, shared across all paired bridges).
      */
     fun getLocalApiKey(context: Context): String? {
-        return getPrefs(context).getString(KEY_API_KEY, null)
+        return getPrefs(context).getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() }
     }
 
     /**
-     * Save a local API key (device-specific).
-     * This is the existing saveApiKey behavior.
+     * Returns true when a non-blank local Gemini API key is persisted in encrypted storage.
+     */
+    fun hasLocalApiKey(context: Context): Boolean {
+        return !getLocalApiKey(context).isNullOrBlank()
+    }
+
+    /**
+     * Save a local API key (device-specific, reused across all paired bridges).
+     * This is the existing saveApiKey behavior and supports key rotation in Settings.
      */
     fun saveApiKey(context: Context, apiKey: String) {
         saveLocalApiKey(context, apiKey)
@@ -119,9 +134,32 @@ object GeminiConfig {
      * Save a local API key (device-specific).
      */
     fun saveLocalApiKey(context: Context, apiKey: String?) {
-        getPrefs(context).edit()
-            .putString(KEY_API_KEY, apiKey)
-            .apply()
+        val normalized = apiKey?.trim()?.takeIf { it.isNotBlank() }
+        val editor = getPrefs(context).edit()
+        if (normalized == null) {
+            editor.remove(KEY_API_KEY)
+        } else {
+            editor.putString(KEY_API_KEY, normalized)
+        }
+        editor.apply()
+    }
+
+    /**
+     * One-time initial-bootstrap helper for QR onboarding (docs/qr-onboarding-protocol.md §3.3).
+     * Stores [bootstrapApiKey] in encrypted preferences ONLY when no local Gemini API key is
+     * already stored. Never silently overwrites an existing key.
+     *
+     * @return true if the bootstrap key was saved, false if blank or an existing key was preserved.
+     */
+    fun saveBootstrapApiKeyIfUnset(context: Context, bootstrapApiKey: String?): Boolean {
+        val normalized = bootstrapApiKey?.trim()?.takeIf { it.isNotBlank() } ?: return false
+        val prefs = getPrefs(context)
+        val existing = prefs.getString(KEY_API_KEY, null)?.takeIf { it.isNotBlank() }
+        if (existing != null) {
+            return false
+        }
+        prefs.edit().putString(KEY_API_KEY, normalized).apply()
+        return true
     }
 
     /**

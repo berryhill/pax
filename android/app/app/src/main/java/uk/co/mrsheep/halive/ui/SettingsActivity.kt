@@ -84,7 +84,13 @@ class SettingsActivity : AppCompatActivity() {
                             .url(url.trim().trimEnd('/') + "/api/v1/memory" + if (method == "DELETE") "" else "/settings")
                         if (method == "PATCH") rawRequest.patch("{\"memory_enabled\":$enabled}".toRequestBody("application/json".toMediaType()))
                         if (method == "DELETE") rawRequest.delete()
-                        val request = verifiedFleetRequest(rawRequest.build(), origin, app.fleetBearerToken, privateMode)
+                        val request = verifiedFleetRequest(
+                            request = rawRequest.build(),
+                            origin = origin,
+                            token = app.fleetBearerToken,
+                            privateMode = privateMode,
+                            requestSigner = app.getFleetRequestSigner(url, app.fleetBearerToken)
+                        )
                         app.sharedHttpClient.newBuilder().followRedirects(false).build().newCall(request).execute().use {
                             check(it.isSuccessful) { "Fleet returned HTTP ${it.code}" }
                             org.json.JSONObject(it.body?.string() ?: "{}").optBoolean("memory_enabled")

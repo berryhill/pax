@@ -336,6 +336,7 @@ class LiveSessionService : Service(), AppLogger {
                     bearerToken = app.fleetBearerToken,
                     incognito = incognitoMode,
                     sharedHttpClient = app.sharedHttpClient,
+                    requestSigner = app.getFleetRequestSigner(fleetUrl, app.fleetBearerToken),
                     onFleetUpdate = { update ->
                         serviceScope.launch {
                             if (_isSessionActive.value) {
@@ -914,7 +915,8 @@ class LiveSessionService : Service(), AppLogger {
                 bearerToken = token,
                 incognito = incognito,
                 sessionId = sessionId,
-                turns = listOf(turn)
+                turns = listOf(turn),
+                requestSigner = app.getFleetRequestSigner(fleetUrl, token)
             )
         }
     }

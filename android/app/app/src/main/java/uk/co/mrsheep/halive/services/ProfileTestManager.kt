@@ -131,7 +131,12 @@ class ProfileTestManager(
             testConversationService = ConversationServiceFactory.create(app.applicationContext)
 
             // Create fresh MCP connection for this test session
-            mcpClient = McpClientManager(fleetUrl, app.fleetBearerToken, app.sharedHttpClient)
+            mcpClient = McpClientManager(
+                baseUrl = fleetUrl,
+                bearerToken = app.fleetBearerToken,
+                sharedHttpClient = app.sharedHttpClient,
+                requestSigner = app.getFleetRequestSigner(fleetUrl, app.fleetBearerToken)
+            )
             mcpClient!!.connect()
             Log.d(TAG, "Fresh MCP connection created for test session")
 

@@ -147,7 +147,8 @@ class FleetBridgeClient(
     private val baseUrlProvider: () -> String?,
     private val bearerTokenProvider: () -> String?,
     private val incognitoProvider: () -> Boolean = { false },
-    private val geminiApiKeyProvider: () -> String? = { null }
+    private val geminiApiKeyProvider: () -> String? = { null },
+    private val requestSignerProvider: () -> PaxRequestSigner? = { null }
 ) {
     private val client: OkHttpClient = sharedHttpClient.newBuilder()
         .followRedirects(false)
@@ -171,7 +172,8 @@ class FleetBridgeClient(
                 baseUrlProvider = { FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl },
                 bearerTokenProvider = { FleetConfig.getBearerToken(app) ?: app.fleetBearerToken },
                 incognitoProvider = { FleetConfig.incognito(app) },
-                geminiApiKeyProvider = { GeminiConfig.getApiKey(app) }
+                geminiApiKeyProvider = { GeminiConfig.getApiKey(app) },
+                requestSignerProvider = { app.getFleetRequestSigner(FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl) }
             )
         }
     }
@@ -205,7 +207,8 @@ class FleetBridgeClient(
             request = builder.build(),
             origin = origin,
             token = bearerTokenProvider(),
-            privateMode = incognitoProvider()
+            privateMode = incognitoProvider(),
+            requestSigner = requestSignerProvider()
         )
     }
 
@@ -254,9 +257,15 @@ class FleetBridgeClient(
             val rawRequest = Request.Builder().url(url).get().build()
             val token = bearerTokenProvider()
             val request = try {
-                verifiedFleetRequest(rawRequest, origin, token, incognitoProvider())
+                verifiedFleetRequest(
+                    request = rawRequest,
+                    origin = origin,
+                    token = token,
+                    privateMode = incognitoProvider(),
+                    requestSigner = requestSignerProvider()
+                )
             } catch (_: IOException) {
-                // /health is unauthenticated; allow health probe even if token not yet set
+                // /health is unauthenticated; allow health probe even if credentials not yet set
                 rawRequest
             }
             client.newCall(request).execute().use { response ->
