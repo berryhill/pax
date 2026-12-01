@@ -72,6 +72,7 @@ import uk.co.mrsheep.halive.services.geminidirect.protocol.Turn
 import uk.co.mrsheep.halive.services.geminidirect.protocol.VoiceConfig
 import uk.co.mrsheep.halive.core.AppLogger
 import uk.co.mrsheep.halive.core.DebugConfig
+import uk.co.mrsheep.halive.core.LiveSessionConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import java.io.ByteArrayOutputStream
 import java.text.SimpleDateFormat
@@ -135,12 +136,9 @@ class GeminiLiveSession(
         private const val PLAYBACK_CHUNK_MS = 20
         private val PLAYBACK_CHUNK_BYTES = PLAYBACK_CHUNK_MS * SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
 
-        // Context window compression thresholds:
-        // Static startup prompt + ~25 MCP/local tool schemas consume ~7-9k tokens at t=0.
-        // Keeping trigger/target generous (64k -> 32k on 128k Live models) prevents evicting
-        // opening turns just 2-3 minutes into a call while still bounding long sessions.
-        internal const val COMPRESSION_TRIGGER_TOKENS = 64_000L
-        internal const val COMPRESSION_TARGET_TOKENS = 32_000L
+        // Default context window compression thresholds (runtime-configurable via LiveSessionConfig).
+        internal const val COMPRESSION_TRIGGER_TOKENS = LiveSessionConfig.DEFAULT_TRIGGER_TOKENS
+        internal const val COMPRESSION_TARGET_TOKENS = LiveSessionConfig.DEFAULT_TARGET_TOKENS
     }
 
     private val client = GeminiLiveClient(apiKey, sharedHttpClient, logger = logger)
@@ -317,8 +315,14 @@ class GeminiLiveSession(
         }
 
         try {
-            Log.d(TAG, "Starting Gemini Live session with model: $model")
-            debugLog("Start", "Starting session with model=$model voice=$voiceName thinkingLevel=$thinkingLevel interruptable=$interruptable tools=${tools.size}")
+            val liveSettings = LiveSessionConfig.getSettings(context)
+            val compressionLabel = if (liveSettings.compressionEnabled) {
+                "${liveSettings.compressionTriggerTokens}/${liveSettings.compressionTargetTokens}"
+            } else {
+                "off"
+            }
+            Log.d(TAG, "Starting Gemini Live session with model: $model (compression=$compressionLabel)")
+            debugLog("Start", "Starting session with model=$model voice=$voiceName thinkingLevel=$thinkingLevel compression=$compressionLabel interruptable=$interruptable tools=${tools.size}")
             isSessionActive = true
             isReconnecting = false
             hasCompletedInitialSetup = false
@@ -420,6 +424,13 @@ class GeminiLiveSession(
         val thinkingConfig = if (savedModel.contains("3.1") && savedThinkingLevel != null) {
             ThinkingConfig(thinkingLevel = savedThinkingLevel!!)
         } else null
+        val liveSettings = LiveSessionConfig.getSettings(context)
+        val compressionConfig = if (liveSettings.compressionEnabled) {
+            ContextWindowCompressionConfig(
+                triggerTokens = liveSettings.compressionTriggerTokens,
+                slidingWindow = SlidingWindow(targetTokens = liveSettings.compressionTargetTokens)
+            )
+        } else null
 
         return ClientMessage(
             setup = SetupMessage(
@@ -454,10 +465,7 @@ class GeminiLiveSession(
                     turnCoverage = "TURN_INCLUDES_ONLY_ACTIVITY"
                 ),
                 sessionResumption = SessionResumptionConfig(handle = resumptionHandle),
-                contextWindowCompression = ContextWindowCompressionConfig(
-                    triggerTokens = COMPRESSION_TRIGGER_TOKENS,
-                    slidingWindow = SlidingWindow(targetTokens = COMPRESSION_TARGET_TOKENS)
-                )
+                contextWindowCompression = compressionConfig
             )
         )
     }

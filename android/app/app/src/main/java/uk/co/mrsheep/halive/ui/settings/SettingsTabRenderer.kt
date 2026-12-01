@@ -27,6 +27,8 @@ import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.LiveSessionConfig
+import uk.co.mrsheep.halive.core.LiveSessionSettings
 import uk.co.mrsheep.halive.core.PerformanceMode
 import uk.co.mrsheep.halive.core.QuickMessage
 import uk.co.mrsheep.halive.core.QuickMessageConfig
@@ -190,6 +192,193 @@ class SettingsTabRenderer(
         })
         geminiCard.addView(geminiCol)
         container.addView(geminiCard)
+
+        // 3b. Live Session Tuning (Thinking Level + Context Window Compression)
+        val tuningCard = makeCard()
+        val tuningCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        tuningCol.addView(sectionTitle("Live Session Tuning"))
+
+        val thinkingLabel = TextView(context).apply {
+            text = "Thinking Level (Active Profile):"
+            textSize = 12f
+        }
+        val thinkingOptions = listOf("Minimal", "Low", "Medium", "High")
+        val thinkingValues = listOf("minimal", "low", "medium", "high")
+        var updatingTuningUi = false
+        val thinkingSpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(context, android.R.layout.simple_spinner_dropdown_item, thinkingOptions)
+            isEnabled = !locked
+        }
+        scope.launch {
+            val active = app.profileService.getActiveProfile()
+            if (active != null) {
+                updatingTuningUi = true
+                try {
+                    thinkingLabel.text = "Thinking Level (${active.name}):"
+                    val idx = thinkingValues.indexOf(active.thinkingLevel.lowercase()).takeIf { it >= 0 } ?: 2
+                    thinkingSpinner.setSelection(idx, false)
+                } finally {
+                    updatingTuningUi = false
+                }
+            }
+        }
+        thinkingSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: android.view.View?, position: Int, id: Long) {
+                if (updatingTuningUi || locked) return
+                val chosen = thinkingValues.getOrNull(position) ?: return
+                scope.launch {
+                    val active = app.profileService.getActiveProfile() ?: return@launch
+                    if (!active.thinkingLevel.equals(chosen, ignoreCase = true)) {
+                        app.profileService.updateProfile(active.copy(thinkingLevel = chosen))
+                        onRefreshHeader()
+                        Toast.makeText(
+                            context,
+                            "Thinking level set to ${thinkingOptions[position]} (${active.name})",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+
+        val currentLive = LiveSessionConfig.getSettings(context)
+        val compressionSummary = TextView(context).apply {
+            textSize = 12f
+            setPadding(0, 2, 0, 6)
+        }
+        val triggerInput = EditText(context).apply {
+            hint = "Trigger (8k–120k)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val targetInput = EditText(context).apply {
+            hint = "Target (4k–100k)"
+            inputType = InputType.TYPE_CLASS_NUMBER
+            setSingleLine(true)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val compressionSwitch = SwitchMaterial(context).apply {
+            text = "Context window compression"
+            isEnabled = !locked
+        }
+        val applyTokensBtn = MaterialButton(context).apply {
+            text = "Apply Tokens"
+            isAllCaps = false
+            textSize = 12f
+        }
+
+        fun bindCompression(s: LiveSessionSettings) {
+            updatingTuningUi = true
+            try {
+                compressionSwitch.isChecked = s.compressionEnabled
+                triggerInput.setText(s.compressionTriggerTokens.toString())
+                targetInput.setText(s.compressionTargetTokens.toString())
+                compressionSummary.text = if (s.compressionEnabled) {
+                    "Trigger: ${String.format("%,d", s.compressionTriggerTokens)} · Target: ${String.format("%,d", s.compressionTargetTokens)} tokens (applies next call)"
+                } else {
+                    "Disabled — uses full uncompacted window (applies next call)"
+                }
+                val editable = s.compressionEnabled && !locked
+                triggerInput.isEnabled = editable
+                targetInput.isEnabled = editable
+                applyTokensBtn.isEnabled = editable
+            } finally {
+                updatingTuningUi = false
+            }
+        }
+        bindCompression(currentLive)
+
+        compressionSwitch.setOnCheckedChangeListener { _, checked ->
+            if (updatingTuningUi || locked) return@setOnCheckedChangeListener
+            val saved = LiveSessionConfig.saveSettings(
+                context,
+                LiveSessionConfig.getSettings(context).copy(compressionEnabled = checked)
+            )
+            bindCompression(saved)
+            Toast.makeText(
+                context,
+                if (saved.compressionEnabled) "Context compression enabled" else "Context compression disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        val tokenRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        tokenRow.addView(triggerInput)
+        tokenRow.addView(targetInput)
+
+        fun applyCompressionPreset(trigger: Long, target: Long) {
+            if (locked) return
+            val saved = LiveSessionConfig.saveSettings(
+                context,
+                LiveSessionSettings(
+                    compressionEnabled = true,
+                    compressionTriggerTokens = trigger,
+                    compressionTargetTokens = target
+                )
+            )
+            bindCompression(saved)
+            Toast.makeText(
+                context,
+                "Compression: ${saved.compressionTriggerTokens / 1000}k → ${saved.compressionTargetTokens / 1000}k",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        val compressionPresetsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        compressionPresetsRow.addView(smallBtn("32k/16k") { applyCompressionPreset(32_000L, 16_000L) }.apply { isEnabled = !locked })
+        compressionPresetsRow.addView(smallBtn("64k/32k") { applyCompressionPreset(64_000L, 32_000L) }.apply { isEnabled = !locked })
+        compressionPresetsRow.addView(smallBtn("96k/48k") { applyCompressionPreset(96_000L, 48_000L) }.apply { isEnabled = !locked })
+        compressionPresetsRow.addView(smallBtn("120k/64k") { applyCompressionPreset(120_000L, 64_000L) }.apply { isEnabled = !locked })
+
+        applyTokensBtn.setOnClickListener {
+            val rawTrigger = triggerInput.text?.toString()?.trim()?.replace(",", "")?.toLongOrNull()
+            val rawTarget = targetInput.text?.toString()?.trim()?.replace(",", "")?.toLongOrNull()
+            if (rawTrigger == null || rawTarget == null) {
+                Toast.makeText(context, "Enter valid numeric token values", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val saved = LiveSessionConfig.saveSettings(
+                context,
+                LiveSessionSettings(
+                    compressionEnabled = compressionSwitch.isChecked,
+                    compressionTriggerTokens = rawTrigger,
+                    compressionTargetTokens = rawTarget
+                )
+            )
+            bindCompression(saved)
+            Toast.makeText(
+                context,
+                "Saved: trigger ${String.format("%,d", saved.compressionTriggerTokens)}, target ${String.format("%,d", saved.compressionTargetTokens)}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        val compressionActionsRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        compressionActionsRow.addView(applyTokensBtn.apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = (6 * context.resources.displayMetrics.density).toInt() }
+        })
+        compressionActionsRow.addView(smallBtn("Reset Defaults") {
+            if (locked) return@smallBtn
+            val defaults = LiveSessionConfig.resetToDefaults(context)
+            bindCompression(defaults)
+            Toast.makeText(context, "Reset compression defaults (64k → 32k)", Toast.LENGTH_SHORT).show()
+        }.apply { isEnabled = !locked })
+
+        tuningCol.addView(thinkingLabel)
+        tuningCol.addView(thinkingSpinner)
+        tuningCol.addView(compressionSwitch)
+        tuningCol.addView(compressionSummary)
+        tuningCol.addView(tokenRow)
+        tuningCol.addView(compressionPresetsRow)
+        tuningCol.addView(compressionActionsRow)
+        tuningCard.addView(tuningCol)
+        container.addView(tuningCard)
 
         // 4. Wake Word Detection (gated by BuildConfig.HAS_WAKE_WORD)
         if (BuildConfig.HAS_WAKE_WORD) {

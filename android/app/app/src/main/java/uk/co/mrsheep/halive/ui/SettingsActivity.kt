@@ -38,6 +38,8 @@ import uk.co.mrsheep.halive.core.CameraFrameRate
 import uk.co.mrsheep.halive.core.CameraResolution
 import uk.co.mrsheep.halive.core.CameraSettings
 import uk.co.mrsheep.halive.core.DebugConfig
+import uk.co.mrsheep.halive.core.LiveSessionConfig
+import uk.co.mrsheep.halive.core.LiveSessionSettings
 import kotlinx.coroutines.launch
 import android.Manifest
 import android.content.pm.PackageManager
@@ -131,6 +133,21 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var manageSharedKeyButton: Button
     private lateinit var apiKeySourceText: TextView
 
+    // Live Session Tuning section
+    private lateinit var liveThinkingLevelLabel: TextView
+    private lateinit var liveThinkingLevelSpinner: Spinner
+    private lateinit var compressionEnabledSwitch: SwitchCompat
+    private lateinit var compressionSummaryText: TextView
+    private lateinit var compressionTriggerInput: EditText
+    private lateinit var compressionTargetInput: EditText
+    private lateinit var compressionPreset32k: Button
+    private lateinit var compressionPreset64k: Button
+    private lateinit var compressionPreset96k: Button
+    private lateinit var compressionPreset120k: Button
+    private lateinit var compressionApplyButton: Button
+    private lateinit var compressionResetButton: Button
+    private var isUpdatingLiveSessionUi: Boolean = false
+
     // Debug section
     private lateinit var viewCrashLogsButton: Button
     private lateinit var shareCrashLogsButton: Button
@@ -190,6 +207,7 @@ class SettingsActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         viewModel.loadSettings()
+        refreshLiveSessionTuningUi()
     }
 
     private fun initViews() {
@@ -242,6 +260,21 @@ class SettingsActivity : AppCompatActivity() {
         }
 
         // Service switching removed - only Gemini Direct API is supported
+
+        // Live Session Tuning section
+        liveThinkingLevelLabel = findViewById(R.id.liveThinkingLevelLabel)
+        liveThinkingLevelSpinner = findViewById(R.id.liveThinkingLevelSpinner)
+        compressionEnabledSwitch = findViewById(R.id.compressionEnabledSwitch)
+        compressionSummaryText = findViewById(R.id.compressionSummaryText)
+        compressionTriggerInput = findViewById(R.id.compressionTriggerInput)
+        compressionTargetInput = findViewById(R.id.compressionTargetInput)
+        compressionPreset32k = findViewById(R.id.compressionPreset32k)
+        compressionPreset64k = findViewById(R.id.compressionPreset64k)
+        compressionPreset96k = findViewById(R.id.compressionPreset96k)
+        compressionPreset120k = findViewById(R.id.compressionPreset120k)
+        compressionApplyButton = findViewById(R.id.compressionApplyButton)
+        compressionResetButton = findViewById(R.id.compressionResetButton)
+        setupLiveSessionTuning()
 
         // Debug section
         viewCrashLogsButton = findViewById(R.id.viewCrashLogsButton)
@@ -366,6 +399,7 @@ class SettingsActivity : AppCompatActivity() {
                 geminiEditButton.isEnabled = !state.isReadOnly
                 geminiClearButton.isEnabled = !state.isReadOnly
                 switchServiceButton.isEnabled = !state.isReadOnly
+                setLiveSessionTuningEnabled(!state.isReadOnly)
 
                 // Show/hide read-only overlay
                 if (state.isReadOnly) {
@@ -916,6 +950,179 @@ class SettingsActivity : AppCompatActivity() {
             }
             .setNegativeButton("Cancel", null)
             .show()
+    }
+
+    private fun setupLiveSessionTuning() {
+        val thinkingOptions = listOf("Minimal", "Low", "Medium", "High")
+        val thinkingValues = listOf("minimal", "low", "medium", "high")
+        liveThinkingLevelSpinner.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            thinkingOptions
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+
+        liveThinkingLevelSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (isUpdatingLiveSessionUi) return
+                val selectedValue = thinkingValues.getOrNull(position) ?: return
+                lifecycleScope.launch {
+                    try {
+                        val app = application as HAGeminiApp
+                        val active = app.profileService.getActiveProfile() ?: return@launch
+                        if (!active.thinkingLevel.equals(selectedValue, ignoreCase = true)) {
+                            app.profileService.updateProfile(active.copy(thinkingLevel = selectedValue))
+                            Toast.makeText(
+                                this@SettingsActivity,
+                                "Thinking level set to ${thinkingOptions[position]} (${active.name})",
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } catch (e: Exception) {
+                        Toast.makeText(
+                            this@SettingsActivity,
+                            "Failed updating thinking level: ${e.message}",
+                            Toast.LENGTH_LONG
+                        ).show()
+                    }
+                }
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+
+        compressionEnabledSwitch.setOnCheckedChangeListener { _, isChecked ->
+            if (isUpdatingLiveSessionUi) return@setOnCheckedChangeListener
+            val current = LiveSessionConfig.getSettings(this)
+            val saved = LiveSessionConfig.saveSettings(this, current.copy(compressionEnabled = isChecked))
+            renderCompressionSettings(saved)
+            Toast.makeText(
+                this,
+                if (saved.compressionEnabled) "Context compression enabled" else "Context compression disabled",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        fun applyPreset(trigger: Long, target: Long) {
+            val saved = LiveSessionConfig.saveSettings(
+                this,
+                LiveSessionSettings(
+                    compressionEnabled = true,
+                    compressionTriggerTokens = trigger,
+                    compressionTargetTokens = target
+                )
+            )
+            renderCompressionSettings(saved)
+            Toast.makeText(
+                this,
+                "Saved compression: ${saved.compressionTriggerTokens / 1000}k → ${saved.compressionTargetTokens / 1000}k",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        compressionPreset32k.setOnClickListener { applyPreset(32_000L, 16_000L) }
+        compressionPreset64k.setOnClickListener { applyPreset(64_000L, 32_000L) }
+        compressionPreset96k.setOnClickListener { applyPreset(96_000L, 48_000L) }
+        compressionPreset120k.setOnClickListener { applyPreset(120_000L, 64_000L) }
+
+        compressionApplyButton.setOnClickListener {
+            val rawTrigger = compressionTriggerInput.text.toString().trim().replace(",", "").toLongOrNull()
+            val rawTarget = compressionTargetInput.text.toString().trim().replace(",", "").toLongOrNull()
+            if (rawTrigger == null) {
+                compressionTriggerInput.error = "Enter a valid number"
+                return@setOnClickListener
+            }
+            if (rawTarget == null) {
+                compressionTargetInput.error = "Enter a valid number"
+                return@setOnClickListener
+            }
+            compressionTriggerInput.error = null
+            compressionTargetInput.error = null
+            val saved = LiveSessionConfig.saveSettings(
+                this,
+                LiveSessionSettings(
+                    compressionEnabled = compressionEnabledSwitch.isChecked,
+                    compressionTriggerTokens = rawTrigger,
+                    compressionTargetTokens = rawTarget
+                )
+            )
+            renderCompressionSettings(saved)
+            Toast.makeText(
+                this,
+                "Saved: trigger ${String.format("%,d", saved.compressionTriggerTokens)}, target ${String.format("%,d", saved.compressionTargetTokens)}",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        compressionResetButton.setOnClickListener {
+            val defaults = LiveSessionConfig.resetToDefaults(this)
+            renderCompressionSettings(defaults)
+            Toast.makeText(
+                this,
+                "Reset compression defaults (64k → 32k)",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+
+        refreshLiveSessionTuningUi()
+    }
+
+    private fun refreshLiveSessionTuningUi() {
+        val current = LiveSessionConfig.getSettings(this)
+        renderCompressionSettings(current)
+
+        val thinkingValues = listOf("minimal", "low", "medium", "high")
+        lifecycleScope.launch {
+            val app = application as HAGeminiApp
+            val active = app.profileService.getActiveProfile()
+            isUpdatingLiveSessionUi = true
+            try {
+                if (active != null) {
+                    liveThinkingLevelLabel.text = "Thinking Level (${active.name}):"
+                    val idx = thinkingValues.indexOf(active.thinkingLevel.lowercase()).takeIf { it >= 0 } ?: 2
+                    liveThinkingLevelSpinner.setSelection(idx, false)
+                } else {
+                    liveThinkingLevelLabel.text = "Thinking Level (Active Profile):"
+                }
+            } finally {
+                isUpdatingLiveSessionUi = false
+            }
+        }
+    }
+
+    private fun renderCompressionSettings(settings: LiveSessionSettings) {
+        isUpdatingLiveSessionUi = true
+        try {
+            compressionEnabledSwitch.isChecked = settings.compressionEnabled
+            compressionTriggerInput.setText(settings.compressionTriggerTokens.toString())
+            compressionTargetInput.setText(settings.compressionTargetTokens.toString())
+            compressionSummaryText.text = if (settings.compressionEnabled) {
+                "Trigger: ${String.format("%,d", settings.compressionTriggerTokens)} • Target: ${String.format("%,d", settings.compressionTargetTokens)} tokens"
+            } else {
+                "Disabled (uses full uncompacted model window)"
+            }
+            val inputsEnabled = settings.compressionEnabled && !viewModel.isChatActive
+            compressionTriggerInput.isEnabled = inputsEnabled
+            compressionTargetInput.isEnabled = inputsEnabled
+            compressionApplyButton.isEnabled = inputsEnabled
+        } finally {
+            isUpdatingLiveSessionUi = false
+        }
+    }
+
+    private fun setLiveSessionTuningEnabled(enabled: Boolean) {
+        liveThinkingLevelSpinner.isEnabled = enabled
+        compressionEnabledSwitch.isEnabled = enabled
+        val compressionOn = compressionEnabledSwitch.isChecked
+        compressionTriggerInput.isEnabled = enabled && compressionOn
+        compressionTargetInput.isEnabled = enabled && compressionOn
+        compressionApplyButton.isEnabled = enabled && compressionOn
+        compressionResetButton.isEnabled = enabled
+        compressionPreset32k.isEnabled = enabled
+        compressionPreset64k.isEnabled = enabled
+        compressionPreset96k.isEnabled = enabled
+        compressionPreset120k.isEnabled = enabled
     }
 
     private fun setupCameraSettings() {
