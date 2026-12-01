@@ -54,6 +54,7 @@ import uk.co.mrsheep.halive.services.camera.CameraFacing
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.control.AndroidAppControlRuntime
 import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
+import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 import uk.co.mrsheep.halive.services.conversation.ConversationService
 import uk.co.mrsheep.halive.services.conversation.ConversationServiceFactory
 import uk.co.mrsheep.halive.services.mcp.McpClientManager
@@ -919,7 +920,12 @@ class LiveSessionService : Service(), AppLogger {
         }
     }
 
+    private val glassesUtteranceBuffer = StringBuilder()
+
     override fun addModelTranscription(chunk: String, isThought: Boolean) {
+        if (!isThought) {
+            synchronized(glassesUtteranceBuffer) { glassesUtteranceBuffer.clear() }
+        }
         _transcriptionLogs.value += TranscriptItem.Speech(
             speaker = if (isThought) TranscriptionSpeaker.MODELTHOUGHT else TranscriptionSpeaker.MODEL,
             chunk = chunk,
@@ -935,6 +941,32 @@ class LiveSessionService : Service(), AppLogger {
             chunk = chunk,
         )
         bufferSpeechChunk(TranscriptionSpeaker.USER, chunk)
+
+        // Route "Pax, take a look" (and natural variations) locally into GlassesCaptureCoordinator
+        // so single-still capture works standalone even when the fleet bridge is unreachable.
+        val candidate = synchronized(glassesUtteranceBuffer) {
+            if (glassesUtteranceBuffer.isNotEmpty() && !chunk.startsWith(" ")) {
+                glassesUtteranceBuffer.append(' ')
+            }
+            glassesUtteranceBuffer.append(chunk)
+            if (glassesUtteranceBuffer.length > 240) {
+                glassesUtteranceBuffer.delete(0, glassesUtteranceBuffer.length - 240)
+            }
+            glassesUtteranceBuffer.toString()
+        }
+        val match = GlassesVoiceTrigger.match(candidate)
+        if (match.matched) {
+            synchronized(glassesUtteranceBuffer) { glassesUtteranceBuffer.clear() }
+            val app = application as? HAGeminiApp
+            if (app != null) {
+                serviceScope.launch(Dispatchers.IO) {
+                    app.glassesCaptureCoordinator.requestCapture(
+                        spokenCaption = match.spokenCaption,
+                        source = "voice_transcript"
+                    )
+                }
+            }
+        }
     }
 
     override fun addToolCallToTranscript(toolName: String, targetName: String?, parameters: String, success: Boolean, result: String) {

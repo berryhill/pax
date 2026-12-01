@@ -9,6 +9,7 @@ import uk.co.mrsheep.halive.core.DebugConfig
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
+import uk.co.mrsheep.halive.core.GlassesSshConfig
 import uk.co.mrsheep.halive.core.HAConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.PerformanceMode
@@ -25,6 +26,7 @@ import uk.co.mrsheep.halive.services.bridge.BridgeMemoryStatus
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillDetail
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillSummary
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome
 import java.util.UUID
 
 /**
@@ -53,6 +55,7 @@ class AndroidAppControlRuntime(
             GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() },
             FleetConfig.getBearerToken(context)?.takeIf { it.isNotBlank() },
             app.fleetBearerToken?.takeIf { it.isNotBlank() },
+            GlassesSshConfig.getPrivateKeyForRedaction(context),
             oauth?.accessToken?.takeIf { it.isNotBlank() },
             oauth?.refreshToken?.takeIf { it.isNotBlank() }
         )
@@ -71,6 +74,9 @@ class AndroidAppControlRuntime(
     }
 
     override fun archiveTranscript(): Boolean = archiveAction()
+
+    override suspend fun captureGlassesPhoto(caption: String?): GlassesCaptureOutcome =
+        app.glassesCaptureCoordinator.requestCapture(spokenCaption = caption, source = "local_tool")
 
     override suspend fun getMemoryStatus(): Result<BridgeMemoryStatus> =
         bridgeClient.getMemorySettings()
