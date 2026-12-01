@@ -29,6 +29,9 @@ import uk.co.mrsheep.halive.services.CameraEntity
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.camera.VideoSourceOption
 import uk.co.mrsheep.halive.services.camera.VideoSourceType
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureStatusSnapshot
+import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 
 // Define the different states our UI can be in
 sealed class UiState {
@@ -658,10 +661,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     /**
+     * Standalone Meta glasses capture status flow (distinguishes captured locally vs delivered to fleet).
+     */
+    val glassesCaptureStatus: StateFlow<GlassesCaptureStatusSnapshot?>
+        get() = app.glassesCaptureCoordinator.statusFlow
+
+    /**
+     * Routes standalone Pixel voice commands such as "Pax, take a look" directly into
+     * [uk.co.mrsheep.halive.services.glasses.GlassesCaptureCoordinator] without requiring
+     * an active fleet bridge or Gemini session.
+     *
+     * @return true if the utterance matched a standalone glasses trigger and was dispatched.
+     */
+    fun handleStandaloneVoiceCommand(
+        utterance: String,
+        onResult: ((GlassesCaptureOutcome) -> Unit)? = null
+    ): Boolean {
+        val match = GlassesVoiceTrigger.match(utterance)
+        if (!match.matched) return false
+        viewModelScope.launch {
+            val outcome = app.glassesCaptureCoordinator.requestCapture(
+                spokenCaption = match.spokenCaption,
+                source = "standalone_voice"
+            )
+            onResult?.invoke(outcome)
+        }
+        return true
+    }
+
+    /**
      * Send a quick message to the conversation service.
      * Similar to initial message to agent but triggered by user clicking a quick message chip.
      */
     fun sendQuickMessage(message: String) {
+        if (handleStandaloneVoiceCommand(message)) {
+            return
+        }
         if (!isSessionActive()) {
             Log.d(TAG, "Attempted to send quick message but session is not active")
             return

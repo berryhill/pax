@@ -122,6 +122,12 @@ dependencies {
     // SwipeRefreshLayout for pull-to-refresh
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
 
+    // WorkManager for offline-resilient Meta glasses SSH delivery outbox
+    implementation("androidx.work:work-runtime-ktx:2.9.1")
+
+    // Maintained pure-JVM SSH/SFTP client (Ed25519/RSA on minSdk 26)
+    implementation("com.github.mwiede:jsch:0.2.21")
+
     // Testing
     testImplementation(libs.junit)
     testImplementation("org.mockito:mockito-core:5.7.0")

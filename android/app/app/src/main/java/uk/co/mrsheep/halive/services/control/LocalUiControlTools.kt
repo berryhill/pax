@@ -22,6 +22,8 @@ import uk.co.mrsheep.halive.services.bridge.BridgeMemoryItem
 import uk.co.mrsheep.halive.services.bridge.BridgeMemoryStatus
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillDetail
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillSummary
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureErrorCode
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome
 import uk.co.mrsheep.halive.services.mcp.McpInputSchema
 import uk.co.mrsheep.halive.services.mcp.McpProperty
 import uk.co.mrsheep.halive.services.mcp.McpTool
@@ -60,6 +62,12 @@ interface AppControlRuntime {
     fun triggerBargeIn(): Boolean
     fun sendQuickMessage(text: String): Boolean
     fun archiveTranscript(): Boolean
+    suspend fun captureGlassesPhoto(caption: String? = null): GlassesCaptureOutcome =
+        GlassesCaptureOutcome.Failed(
+            code = GlassesCaptureErrorCode.SDK_UNAVAILABLE,
+            errorMessage = "Meta glasses capture is not configured in this runtime.",
+            recoveryInstruction = "No photo was taken. Pair your Ray-Ban Meta glasses with this Pixel and try again."
+        )
 
     // Memory & bridge actions
     suspend fun getMemoryStatus(): Result<BridgeMemoryStatus>
@@ -367,6 +375,72 @@ object LocalUiControlToolProvider {
                 val reconnect = runtime.uiCommandBus.requiresSessionReconnect(cmd)
                 runtime.uiCommandBus.emit(cmd)
                 okJson(buildJsonObject { put("ok", true); put("apply_mode", "graceful_reconnect"); put("requires_reconnect", reconnect) }.toString())
+            }
+        ),
+        "capture_glasses_photo" to LocalTool(
+            definition = McpTool(
+                name = "capture_glasses_photo",
+                description = "Capture a single still photo from paired Ray-Ban Meta glasses locally on the Pixel, pair it with an optional spoken caption, and queue it for atomic SSH delivery to the fleet inbox. Works locally even when the fleet bridge is unreachable.",
+                inputSchema = McpInputSchema(
+                    type = "object",
+                    properties = mapOf(
+                        "caption" to McpProperty("string", "Optional spoken caption or context describing what the wearer is looking at")
+                    )
+                )
+            ),
+            execute = { _, args ->
+                val caption = args.str("caption")
+                when (val outcome = runtime.captureGlassesPhoto(caption)) {
+                    is GlassesCaptureOutcome.CapturedLocally -> okJson(
+                        buildJsonObject {
+                            put("ok", true)
+                            put("capture_id", outcome.captureId)
+                            put("caption", outcome.caption)
+                            put("local_status", outcome.localStatus)
+                            put("delivery_status", outcome.deliveryStatus)
+                            put("deduplicated", outcome.deduplicated)
+                            put("spoken_feedback", outcome.spokenFeedback)
+                        }.toString()
+                    )
+                    is GlassesCaptureOutcome.DeduplicatedInFlight -> okJson(
+                        buildJsonObject {
+                            put("ok", true)
+                            put("capture_id", outcome.captureId)
+                            put("local_status", outcome.localStatus)
+                            put("delivery_status", outcome.deliveryStatus)
+                            put("deduplicated", outcome.deduplicated)
+                            put("spoken_feedback", outcome.spokenFeedback)
+                        }.toString()
+                    )
+                    is GlassesCaptureOutcome.DeduplicatedRecent -> okJson(
+                        buildJsonObject {
+                            put("ok", true)
+                            put("capture_id", outcome.captureId)
+                            put("local_status", outcome.localStatus)
+                            put("delivery_status", outcome.deliveryStatus)
+                            put("deduplicated", outcome.deduplicated)
+                            put("spoken_feedback", outcome.spokenFeedback)
+                        }.toString()
+                    )
+                    is GlassesCaptureOutcome.Failed -> ToolCallResult(
+                        isError = true,
+                        content = listOf(
+                            ToolContent(
+                                type = "text",
+                                text = buildJsonObject {
+                                    put("ok", false)
+                                    put("error_code", outcome.code.name.lowercase())
+                                    put("error", outcome.errorMessage)
+                                    put("local_status", outcome.localStatus)
+                                    put("delivery_status", outcome.deliveryStatus)
+                                    put("deduplicated", outcome.deduplicated)
+                                    put("recovery_instruction", outcome.recoveryInstruction)
+                                    put("spoken_feedback", outcome.spokenFeedback)
+                                }.toString()
+                            )
+                        )
+                    )
+                }
             }
         )
     )

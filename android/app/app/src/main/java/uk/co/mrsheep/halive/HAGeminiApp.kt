@@ -9,11 +9,20 @@ import uk.co.mrsheep.halive.core.DeviceIdentity
 import uk.co.mrsheep.halive.core.DeviceIdentityStore
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
+import uk.co.mrsheep.halive.core.GlassesSshConfig
 import uk.co.mrsheep.halive.core.LocalProfileRepository
 import uk.co.mrsheep.halive.core.ProfileService
 import uk.co.mrsheep.halive.core.control.UiCommandBus
 import uk.co.mrsheep.halive.services.SharedConfig
 import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
+import uk.co.mrsheep.halive.services.glasses.AndroidGlassesCaptureFeedback
+import uk.co.mrsheep.halive.services.glasses.AtomicGlassesSshUploader
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureCoordinator
+import uk.co.mrsheep.halive.services.glasses.GlassesCaptureStore
+import uk.co.mrsheep.halive.services.glasses.GlassesLocalProcessor
+import uk.co.mrsheep.halive.services.glasses.GlassesOutboxProcessor
+import uk.co.mrsheep.halive.services.glasses.MetaGlassesCameraProvider
+import uk.co.mrsheep.halive.services.glasses.WorkManagerGlassesDeliveryScheduler
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import java.util.concurrent.TimeUnit
 
@@ -45,6 +54,31 @@ class HAGeminiApp : Application() {
         private set
 
     val uiCommandBus: UiCommandBus = UiCommandBus()
+
+    val glassesCaptureStore: GlassesCaptureStore by lazy {
+        GlassesCaptureStore(cacheDir)
+    }
+
+    val glassesCaptureCoordinator: GlassesCaptureCoordinator by lazy {
+        GlassesCaptureCoordinator(
+            cameraProvider = MetaGlassesCameraProvider(this),
+            localProcessor = GlassesLocalProcessor(store = glassesCaptureStore),
+            outboxScheduler = WorkManagerGlassesDeliveryScheduler(this),
+            store = glassesCaptureStore,
+            feedback = AndroidGlassesCaptureFeedback(this)
+        )
+    }
+
+    val glassesOutboxProcessor: GlassesOutboxProcessor by lazy {
+        GlassesOutboxProcessor(
+            store = glassesCaptureStore,
+            uploader = AtomicGlassesSshUploader(),
+            settingsProvider = { GlassesSshConfig.getSettings(this) },
+            onDeliveryConfirmed = { captureId, _, _ ->
+                glassesCaptureCoordinator.notifyDeliveryConfirmed(captureId)
+            }
+        )
+    }
 
     override fun onCreate() {
         super.onCreate()
