@@ -103,7 +103,7 @@ class LiveSessionService : Service(), AppLogger {
     private var allowedModelCameras: Set<String> = emptySet()
     private var sessionWakeLock: PowerManager.WakeLock? = null
     private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
-        PhoneTranscriptStore(applicationContext)
+        PhoneTranscriptStore.getInstance(applicationContext)
     }
     private val embeddingClient: GeminiEmbeddingClient by lazy {
         val app = application as HAGeminiApp

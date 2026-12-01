@@ -183,7 +183,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var settingsTabContent: LinearLayout
 
     private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
-        PhoneTranscriptStore(applicationContext)
+        PhoneTranscriptStore.getInstance(applicationContext)
     }
     private var historySearchQuery: String = ""
     private var historyFilter: HistoryFilter = HistoryFilter.ALL

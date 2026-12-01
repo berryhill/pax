@@ -4,7 +4,9 @@ import android.content.ContentValues
 import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
+import android.os.Build
 import android.util.Log
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -39,14 +41,26 @@ data class TranscriptSearchHit(
     val contextAfter: PhoneTranscriptTurn?
 )
 
+data class DatabaseSnapshotResult(
+    val file: File,
+    val sizeBytes: Long,
+    val method: String,
+    val integrityOk: Boolean,
+    val integrityDetail: String,
+    val sessionCount: Int,
+    val turnCount: Int
+)
+
 /**
  * On-device SQLite store for voice conversation transcripts with lightweight
  * hybrid vector search (offline 256-dim trigram/token vectors + optional
  * 256-dim Gemini semantic embeddings).
  *
  * Stored privately in app-internal storage (never backed up; allowBackup=false).
+ * Use [getInstance] so UI components and background services share a single
+ * synchronized SQLite connection across the process.
  */
-class PhoneTranscriptStore(context: Context) {
+class PhoneTranscriptStore internal constructor(context: Context) {
 
     companion object {
         private const val TAG = "PhoneTranscriptStore"
@@ -56,6 +70,27 @@ class PhoneTranscriptStore(context: Context) {
         private const val RETENTION_MS = 90L * 24L * 60L * 60L * 1000L // 90 days
         private const val MAX_TURNS = 10_000
         private const val SEARCH_SCAN_LIMIT = 2_000
+        internal const val SNAPSHOT_METHOD_VACUUM_INTO = "vacuum_into"
+        internal const val SNAPSHOT_METHOD_WAL_CHECKPOINT_COPY = "wal_checkpoint_copy"
+
+        @Volatile
+        private var instance: PhoneTranscriptStore? = null
+
+        fun getInstance(context: Context): PhoneTranscriptStore {
+            return instance ?: synchronized(this) {
+                instance ?: PhoneTranscriptStore(context.applicationContext).also {
+                    instance = it
+                }
+            }
+        }
+
+        internal fun snapshotMethodForSdk(sdkInt: Int): String {
+            return if (sdkInt >= Build.VERSION_CODES.R) {
+                SNAPSHOT_METHOD_VACUUM_INTO
+            } else {
+                SNAPSHOT_METHOD_WAL_CHECKPOINT_COPY
+            }
+        }
 
         private fun logInfo(msg: String) {
             try {
@@ -608,6 +643,104 @@ class PhoneTranscriptStore(context: Context) {
                 Log.w(TAG, "Failed clearing phone transcripts: ${e.message}")
             }
         }
+    }
+
+    /**
+     * Produces a self-contained, integrity-verified SQLite snapshot at [targetFile].
+     *
+     * On API 30+ (SQLite 3.28+) this uses `VACUUM INTO ?` to atomically write a
+     * compacted standalone database without WAL sidecars. On older Android versions
+     * it acquires [lock], runs `PRAGMA wal_checkpoint(TRUNCATE)`, and copies the
+     * database file. In both cases the resulting file is verified with
+     * `PRAGMA integrity_check(1)` before returning success, and any partial or
+     * invalid artifacts are deleted on failure.
+     */
+    fun createVerifiedSnapshot(targetFile: File): Result<DatabaseSnapshotResult> {
+        synchronized(lock) {
+            return try {
+                targetFile.parentFile?.mkdirs()
+                deleteSnapshotArtifacts(targetFile)
+
+                val db = dbHelper.writableDatabase
+                val method = snapshotMethodForSdk(Build.VERSION.SDK_INT)
+
+                if (method == SNAPSHOT_METHOD_VACUUM_INTO) {
+                    db.execSQL("VACUUM INTO ?", arrayOf(targetFile.absolutePath))
+                } else {
+                    db.rawQuery("PRAGMA wal_checkpoint(TRUNCATE)", null).use { cursor ->
+                        cursor.moveToFirst()
+                    }
+                    val sourceFile = File(db.path)
+                    if (!sourceFile.exists()) {
+                        throw IllegalStateException("Source transcript database file not found at ${sourceFile.path}")
+                    }
+                    sourceFile.copyTo(targetFile, overwrite = true)
+                }
+
+                if (!targetFile.exists() || targetFile.length() <= 0L) {
+                    throw IllegalStateException("Snapshot file was not created or is empty.")
+                }
+
+                val (integrityDetail, sessionCount, turnCount) = verifySnapshotFile(targetFile)
+                val integrityOk = integrityDetail.equals("ok", ignoreCase = true)
+                if (!integrityOk) {
+                    throw IllegalStateException("SQLite integrity check failed: $integrityDetail")
+                }
+
+                // Clean up any journal/wal sidecars that may have been touched during verification
+                deleteSnapshotSidecars(targetFile)
+
+                Result.success(
+                    DatabaseSnapshotResult(
+                        file = targetFile,
+                        sizeBytes = targetFile.length(),
+                        method = method,
+                        integrityOk = true,
+                        integrityDetail = integrityDetail,
+                        sessionCount = sessionCount,
+                        turnCount = turnCount
+                    )
+                )
+            } catch (e: Exception) {
+                logWarn("Failed creating verified transcript DB snapshot: ${e.message}")
+                deleteSnapshotArtifacts(targetFile)
+                Result.failure(e)
+            }
+        }
+    }
+
+    private fun verifySnapshotFile(snapshotFile: File): Triple<String, Int, Int> {
+        SQLiteDatabase.openDatabase(
+            snapshotFile.absolutePath,
+            null,
+            SQLiteDatabase.OPEN_READONLY or SQLiteDatabase.NO_LOCALIZED_COLLATORS
+        ).use { snapshotDb ->
+            val integrity = snapshotDb.rawQuery("PRAGMA integrity_check(1)", null).use { c ->
+                if (c.moveToFirst()) c.getString(0) ?: "unknown" else "empty"
+            }
+            val sessions = runCatching {
+                snapshotDb.rawQuery("SELECT COUNT(*) FROM sessions WHERE turn_count > 0", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+            val turns = runCatching {
+                snapshotDb.rawQuery("SELECT COUNT(*) FROM turns", null).use { c ->
+                    if (c.moveToFirst()) c.getInt(0) else 0
+                }
+            }.getOrDefault(0)
+            return Triple(integrity, sessions, turns)
+        }
+    }
+
+    private fun deleteSnapshotSidecars(targetFile: File) {
+        for (suffix in listOf("-wal", "-shm", "-journal")) {
+            runCatching { File("${targetFile.path}$suffix").delete() }
+        }
+    }
+
+    private fun deleteSnapshotArtifacts(targetFile: File) {
+        runCatching { targetFile.delete() }
+        deleteSnapshotSidecars(targetFile)
     }
 
     private fun resolveSessionIdLocked(requested: String, activeSessionId: String?): String? {

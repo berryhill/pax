@@ -49,6 +49,17 @@ data class RedactedSettingsSnapshot(
     val quickMessagesCount: Int
 )
 
+data class LocalDatabaseBackupResult(
+    val fileName: String,
+    val exportLocation: String,
+    val sizeBytes: Long,
+    val snapshotMethod: String,
+    val integrityCheck: String,
+    val sessionCount: Int,
+    val turnCount: Int,
+    val shareSheetOpened: Boolean
+)
+
 /**
  * Decoupled runtime contract used by [LocalUiControlToolProvider] so all voice UI
  * control tools can execute headlessly when backgrounded and be unit-tested cleanly on JVM.
@@ -72,6 +83,8 @@ interface AppControlRuntime {
         )
 
     // Memory & bridge actions
+    suspend fun backupLocalDatabase(share: Boolean = false): Result<LocalDatabaseBackupResult> =
+        Result.failure(UnsupportedOperationException("Local database backup is not configured in this runtime."))
     suspend fun getMemoryStatus(): Result<BridgeMemoryStatus>
     suspend fun setBridgeMemoryEnabled(enabled: Boolean): Result<BridgeMemoryStatus>
     suspend fun listMemoryItems(query: String, limit: Int): Result<List<BridgeMemoryItem>>
@@ -518,6 +531,41 @@ object LocalUiControlToolProvider {
                 val starred = args.bool("starred") ?: return@LocalTool errJson("starred boolean is required.")
                 runtime.uiCommandBus.emit(UiCommand.StarTranscript(id, starred))
                 okJson(buildJsonObject { put("ok", true); put("session_id", id); put("starred", starred) }.toString())
+            }
+        ),
+        "backup_local_database" to LocalTool(
+            definition = McpTool(
+                name = "backup_local_database",
+                description = "Create an integrity-verified snapshot of the phone's local SQLite transcript database and export it headlessly to Downloads/Pax (optionally opening the Android ShareSheet).",
+                inputSchema = McpInputSchema(
+                    type = "object",
+                    properties = mapOf(
+                        "share" to McpProperty("boolean", "Optional: set true to also open the Android ShareSheet after saving to Downloads (default false)")
+                    )
+                )
+            ),
+            execute = { _, args ->
+                val share = args.bool("share") ?: false
+                runtime.backupLocalDatabase(share = share).fold(
+                    onSuccess = { res ->
+                        okJson(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("file_name", res.fileName)
+                                put("export_location", res.exportLocation)
+                                put("size_bytes", res.sizeBytes)
+                                put("snapshot_method", res.snapshotMethod)
+                                put("integrity_check", res.integrityCheck)
+                                put("session_count", res.sessionCount)
+                                put("turn_count", res.turnCount)
+                                put("share_sheet_opened", res.shareSheetOpened)
+                            }.toString()
+                        )
+                    },
+                    onFailure = { err ->
+                        errJson("Failed to back up local transcript database: ${err.message ?: "unknown error"}")
+                    }
+                )
             }
         ),
         "get_memory_status" to LocalTool(

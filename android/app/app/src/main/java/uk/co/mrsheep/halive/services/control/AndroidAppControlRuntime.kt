@@ -27,6 +27,7 @@ import uk.co.mrsheep.halive.services.bridge.BridgeSkillDetail
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillSummary
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome
+import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptBackupExporter
 import java.util.UUID
 
 /**
@@ -79,6 +80,9 @@ class AndroidAppControlRuntime(
 
     override suspend fun captureGlassesPhoto(caption: String?): GlassesCaptureOutcome =
         app.glassesCaptureCoordinator.requestCapture(spokenCaption = caption, source = "local_tool")
+
+    override suspend fun backupLocalDatabase(share: Boolean): Result<LocalDatabaseBackupResult> =
+        PhoneTranscriptBackupExporter.exportBackup(context, share = share)
 
     override suspend fun getMemoryStatus(): Result<BridgeMemoryStatus> =
         bridgeClient.getMemorySettings()
