@@ -19,7 +19,7 @@ Run the Voicerr bridge directly on your Android phone at `http://127.0.0.1:8765`
 ```bash
 # Inside Termux on Android
 pkg install -y git
-git clone https://github.com/javiermora/voicerr.git ~/voicerr
+git clone https://github.com/berryhill/voicerr.git ~/voicerr
 bash ~/voicerr/termux/install.sh
 bash ~/voicerr/termux/doctor.sh
 ```

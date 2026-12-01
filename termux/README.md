@@ -6,7 +6,7 @@ Voicerr runs **Termux-first** directly on your Android device at `http://127.0.0
 
 ```bash
 pkg install -y git
-git clone https://github.com/javiermora/voicerr.git ~/voicerr
+git clone https://github.com/berryhill/voicerr.git ~/voicerr
 bash ~/voicerr/termux/install.sh
 ```
 

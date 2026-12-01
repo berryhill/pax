@@ -6,11 +6,11 @@ set -euo pipefail
 #   bash termux/install.sh
 # Env overrides:
 #   VOICERR_DIR=~/voicerr
-#   VOICERR_REPO_URL=https://github.com/javiermora/voicerr.git
+#   VOICERR_REPO_URL=https://github.com/berryhill/voicerr.git
 #   VOICERR_SKIP_CLIPBOARD=1
 
 VOICERR_DIR="${VOICERR_DIR:-$HOME/voicerr}"
-VOICERR_REPO_URL="${VOICERR_REPO_URL:-https://github.com/javiermora/voicerr.git}"
+VOICERR_REPO_URL="${VOICERR_REPO_URL:-https://github.com/berryhill/voicerr.git}"
 DATA_DIR="${FLEET_DATA_DIR:-$HOME/.local/share/voicerr}"
 
 IS_TERMUX=0
