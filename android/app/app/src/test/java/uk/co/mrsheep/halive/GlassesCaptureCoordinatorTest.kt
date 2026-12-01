@@ -47,6 +47,7 @@ import uk.co.mrsheep.halive.services.glasses.GlassesLocalProcessor
 import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 import uk.co.mrsheep.halive.services.glasses.MetaCameraAccessSdkBridge
 import uk.co.mrsheep.halive.services.glasses.MetaGlassesCameraProvider
+import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
 import uk.co.mrsheep.halive.services.glasses.PairedGlassesDevice
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import uk.co.mrsheep.halive.services.mcp.ToolCallResult
@@ -411,5 +412,18 @@ class GlassesCaptureCoordinatorTest {
             nowMs = nowMs
         )
         assertTrue(fallback.captionFile.readText(StandardCharsets.UTF_8).contains("Meta glasses snapshot"))
+    }
+
+    @Test
+    fun `MetaWearablesSdkCameraBridge bundles real Wearables SDK and extracts ByteBuffer safely`() {
+        val mockContext = org.mockito.Mockito.mock(android.content.Context::class.java)
+        val bridge = MetaWearablesSdkCameraBridge(mockContext)
+        assertTrue(bridge.isSdkPresent())
+
+        val source = byteArrayOf(0x01, 0x02, 0x03, 0x04)
+        val buffer = java.nio.ByteBuffer.wrap(source)
+        val extracted = MetaWearablesSdkCameraBridge.extractByteBuffer(buffer)
+        assertArrayEquals(source, extracted)
+        assertEquals(0, buffer.position())
     }
 }

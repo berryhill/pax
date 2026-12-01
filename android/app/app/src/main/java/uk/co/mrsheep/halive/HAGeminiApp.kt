@@ -22,6 +22,7 @@ import uk.co.mrsheep.halive.services.glasses.GlassesCaptureStore
 import uk.co.mrsheep.halive.services.glasses.GlassesLocalProcessor
 import uk.co.mrsheep.halive.services.glasses.GlassesOutboxProcessor
 import uk.co.mrsheep.halive.services.glasses.MetaGlassesCameraProvider
+import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
 import uk.co.mrsheep.halive.services.glasses.WorkManagerGlassesDeliveryScheduler
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import java.util.concurrent.TimeUnit
@@ -94,6 +95,13 @@ class HAGeminiApp : Application() {
             // Restore encrypted Fleet MCP bridge config & Gemini API key
             reloadFleetConfig()
             GeminiConfig.initialize(this)
+
+            // Initialize Meta Wearables DAT SDK once per process (non-fatal if Meta AI app absent)
+            runCatching {
+                MetaWearablesSdkCameraBridge.ensureInitialized(this)
+            }.onFailure { e ->
+                Log.w(TAG, "Meta Wearables SDK initialization skipped: ${e.message}")
+            }
 
             // Initialize ProfileService with local repository
             val localRepo = LocalProfileRepository(this)
