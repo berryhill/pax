@@ -84,7 +84,9 @@ data class ResourcesCapability(
 @Serializable
 data class ServerInfo(
     val name: String,
-    val version: String
+    val version: String,
+    val bridge_id: String? = null,
+    val bridge_name: String? = null
 )
 
 // Tool execution types

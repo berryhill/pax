@@ -4,8 +4,10 @@ import android.content.Context
 import android.content.Intent
 import android.view.Gravity
 import android.view.View
+import android.widget.ArrayAdapter
 import android.widget.EditText
 import android.widget.LinearLayout
+import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.app.AlertDialog
@@ -13,6 +15,8 @@ import androidx.fragment.app.FragmentManager
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.FleetConfig
@@ -46,7 +50,7 @@ class FleetTabRenderer(
     fun render(container: LinearLayout) {
         container.removeAllViews()
         val app = context.applicationContext as HAGeminiApp
-        val bridgeUrl = FleetConfig.getBaseUrl(context) ?: app.fleetBaseUrl
+        val enabledPairs = app.getEnabledBridgeClients()
 
         // Header row with Refresh & + Dispatch
         val headerRow = LinearLayout(context).apply {
@@ -73,15 +77,20 @@ class FleetTabRenderer(
         })
         container.addView(headerRow)
 
+        val bridgesSummary = if (enabledPairs.isEmpty()) {
+            "No enabled bridges configured"
+        } else {
+            "Bridges (${enabledPairs.size}): " + enabledPairs.joinToString(", ") { (b, _) -> b.name.ifBlank { b.bridgeId } }
+        }
         container.addView(TextView(context).apply {
-            text = "Bridge: ${bridgeUrl ?: "Not configured"} (${FleetConfig.getActiveProfile(context).name})"
+            text = bridgesSummary
             textSize = 12f
             setPadding(4, 0, 4, 12)
         })
 
-        if (bridgeUrl.isNullOrBlank()) {
+        if (enabledPairs.isEmpty()) {
             container.addView(MaterialButton(context).apply {
-                text = "Configure Bridge Endpoint"
+                text = "Configure Paired Machines"
                 isAllCaps = false
                 setOnClickListener { onOpenSettings() }
             })
@@ -89,28 +98,35 @@ class FleetTabRenderer(
         }
 
         val statusLine = TextView(context).apply {
-            text = "Loading fleet jobs, rooms, and agents..."
+            text = "Loading fleet jobs, rooms, and agents across ${enabledPairs.size} bridge(s)..."
             textSize = 13f
             setPadding(4, 8, 4, 8)
         }
         container.addView(statusLine)
 
-        val client = FleetBridgeClient.fromContext(context)
-        val secrets = listOfNotNull(
-            GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() },
-            FleetConfig.getBearerToken(context)?.takeIf { it.isNotBlank() }
-        )
+        val clientsById = enabledPairs.associate { (b, c) -> b.bridgeId to c }
+        val secrets = buildList {
+            GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(FleetConfig.getAllBearerTokens(context))
+        }
 
         scope.launch {
-            val jobsRes = client.listJobs()
-            val roomsRes = client.listRooms()
-            val agentsRes = client.listAgents()
+            val perBridgeResults = enabledPairs.map { (bridge, client) ->
+                async {
+                    val jobsRes = client.listJobs()
+                    val roomsRes = client.listRooms()
+                    val agentsRes = client.listAgents()
+                    Triple(bridge, jobsRes, Pair(roomsRes, agentsRes))
+                }
+            }.awaitAll()
 
             container.removeView(statusLine)
 
-            if (jobsRes.isFailure && roomsRes.isFailure && agentsRes.isFailure) {
+            val allFailed = perBridgeResults.all { (_, j, ra) -> j.isFailure && ra.first.isFailure && ra.second.isFailure }
+            if (allFailed) {
+                val firstErr = perBridgeResults.firstOrNull()?.second?.exceptionOrNull()?.message ?: "check bridge settings"
                 container.addView(TextView(context).apply {
-                    text = "Bridge offline or auth failed: ${jobsRes.exceptionOrNull()?.message ?: "check bridge settings"}"
+                    text = "All enabled bridges offline or auth failed: $firstErr"
                     textSize = 13f
                     setPadding(4, 8, 4, 10)
                 })
@@ -127,9 +143,16 @@ class FleetTabRenderer(
                 return@launch
             }
 
-            val jobs = jobsRes.getOrDefault(emptyList())
-            val rooms = roomsRes.getOrDefault(emptyList())
-            val agents = agentsRes.getOrDefault(emptyList())
+            val offlineBridges = perBridgeResults
+                .filter { (_, j, ra) -> j.isFailure && ra.first.isFailure && ra.second.isFailure }
+                .map { it.first.name.ifBlank { it.first.bridgeId } }
+            if (offlineBridges.isNotEmpty()) {
+                addSubtleText(container, "Offline bridge(s): ${offlineBridges.joinToString(", ")}")
+            }
+
+            val jobs = perBridgeResults.flatMap { it.second.getOrDefault(emptyList()) }
+            val rooms = perBridgeResults.flatMap { it.third.first.getOrDefault(emptyList()) }
+            val agents = perBridgeResults.flatMap { it.third.second.getOrDefault(emptyList()) }
             cachedAgents = agents
             onJobsLoaded(jobs)
 
@@ -138,8 +161,9 @@ class FleetTabRenderer(
             if (jobs.isEmpty()) {
                 addSubtleText(container, "No active or recent jobs. Tap + Dispatch to start one.")
             } else {
-                for (job in jobs.take(12)) {
-                    container.addView(buildJobCard(job, client, container))
+                for (job in jobs.take(15)) {
+                    val owningClient = clientsById[job.bridgeId] ?: enabledPairs.first().second
+                    container.addView(buildJobCard(job, owningClient, container))
                 }
             }
 
@@ -148,15 +172,16 @@ class FleetTabRenderer(
             if (rooms.isEmpty()) {
                 addSubtleText(container, "No active multi-agent voice rooms.")
             } else {
-                for (room in rooms.take(5)) {
-                    container.addView(buildRoomCard(room, client, secrets, container))
+                for (room in rooms.take(8)) {
+                    val owningClient = clientsById[room.bridgeId] ?: enabledPairs.first().second
+                    container.addView(buildRoomCard(room, owningClient, secrets, container))
                 }
             }
 
             // Section 3: Fleet Roster & Skills
             addSectionHeader(container, "Fleet Roster (${agents.size}) & Skills")
             if (agents.isEmpty()) {
-                addSubtleText(container, "No agents reported by bridge.")
+                addSubtleText(container, "No agents reported by connected bridges.")
             } else {
                 for (agent in agents) {
                     val desc = agent.description.takeIf { it.isNotBlank() }?.let { "\n$it" } ?: ""
@@ -189,7 +214,8 @@ class FleetTabRenderer(
 
         val actions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         actions.addView(smallBtn("Inspect") {
-            JobDetailBottomSheet.newInstance(job.jobId).show(fragmentManager, "JobDetailBottomSheet")
+            JobDetailBottomSheet.newInstance(job.jobId, job.bridgeId.takeIf { it.isNotBlank() })
+                .show(fragmentManager, "JobDetailBottomSheet")
         })
         actions.addView(smallBtn("Push Update") {
             val msg = "Update on job ${job.jobId} (${job.agent}, ${job.status}): ${job.summary ?: job.currentStep ?: job.taskPreview}"
@@ -293,9 +319,26 @@ class FleetTabRenderer(
     }
 
     private fun showDispatchDialog(root: LinearLayout) {
+        val app = context.applicationContext as HAGeminiApp
+        val enabledPairs = app.getEnabledBridgeClients()
+        if (enabledPairs.isEmpty()) {
+            Toast.makeText(context, "Enable at least one bridge in Settings first", Toast.LENGTH_SHORT).show()
+            return
+        }
         val layout = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(40, 24, 40, 12)
+        }
+        val bridgeSpinner = if (enabledPairs.size > 1) {
+            Spinner(context).apply {
+                adapter = ArrayAdapter(
+                    context,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    enabledPairs.map { (b, _) -> b.name.ifBlank { b.bridgeId } }
+                )
+            }.also { layout.addView(it) }
+        } else {
+            null
         }
         val defaultAgent = cachedAgents.firstOrNull { it.available && !it.gatewayOnly }?.name ?: "hermes"
         val agentInput = EditText(context).apply {
@@ -321,10 +364,15 @@ class FleetTabRenderer(
                     Toast.makeText(context, "Enter a task prompt", Toast.LENGTH_SHORT).show()
                     return@setPositiveButton
                 }
-                val client = FleetBridgeClient.fromContext(context)
+                val selectedIdx = bridgeSpinner?.selectedItemPosition?.coerceIn(0, enabledPairs.lastIndex) ?: 0
+                val (targetBridge, client) = enabledPairs[selectedIdx]
                 scope.launch {
                     client.dispatchJob(agent, prompt).onSuccess { job ->
-                        Toast.makeText(context, "Dispatched to $agent (${job.jobId.take(8)})", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(
+                            context,
+                            "Dispatched to $agent on ${targetBridge.name} (${job.jobId.take(8)})",
+                            Toast.LENGTH_SHORT
+                        ).show()
                         render(root)
                     }.onFailure { err ->
                         Toast.makeText(context, "Dispatch failed: ${err.message}", Toast.LENGTH_SHORT).show()

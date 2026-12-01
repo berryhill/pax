@@ -103,36 +103,28 @@ object PairingUiFormatter {
     }
 
     /**
-     * Returns whether a newly paired machine should become the active bridge immediately.
-     *
-     * Pairing is allowed during an active voice call, but we keep the current call's bridge active
-     * until the call ends (the newly paired machine is saved in standby).
-     */
-    fun shouldSetPairedMachineActive(isCallActive: Boolean): Boolean = !isCallActive
-
-    /**
      * Formats the confirmation toast shown after adding a machine from Settings.
+     * Newly paired machines are enabled immediately and hot-attached without manual switching.
      */
     fun formatAddedMachineToast(
         bridgeName: String,
-        runtimes: List<String>,
-        activatedImmediately: Boolean
+        runtimes: List<String>
     ): String {
         val label = bridgeName.ifBlank { "Machine" }
         val runtimeSummary = formatRuntimes(runtimes)
-        return if (activatedImmediately) {
-            "Added $label ($runtimeSummary)"
-        } else {
-            "Added $label ($runtimeSummary) — tap Switch after call to activate"
-        }
+        return "Added $label ($runtimeSummary) — connected"
     }
 
     /**
      * Formats the subtitle metadata shown for each machine in the Paired Machines list.
      */
-    fun formatMachineSubtitle(bridge: FleetConfig.PairedBridge, isActive: Boolean): String {
-        val status = if (isActive) "Active" else "Standby"
-        val auth = if (bridge.bridgePubkey.isNotBlank()) "Ed25519" else "Bearer"
+    fun formatMachineSubtitle(bridge: FleetConfig.PairedBridge): String {
+        val status = if (bridge.enabled) "Enabled" else "Disabled"
+        val auth = when {
+            bridge.bridgePubkey.isNotBlank() -> "Ed25519"
+            bridge.bearerToken.isNotBlank() -> "Bearer"
+            else -> "Loopback"
+        }
         val runtimes = formatRuntimes(bridge.enabledRuntimes.ifEmpty { bridge.runtimes })
         val profilesPart = if (bridge.discoveredProfiles.isNotEmpty()) {
             " · ${bridge.discoveredProfiles.size} profiles"
@@ -140,6 +132,30 @@ object PairingUiFormatter {
             ""
         }
         return "$status · $auth · $runtimes$profilesPart\n${bridge.url}"
+    }
+
+    /**
+     * Formats the compact header badge label summarizing enabled / connected bridges.
+     */
+    fun formatHeaderBridgeSummary(
+        enabledBridges: List<FleetConfig.PairedBridge>,
+        connectedNames: List<String> = emptyList(),
+        isSessionActive: Boolean = false
+    ): String {
+        if (enabledBridges.isEmpty()) return "No bridges"
+        if (isSessionActive) {
+            return if (enabledBridges.size == 1) {
+                val single = enabledBridges.first().name.ifBlank { enabledBridges.first().bridgeId }
+                if (connectedNames.isNotEmpty()) single else "$single (offline)"
+            } else {
+                "${connectedNames.size}/${enabledBridges.size} bridges"
+            }
+        }
+        return if (enabledBridges.size == 1) {
+            enabledBridges.first().name.ifBlank { enabledBridges.first().bridgeId }
+        } else {
+            "${enabledBridges.size} bridges"
+        }
     }
 
     /**

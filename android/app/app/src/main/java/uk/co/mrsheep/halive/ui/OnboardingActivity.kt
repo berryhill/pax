@@ -167,18 +167,18 @@ class OnboardingActivity : AppCompatActivity() {
         }
 
         termuxPresetButton.setOnClickListener {
-            val saved = FleetConfig.getProfileEndpoint(this, FleetConfig.EndpointProfile.LOCAL_TERMUX)
-            fleetUrlInput.setText(saved.url.ifBlank { FleetConfig.LOCAL_TERMUX_URL })
-            fleetTokenInput.setText(saved.bearerToken)
+            val saved = FleetConfig.getPairedBridge(this, FleetConfig.LOCAL_TERMUX_BRIDGE_ID)
+            fleetUrlInput.setText(saved?.url?.ifBlank { FleetConfig.LOCAL_TERMUX_URL } ?: FleetConfig.LOCAL_TERMUX_URL)
+            fleetTokenInput.setText(saved?.bearerToken.orEmpty())
             fleetUrlLayout.error = null
             statusText.visibility = View.VISIBLE
             statusText.text = "Selected Local Termux preset (${FleetConfig.LOCAL_TERMUX_URL}). Paste your Bearer token from bridge/.env."
         }
 
         remotePresetButton.setOnClickListener {
-            val saved = FleetConfig.getProfileEndpoint(this, FleetConfig.EndpointProfile.REMOTE_HOST)
-            fleetUrlInput.setText(saved.url)
-            fleetTokenInput.setText(saved.bearerToken)
+            val saved = FleetConfig.getPairedBridges(this).firstOrNull { !FleetConfig.isLoopbackUrl(it.url) }
+            fleetUrlInput.setText(saved?.url.orEmpty())
+            fleetTokenInput.setText(saved?.bearerToken.orEmpty())
             fleetUrlLayout.error = null
             fleetUrlInput.requestFocus()
             statusText.visibility = View.VISIBLE
@@ -206,16 +206,17 @@ class OnboardingActivity : AppCompatActivity() {
     }
 
     private fun refreshStepUi() {
-        val activeBridge = FleetConfig.getActiveBridge(this)
+        val firstBridge = FleetConfig.getEnabledBridges(this).firstOrNull()
+            ?: FleetConfig.getPairedBridges(this).firstOrNull()
         val hasBridge = FleetConfig.isConfigured(this)
         val hasGeminiKey = GeminiConfig.isConfigured(this)
 
-        if (activeBridge != null && pairedBridgeSummaryText.visibility != View.VISIBLE) {
+        if (firstBridge != null && pairedBridgeSummaryText.visibility != View.VISIBLE) {
             pairedBridgeSummaryText.text = PairingUiFormatter.formatPairingConfirmation(
-                bridgeName = activeBridge.name,
-                bridgeUrl = activeBridge.url,
-                runtimes = activeBridge.enabledRuntimes.ifEmpty { activeBridge.runtimes },
-                discoveredProfiles = activeBridge.discoveredProfiles,
+                bridgeName = firstBridge.name,
+                bridgeUrl = firstBridge.url,
+                runtimes = firstBridge.enabledRuntimes.ifEmpty { firstBridge.runtimes },
+                discoveredProfiles = firstBridge.discoveredProfiles,
                 bootstrapGeminiKeySaved = lastBootstrapKeySaved
             )
             pairedBridgeSummaryText.visibility = View.VISIBLE

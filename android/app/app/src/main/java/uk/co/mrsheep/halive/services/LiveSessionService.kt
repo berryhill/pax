@@ -19,11 +19,14 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
@@ -57,10 +60,12 @@ import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 import uk.co.mrsheep.halive.services.conversation.ConversationService
 import uk.co.mrsheep.halive.services.conversation.ConversationServiceFactory
+import uk.co.mrsheep.halive.services.mcp.BridgeConnectionState
 import uk.co.mrsheep.halive.services.mcp.McpClientManager
 import uk.co.mrsheep.halive.services.mcp.McpInputSchema
 import uk.co.mrsheep.halive.services.mcp.McpProperty
 import uk.co.mrsheep.halive.services.mcp.McpTool
+import uk.co.mrsheep.halive.services.mcp.MultiBridgeMcpManager
 import uk.co.mrsheep.halive.services.mcp.ToolCallResult
 import uk.co.mrsheep.halive.services.mcp.ToolContent
 import uk.co.mrsheep.halive.services.mcp.VoiceContextTurn
@@ -97,7 +102,9 @@ class LiveSessionService : Service(), AppLogger {
 
     // Session components
     private var conversationService: ConversationService? = null
-    private var mcpClient: McpClientManager? = null
+    private var multiBridgeMcp: MultiBridgeMcpManager? = null
+    private var bridgeSyncObserverJob: Job? = null
+    private var bridgeStateObserverJob: Job? = null
     private var toolExecutor: ToolExecutor? = null
     private var currentProfile: Profile? = null
     private var allowedModelCameras: Set<String> = emptySet()
@@ -326,148 +333,198 @@ class LiveSessionService : Service(), AppLogger {
 
                 conversationService = ConversationServiceFactory.create(this@LiveSessionService)
 
-                // Create fresh MCP connection to the Fleet MCP SSE bridge
-                val fleetUrl = app.fleetBaseUrl
-                    ?: throw IllegalStateException("Fleet MCP URL not configured")
+                // Connect simultaneously to all enabled paired bridges
+                val enabledBridges = FleetConfig.getEnabledBridges(this@LiveSessionService)
+                if (enabledBridges.isEmpty()) {
+                    throw IllegalStateException("No enabled Fleet MCP bridges configured")
+                }
                 val incognitoMode = FleetConfig.incognito(this@LiveSessionService)
                 activeFleetIncognito = incognitoMode
                 resetPendingVoiceTurn()
-                val mcp = McpClientManager(
-                    baseUrl = fleetUrl,
-                    bearerToken = app.fleetBearerToken,
-                    incognito = incognitoMode,
-                    sharedHttpClient = app.sharedHttpClient,
-                    requestSigner = app.getFleetRequestSigner(fleetUrl, app.fleetBearerToken),
-                    onFleetUpdate = { update ->
-                        serviceScope.launch {
-                            if (_isSessionActive.value) {
-                                val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                                    .format(java.util.Date())
-                                val labelParts = listOfNotNull(
-                                    update.handle?.takeIf { it.isNotBlank() },
-                                    update.agent?.takeIf { it.isNotBlank() },
-                                    update.status?.takeIf { it.isNotBlank() }
-                                )
-                                val paramsSummary = if (labelParts.isNotEmpty()) {
-                                    labelParts.joinToString(" · ")
-                                } else {
-                                    "SSE push-back"
-                                }
-                                val succeeded = update.status?.lowercase() != "failed"
-                                Log.i(TAG, "Queueing Fleet SSE update ($paramsSummary) for Gemini Live")
-                                try {
-                                    conversationService?.sendFleetUpdate(update.formatForVoice())
-                                    addLogEntry(
-                                        LogEntry(
-                                            timestamp = timestamp,
-                                            toolName = "Fleet Update",
-                                            parameters = paramsSummary,
-                                            success = succeeded,
-                                            result = update.summary
+
+                val mcp = MultiBridgeMcpManager { bridge ->
+                    val token = bridge.bearerToken.takeIf { it.isNotBlank() }
+                    McpClientManager(
+                        baseUrl = bridge.url,
+                        bearerToken = token,
+                        incognito = incognitoMode,
+                        sharedHttpClient = app.sharedHttpClient,
+                        requestSigner = app.getFleetRequestSigner(bridge),
+                        bridgeId = bridge.bridgeId,
+                        bridgeName = bridge.name.ifBlank { bridge.bridgeId },
+                        onFleetUpdate = { update ->
+                            serviceScope.launch {
+                                if (_isSessionActive.value) {
+                                    val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                                        .format(java.util.Date())
+                                    val labelParts = listOfNotNull(
+                                        update.bridgeName?.takeIf { it.isNotBlank() },
+                                        update.handle?.takeIf { it.isNotBlank() },
+                                        update.agent?.takeIf { it.isNotBlank() },
+                                        update.status?.takeIf { it.isNotBlank() }
+                                    )
+                                    val paramsSummary = if (labelParts.isNotEmpty()) {
+                                        labelParts.joinToString(" · ")
+                                    } else {
+                                        "SSE push-back"
+                                    }
+                                    val succeeded = update.status?.lowercase() != "failed"
+                                    Log.i(TAG, "Queueing Fleet SSE update ($paramsSummary) for Gemini Live")
+                                    try {
+                                        conversationService?.sendFleetUpdate(update.formatForVoice())
+                                        addLogEntry(
+                                            LogEntry(
+                                                timestamp = timestamp,
+                                                toolName = "Fleet Update",
+                                                parameters = paramsSummary,
+                                                success = succeeded,
+                                                result = update.summary
+                                            )
                                         )
-                                    )
-                                    addToolCallToTranscriptWithLinks(
-                                        toolName = "Fleet Update",
-                                        targetName = update.handle ?: update.agent,
-                                        parameters = update.title ?: paramsSummary,
-                                        success = succeeded,
-                                        result = update.displaySummary(),
-                                        links = update.links
-                                    )
-                                    savePhoneTurnAsync(
-                                        turnId = java.util.UUID.randomUUID().toString(),
-                                        sessionId = activeFleetSessionId,
-                                        speaker = "fleet_update",
-                                        text = update.formatForVoice(),
-                                        createdAtMs = System.currentTimeMillis()
-                                    )
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                        addToolCallToTranscriptWithLinks(
+                                            toolName = "Fleet Update",
+                                            targetName = update.handle ?: update.agent,
+                                            parameters = update.title ?: paramsSummary,
+                                            success = succeeded,
+                                            result = update.displaySummary(),
+                                            links = update.links
+                                        )
+                                        savePhoneTurnAsync(
+                                            turnId = java.util.UUID.randomUUID().toString(),
+                                            sessionId = activeFleetSessionId,
+                                            speaker = "fleet_update",
+                                            text = update.formatForVoice(),
+                                            createdAtMs = System.currentTimeMillis()
+                                        )
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                    }
                                 }
                             }
-                        }
-                    },
-                    onServerNotification = { summary ->
-                        serviceScope.launch {
-                            if (_isSessionActive.value) {
-                                val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                                    .format(java.util.Date())
-                                Log.i(TAG, "Queueing Fleet SSE update for Gemini Live")
-                                try {
-                                    conversationService?.sendFleetUpdate(
-                                        if (summary.startsWith("[Fleet update")) summary else "[Fleet update]: $summary"
-                                    )
-                                    addLogEntry(
-                                        LogEntry(
-                                            timestamp = timestamp,
+                        },
+                        onServerNotification = { summary ->
+                            serviceScope.launch {
+                                if (_isSessionActive.value) {
+                                    val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                                        .format(java.util.Date())
+                                    Log.i(TAG, "Queueing Fleet SSE update for Gemini Live")
+                                    try {
+                                        conversationService?.sendFleetUpdate(
+                                            if (summary.startsWith("[Fleet update")) summary else "[Fleet update]: $summary"
+                                        )
+                                        addLogEntry(
+                                            LogEntry(
+                                                timestamp = timestamp,
+                                                toolName = "Fleet Update",
+                                                parameters = bridge.name.ifBlank { "SSE push-back" },
+                                                success = true,
+                                                result = summary
+                                            )
+                                        )
+                                        addToolCallToTranscript(
                                             toolName = "Fleet Update",
-                                            parameters = "SSE push-back",
+                                            targetName = bridge.name.ifBlank { null },
+                                            parameters = "Background agent update",
                                             success = true,
                                             result = summary
                                         )
-                                    )
-                                    addToolCallToTranscript(
-                                        toolName = "Fleet Update",
-                                        targetName = null,
-                                        parameters = "Background agent update",
-                                        success = true,
-                                        result = summary
-                                    )
-                                    savePhoneTurnAsync(
-                                        turnId = java.util.UUID.randomUUID().toString(),
-                                        sessionId = activeFleetSessionId,
-                                        speaker = "fleet_update",
-                                        text = summary,
-                                        createdAtMs = System.currentTimeMillis()
-                                    )
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                        savePhoneTurnAsync(
+                                            turnId = java.util.UUID.randomUUID().toString(),
+                                            sessionId = activeFleetSessionId,
+                                            speaker = "fleet_update",
+                                            text = summary,
+                                            createdAtMs = System.currentTimeMillis()
+                                        )
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                    }
                                 }
                             }
-                        }
-                    },
-                    onRoomTurn = { turn ->
-                        serviceScope.launch {
-                            if (_isSessionActive.value) {
-                                val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
-                                    .format(java.util.Date())
-                                val targetInfo = turn.addressee?.let { " -> $it" } ?: ""
-                                Log.i(TAG, "Queueing room turn ${turn.roomId} #${turn.seq} (${turn.speaker}$targetInfo) for Gemini Live")
-                                try {
-                                    conversationService?.sendFleetUpdate(turn.spokenPrompt)
-                                    addLogEntry(
-                                        LogEntry(
-                                            timestamp = timestamp,
+                        },
+                        onRoomTurn = { turn ->
+                            serviceScope.launch {
+                                if (_isSessionActive.value) {
+                                    val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                                        .format(java.util.Date())
+                                    val targetInfo = turn.addressee?.let { " -> $it" } ?: ""
+                                    val hostPrefix = turn.bridgeName?.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+                                    Log.i(TAG, "Queueing room turn ${turn.roomId} #${turn.seq} (${turn.speaker}$targetInfo) for Gemini Live")
+                                    try {
+                                        conversationService?.sendFleetUpdate("$hostPrefix${turn.spokenPrompt}")
+                                        addLogEntry(
+                                            LogEntry(
+                                                timestamp = timestamp,
+                                                toolName = "Room: ${turn.speaker}$targetInfo",
+                                                parameters = "${hostPrefix}${turn.roomId} #${turn.seq}",
+                                                success = true,
+                                                result = turn.text
+                                            )
+                                        )
+                                        addToolCallToTranscript(
                                             toolName = "Room: ${turn.speaker}$targetInfo",
-                                            parameters = "${turn.roomId} #${turn.seq}",
+                                            targetName = turn.addressee ?: turn.bridgeName,
+                                            parameters = "${hostPrefix}Group room turn #${turn.seq}",
                                             success = true,
                                             result = turn.text
                                         )
-                                    )
-                                    addToolCallToTranscript(
-                                        toolName = "Room: ${turn.speaker}$targetInfo",
-                                        targetName = turn.addressee,
-                                        parameters = "Group room turn #${turn.seq}",
-                                        success = true,
-                                        result = turn.text
-                                    )
-                                    savePhoneTurnAsync(
-                                        turnId = "${turn.roomId}-${turn.seq}",
-                                        sessionId = activeFleetSessionId,
-                                        speaker = "room:${turn.speaker}",
-                                        text = turn.text,
-                                        createdAtMs = System.currentTimeMillis()
-                                    )
-                                } catch (e: Exception) {
-                                    Log.e(TAG, "Failed to forward room turn: ${e.message}", e)
+                                        savePhoneTurnAsync(
+                                            turnId = "${turn.bridgeId ?: "bridge"}-${turn.roomId}-${turn.seq}",
+                                            sessionId = activeFleetSessionId,
+                                            speaker = "room:${turn.speaker}",
+                                            text = turn.text,
+                                            createdAtMs = System.currentTimeMillis()
+                                        )
+                                    } catch (e: Exception) {
+                                        Log.e(TAG, "Failed to forward room turn: ${e.message}", e)
+                                    }
                                 }
                             }
                         }
+                    )
+                }
+
+                val connectResults = mcp.connectAll(enabledBridges)
+                multiBridgeMcp = mcp
+                val connectedInfos = connectResults.filter { it.state == BridgeConnectionState.CONNECTED }
+                app.uiCommandBus.updateState { snap ->
+                    snap.copy(
+                        enabledBridgesCount = enabledBridges.size,
+                        enabledBridgeNames = enabledBridges.map { it.name.ifBlank { it.bridgeId } },
+                        connectedBridgesCount = connectedInfos.size,
+                        connectedBridgeNames = connectedInfos.map { it.bridgeName }
+                    )
+                }
+                if (connectedInfos.isEmpty()) {
+                    Log.w(TAG, "All ${enabledBridges.size} enabled bridges are currently offline; starting voice session in degraded local-tools mode")
+                } else {
+                    Log.i(TAG, "Connected to ${connectedInfos.size}/${enabledBridges.size} bridges: ${connectedInfos.joinToString { it.bridgeName }}")
+                }
+
+                activeFleetSessionId = mcp.connectedSessionTargets().firstOrNull()?.sessionId
+                    ?: java.util.UUID.randomUUID().toString()
+
+                // Keep UiCommandBus in sync with live bridge connection state
+                bridgeStateObserverJob?.cancel()
+                bridgeStateObserverJob = serviceScope.launch {
+                    mcp.connectionStates.collect { states ->
+                        val connected = states.filter { it.state == BridgeConnectionState.CONNECTED }
+                        app.uiCommandBus.updateState { snap ->
+                            snap.copy(
+                                connectedBridgesCount = connected.size,
+                                connectedBridgeNames = connected.map { it.bridgeName }
+                            )
+                        }
                     }
-                )
-                mcp.connect()
-                mcpClient = mcp
-                activeFleetSessionId = mcp.currentSessionId
+                }
+
+                // Hot-attach/detach bridges mid-call when paired, enabled, disabled, or removed
+                bridgeSyncObserverJob?.cancel()
+                bridgeSyncObserverJob = serviceScope.launch(Dispatchers.IO) {
+                    app.enabledBridges.drop(1).collect { updatedEnabled ->
+                        runCatching { mcp.syncBridges(updatedEnabled) }
+                            .onFailure { Log.w(TAG, "Hot bridge sync failed: ${it.message}") }
+                    }
+                }
 
                 val recentPhoneBriefing = if (!incognitoMode) {
                     withContext(Dispatchers.IO) {
@@ -508,7 +565,7 @@ class LiveSessionService : Service(), AppLogger {
                     logger = this@LiveSessionService,
                     localTools = localTools.keys,
                     onAudioLevel = { level -> _audioLevel.value = level },
-                    fleetInstructions = mcp.serverInstructions,
+                    fleetInstructions = mcp.mergedServerInstructions(),
                     recentPhoneContext = recentPhoneBriefing
                 )
 
@@ -586,11 +643,18 @@ class LiveSessionService : Service(), AppLogger {
                     )
                 )
 
-                // Clean up MCP connection if initialization failed
+                // Clean up MCP connections if initialization failed
                 releaseSessionWakeLock()
+                bridgeSyncObserverJob?.cancel()
+                bridgeSyncObserverJob = null
+                bridgeStateObserverJob?.cancel()
+                bridgeStateObserverJob = null
                 toolExecutor = null
-                mcpClient?.shutdown()
-                mcpClient = null
+                multiBridgeMcp?.shutdown()
+                multiBridgeMcp = null
+                (application as? HAGeminiApp)?.uiCommandBus?.updateState {
+                    it.copy(connectedBridgesCount = 0, connectedBridgeNames = emptyList())
+                }
 
                 _isSessionActive.value = false
                 _connectionState.value = UiState.Error("Failed to start session: ${e.message}")
@@ -619,10 +683,17 @@ class LiveSessionService : Service(), AppLogger {
         // Flush any remaining finalized voice turn before tearing down MCP
         flushPendingVoiceTurn()
 
-        // Clean up MCP connection
+        // Clean up MCP connections
+        bridgeSyncObserverJob?.cancel()
+        bridgeSyncObserverJob = null
+        bridgeStateObserverJob?.cancel()
+        bridgeStateObserverJob = null
         toolExecutor = null
-        mcpClient?.shutdown()
-        mcpClient = null
+        multiBridgeMcp?.shutdown()
+        multiBridgeMcp = null
+        (application as? HAGeminiApp)?.uiCommandBus?.updateState {
+            it.copy(connectedBridgesCount = 0, connectedBridgeNames = emptyList())
+        }
 
         // Clear profile
         currentProfile = null
@@ -908,18 +979,23 @@ class LiveSessionService : Service(), AppLogger {
         )
 
         val app = application as? HAGeminiApp ?: return
-        val fleetUrl = app.fleetBaseUrl ?: return
-        val token = app.fleetBearerToken
+        val targets = multiBridgeMcp?.connectedSessionTargets().orEmpty()
+        if (targets.isEmpty()) return
         lastBridgeTurnSyncJob = contextSyncScope.launch {
-            postFleetContextTurns(
-                sharedHttpClient = app.sharedHttpClient,
-                baseUrl = fleetUrl,
-                bearerToken = token,
-                incognito = incognito,
-                sessionId = sessionId,
-                turns = listOf(turn),
-                requestSigner = app.getFleetRequestSigner(fleetUrl, token)
-            )
+            targets.map { target ->
+                async {
+                    val token = target.bridge.bearerToken.takeIf { it.isNotBlank() }
+                    postFleetContextTurns(
+                        sharedHttpClient = app.sharedHttpClient,
+                        baseUrl = target.bridge.url,
+                        bearerToken = token,
+                        incognito = incognito,
+                        sessionId = target.sessionId,
+                        turns = listOf(turn),
+                        requestSigner = app.getFleetRequestSigner(target.bridge)
+                    )
+                }
+            }.awaitAll()
         }
     }
 
@@ -1029,9 +1105,13 @@ class LiveSessionService : Service(), AppLogger {
         conversationService?.cleanup()
         conversationService = null
 
-        // Clean up MCP connection
-        mcpClient?.shutdown()
-        mcpClient = null
+        // Clean up MCP connections
+        bridgeSyncObserverJob?.cancel()
+        bridgeSyncObserverJob = null
+        bridgeStateObserverJob?.cancel()
+        bridgeStateObserverJob = null
+        multiBridgeMcp?.shutdown()
+        multiBridgeMcp = null
 
         // Clear profile
         currentProfile = null

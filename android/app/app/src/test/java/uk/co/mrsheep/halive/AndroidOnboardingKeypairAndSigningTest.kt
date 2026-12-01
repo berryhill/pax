@@ -216,7 +216,7 @@ class AndroidOnboardingKeypairAndSigningTest {
     // ---- 3. Encrypted Multi-Bridge Registry ----
 
     @Test
-    fun fleetConfigPersistsMultipleBridgesSwitchesActiveAndPreservesTermuxLoopback() {
+    fun fleetConfigPersistsMultipleBridgesWithIndependentEnabledToggles() {
         val ctx = mockContext()
         val prefs = InMemorySharedPreferences()
         FleetConfig.setPrefsForTesting(prefs)
@@ -239,33 +239,29 @@ class AndroidOnboardingKeypairAndSigningTest {
             runtimes = listOf("agy", "hermes")
         )
 
-        FleetConfig.upsertPairedBridge(ctx, bridge1, setActive = true)
+        FleetConfig.upsertPairedBridge(ctx, bridge1)
         assertEquals(1, FleetConfig.getPairedBridges(ctx).size)
-        assertEquals("brg_1111111111111111", FleetConfig.getActiveBridgeId(ctx))
+        assertEquals(1, FleetConfig.getEnabledBridges(ctx).size)
         assertEquals("https://ws1.example.ts.net:8765", FleetConfig.getBaseUrl(ctx))
-        assertTrue(FleetConfig.isActiveBridgeEd25519Paired(ctx))
 
-        FleetConfig.upsertPairedBridge(ctx, bridge2, setActive = true)
+        FleetConfig.upsertPairedBridge(ctx, bridge2)
         assertEquals(2, FleetConfig.getPairedBridges(ctx).size)
-        assertEquals("brg_2222222222222222", FleetConfig.getActiveBridgeId(ctx))
-        assertEquals("https://ws2.example.ts.net:8765", FleetConfig.getBaseUrl(ctx))
+        assertEquals(2, FleetConfig.getEnabledBridges(ctx).size)
 
-        // Switch to Local Termux loopback
-        assertTrue(FleetConfig.setActiveBridge(ctx, FleetConfig.LOCAL_TERMUX_BRIDGE_ID))
-        assertEquals(FleetConfig.LOCAL_TERMUX_BRIDGE_ID, FleetConfig.getActiveBridgeId(ctx))
-        assertEquals(FleetConfig.LOCAL_TERMUX_URL, FleetConfig.getBaseUrl(ctx))
-        assertEquals(FleetConfig.EndpointProfile.LOCAL_TERMUX, FleetConfig.getActiveProfile(ctx))
-        assertNull(FleetConfig.getActiveBridge(ctx))
+        // Disabling bridge1 keeps bridge2 enabled without removing bridge1
+        val disabled = FleetConfig.setBridgeEnabled(ctx, bridge1.bridgeId, false)
+        assertNotNull(disabled)
+        assertFalse(disabled!!.enabled)
+        assertEquals(2, FleetConfig.getPairedBridges(ctx).size)
+        assertEquals(listOf(bridge2.bridgeId), FleetConfig.getEnabledBridges(ctx).map { it.bridgeId })
 
-        // Switch back to bridge1
-        assertTrue(FleetConfig.setActiveBridge(ctx, bridge1.bridgeId))
-        assertEquals("https://ws1.example.ts.net:8765", FleetConfig.getBaseUrl(ctx))
-        assertEquals(listOf("agy", "hermes"), FleetConfig.getActiveBridge(ctx)?.enabledRuntimes)
+        // Re-enabling bridge1 restores both simultaneously
+        FleetConfig.setBridgeEnabled(ctx, bridge1.bridgeId, true)
+        assertEquals(2, FleetConfig.getEnabledBridges(ctx).size)
 
-        // Removing active bridge1 falls back to remaining bridge2
+        // Removing bridge1 leaves bridge2 enabled
         assertTrue(FleetConfig.removePairedBridge(ctx, bridge1.bridgeId))
         assertEquals(1, FleetConfig.getPairedBridges(ctx).size)
-        assertEquals(bridge2.bridgeId, FleetConfig.getActiveBridgeId(ctx))
         assertEquals("https://ws2.example.ts.net:8765", FleetConfig.getBaseUrl(ctx))
     }
 
@@ -375,7 +371,7 @@ class AndroidOnboardingKeypairAndSigningTest {
         val result = pairingClient.pair(
             rawPayload = qrUri,
             identity = deviceIdentity,
-            saveBridge = { bridge, _ ->
+            saveBridge = { bridge ->
                 savedBridges.add(bridge)
                 bridge
             },
@@ -446,7 +442,7 @@ class AndroidOnboardingKeypairAndSigningTest {
         val expiredResult = expiredClient.pair(
             rawPayload = qrUri,
             identity = deviceIdentity,
-            saveBridge = { b, _ -> persistedCount++; b },
+            saveBridge = { b -> persistedCount++; b },
             saveBootstrapGeminiKey = { false }
         )
         assertTrue(expiredResult.isFailure)
@@ -500,7 +496,7 @@ class AndroidOnboardingKeypairAndSigningTest {
         val mitmResult = pairingClient.pair(
             rawPayload = qrUri,
             identity = deviceIdentity,
-            saveBridge = { b, _ -> persistedCount++; b },
+            saveBridge = { b -> persistedCount++; b },
             saveBootstrapGeminiKey = { false }
         )
         assertTrue(mitmResult.isFailure)

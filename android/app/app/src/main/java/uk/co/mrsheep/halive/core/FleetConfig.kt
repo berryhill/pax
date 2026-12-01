@@ -6,14 +6,18 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.net.URI
+import java.util.UUID
 
 /**
  * Encrypted multi-bridge configuration registry for Pax Fleet MCP bridges.
  *
- * Persists an arbitrary list of Ed25519-paired bridges (`bridge_id`, `name`, `url`,
- * `bridge_pubkey`, `paired_at`, `runtimes`, `enabledRuntimes`, `discoveredProfiles`)
- * plus active bridge selection in Android KeyStore-backed EncryptedSharedPreferences,
- * while preserving Local Termux loopback support and legacy Bearer-token compatibility.
+ * Persists an arbitrary list of Ed25519-paired or manual-URL bridges (`bridge_id`, `name`, `url`,
+ * `bridge_pubkey`, `paired_at`, `enabled`, `runtimes`, `enabledRuntimes`, `discoveredProfiles`)
+ * in Android KeyStore-backed EncryptedSharedPreferences.
+ *
+ * All enabled bridges connect simultaneously — there is no single "active" bridge or manual
+ * "Switch" concept. Legacy single-bridge keys (`KEY_BASE_URL`, `KEY_REMOTE_URL`, `KEY_LOCAL_URL`)
+ * are migrated automatically on first read so existing installs upgrade seamlessly.
  */
 object FleetConfig {
     const val LOCAL_TERMUX_URL = "http://127.0.0.1:8765"
@@ -21,30 +25,21 @@ object FleetConfig {
     val DEFAULT_RUNTIMES: List<String> = listOf("agy", "hermes")
 
     private const val PREFS_NAME = "fleet_mcp_secure_config"
-    private const val KEY_BASE_URL = "fleet_base_url"
-    private const val KEY_BEARER_TOKEN = "fleet_bearer_token"
-    private const val KEY_ACTIVE_PROFILE = "fleet_active_profile"
-    private const val KEY_LOCAL_URL = "fleet_local_termux_url"
-    private const val KEY_LOCAL_TOKEN = "fleet_local_termux_token"
-    private const val KEY_REMOTE_URL = "fleet_remote_host_url"
-    private const val KEY_REMOTE_TOKEN = "fleet_remote_host_token"
+    internal const val KEY_BASE_URL = "fleet_base_url"
+    internal const val KEY_BEARER_TOKEN = "fleet_bearer_token"
+    internal const val KEY_ACTIVE_PROFILE = "fleet_active_profile"
+    internal const val KEY_LOCAL_URL = "fleet_local_termux_url"
+    internal const val KEY_LOCAL_TOKEN = "fleet_local_termux_token"
+    internal const val KEY_REMOTE_URL = "fleet_remote_host_url"
+    internal const val KEY_REMOTE_TOKEN = "fleet_remote_host_token"
     private const val KEY_PAIRED_BRIDGES_JSON = "fleet_paired_bridges_json"
     private const val KEY_ACTIVE_BRIDGE_ID = "fleet_active_bridge_id"
+    private const val KEY_MULTI_BRIDGE_MIGRATED = "fleet_multi_bridge_migrated_v1"
 
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
     }
-
-    enum class EndpointProfile {
-        LOCAL_TERMUX,
-        REMOTE_HOST
-    }
-
-    data class SavedEndpoint(
-        val url: String,
-        val bearerToken: String
-    )
 
     @Serializable
     data class PairedBridge(
@@ -53,6 +48,7 @@ object FleetConfig {
         val url: String,
         val bridgePubkey: String,
         val pairedAt: Long,
+        val enabled: Boolean = true,
         val runtimes: List<String> = DEFAULT_RUNTIMES,
         val enabledRuntimes: List<String> = runtimes,
         val bridgeVersion: String = "",
@@ -77,9 +73,86 @@ object FleetConfig {
         }
     }
 
+    /**
+     * One-time migration from legacy single-bridge preferences (`KEY_BASE_URL`, `KEY_REMOTE_URL`,
+     * `KEY_LOCAL_URL`) into the multi-bridge `PairedBridge` registry.
+     */
+    internal fun migrateLegacyConfigIfNeeded(context: Context) {
+        val prefs = getPrefs(context)
+        if (prefs.getBoolean(KEY_MULTI_BRIDGE_MIGRATED, false)) return
+
+        val rawExisting = prefs.getString(KEY_PAIRED_BRIDGES_JSON, null)?.takeIf { it.isNotBlank() }
+        val existing: MutableList<PairedBridge> = if (rawExisting != null) {
+            try {
+                json.decodeFromString<List<PairedBridge>>(rawExisting).toMutableList()
+            } catch (_: Exception) {
+                mutableListOf()
+            }
+        } else {
+            mutableListOf()
+        }
+
+        val knownUrls = existing.mapNotNull { normalizeUrl(it.url) }.toMutableSet()
+        val now = System.currentTimeMillis() / 1000L
+
+        fun maybeMigrate(url: String?, token: String?, fallbackName: String, forcedId: String? = null) {
+            val cleanUrl = normalizeUrl(url) ?: return
+            if (!isValidUrl(cleanUrl)) return
+            if (!knownUrls.add(cleanUrl)) return
+            val id = forcedId ?: if (isLoopbackUrl(cleanUrl)) {
+                LOCAL_TERMUX_BRIDGE_ID
+            } else {
+                "manual_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+            }
+            val displayName = fallbackName.ifBlank { deriveNameFromUrl(cleanUrl) }
+            existing.add(
+                PairedBridge(
+                    bridgeId = id,
+                    name = displayName,
+                    url = cleanUrl,
+                    bridgePubkey = "",
+                    pairedAt = now,
+                    enabled = true,
+                    runtimes = DEFAULT_RUNTIMES,
+                    enabledRuntimes = DEFAULT_RUNTIMES,
+                    bearerToken = token?.trim().orEmpty()
+                )
+            )
+        }
+
+        val legacyBaseUrl = prefs.getString(KEY_BASE_URL, null)
+        val legacyBaseToken = prefs.getString(KEY_BEARER_TOKEN, null)
+        if (!legacyBaseUrl.isNullOrBlank()) {
+            val name = if (isLoopbackUrl(legacyBaseUrl)) "Local Termux" else deriveNameFromUrl(legacyBaseUrl)
+            maybeMigrate(legacyBaseUrl, legacyBaseToken, name)
+        }
+
+        val legacyRemoteUrl = prefs.getString(KEY_REMOTE_URL, null)
+        val legacyRemoteToken = prefs.getString(KEY_REMOTE_TOKEN, null)
+        if (!legacyRemoteUrl.isNullOrBlank()) {
+            maybeMigrate(legacyRemoteUrl, legacyRemoteToken, deriveNameFromUrl(legacyRemoteUrl))
+        }
+
+        val legacyLocalUrl = prefs.getString(KEY_LOCAL_URL, null)
+        val legacyLocalToken = prefs.getString(KEY_LOCAL_TOKEN, null)
+        if (!legacyLocalUrl.isNullOrBlank()) {
+            maybeMigrate(legacyLocalUrl, legacyLocalToken, "Local Termux", forcedId = LOCAL_TERMUX_BRIDGE_ID)
+        }
+
+        val editor = prefs.edit()
+            .putBoolean(KEY_MULTI_BRIDGE_MIGRATED, true)
+            .remove(KEY_ACTIVE_BRIDGE_ID)
+            .remove(KEY_ACTIVE_PROFILE)
+        if (existing.isNotEmpty()) {
+            editor.putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(existing))
+        }
+        editor.apply()
+    }
+
     // ---- Multi-bridge registry API ----
 
     fun getPairedBridges(context: Context): List<PairedBridge> {
+        migrateLegacyConfigIfNeeded(context)
         val raw = getPrefs(context).getString(KEY_PAIRED_BRIDGES_JSON, null)
             ?.takeIf { it.isNotBlank() }
             ?: return emptyList()
@@ -90,18 +163,12 @@ object FleetConfig {
         }
     }
 
+    fun getEnabledBridges(context: Context): List<PairedBridge> {
+        return getPairedBridges(context).filter { it.enabled && it.url.isNotBlank() }
+    }
+
     fun getPairedBridge(context: Context, bridgeId: String): PairedBridge? {
         return getPairedBridges(context).firstOrNull { it.bridgeId == bridgeId }
-    }
-
-    fun getActiveBridgeId(context: Context): String? {
-        return getPrefs(context).getString(KEY_ACTIVE_BRIDGE_ID, null)?.takeIf { it.isNotBlank() }
-    }
-
-    fun getActiveBridge(context: Context): PairedBridge? {
-        val activeId = getActiveBridgeId(context) ?: return null
-        if (activeId == LOCAL_TERMUX_BRIDGE_ID) return null
-        return getPairedBridge(context, activeId)
     }
 
     fun findBridgeByUrl(context: Context, url: String?): PairedBridge? {
@@ -109,19 +176,23 @@ object FleetConfig {
         return getPairedBridges(context).firstOrNull { normalizeUrl(it.url) == normalized }
     }
 
-    fun isActiveBridgeEd25519Paired(context: Context): Boolean {
-        return getActiveBridge(context)?.bridgePubkey?.isNotBlank() == true
+    fun findBridgeByIdOrName(context: Context, query: String): PairedBridge? {
+        val needle = query.trim()
+        if (needle.isEmpty()) return null
+        val bridges = getPairedBridges(context)
+        return bridges.firstOrNull { it.bridgeId.equals(needle, ignoreCase = true) }
+            ?: bridges.firstOrNull { it.name.equals(needle, ignoreCase = true) }
+            ?: bridges.firstOrNull { it.name.contains(needle, ignoreCase = true) }
     }
 
     /**
      * Inserts or updates a paired bridge entry in encrypted storage.
-     * When [setActive] is true, switches the active bridge selection and syncs legacy URL/profile keys.
      */
     fun upsertPairedBridge(
         context: Context,
-        bridge: PairedBridge,
-        setActive: Boolean = true
+        bridge: PairedBridge
     ): PairedBridge {
+        migrateLegacyConfigIfNeeded(context)
         val normalizedRuntimes = bridge.runtimes
             .map { it.trim() }
             .filter { it.isNotEmpty() }
@@ -132,9 +203,10 @@ object FleetConfig {
             .filter { it.isNotEmpty() }
             .distinct()
             .ifEmpty { normalizedRuntimes }
+        val normalizedUrl = bridge.url.trim().trimEnd('/')
         val normalized = bridge.copy(
-            name = bridge.name.trim(),
-            url = bridge.url.trim().trimEnd('/'),
+            name = bridge.name.trim().ifBlank { deriveNameFromUrl(normalizedUrl) },
+            url = normalizedUrl,
             runtimes = normalizedRuntimes,
             enabledRuntimes = normalizedEnabled,
             discoveredProfiles = bridge.discoveredProfiles
@@ -152,40 +224,63 @@ object FleetConfig {
             current.add(normalized)
         }
 
-        val editor = getPrefs(context).edit()
+        getPrefs(context).edit()
             .putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(current))
-
-        if (setActive) {
-            applyActiveBridgeToEditor(editor, normalized)
-        }
-        editor.apply()
+            .putBoolean(KEY_MULTI_BRIDGE_MIGRATED, true)
+            .apply()
         return normalized
     }
 
     /**
-     * Switches the active bridge to [bridgeId] (either a paired bridge ID or [LOCAL_TERMUX_BRIDGE_ID]).
-     * Returns true if the target existed and was activated.
+     * Enables or disables a paired bridge by [bridgeId].
+     * Returns the updated [PairedBridge], or null if [bridgeId] was not found.
      */
-    fun setActiveBridge(context: Context, bridgeId: String): Boolean {
-        val prefs = getPrefs(context)
-        if (bridgeId == LOCAL_TERMUX_BRIDGE_ID) {
-            val local = getProfileEndpoint(context, EndpointProfile.LOCAL_TERMUX)
-            val localUrl = local.url.ifBlank { LOCAL_TERMUX_URL }.trim().trimEnd('/')
-            prefs.edit()
-                .putString(KEY_ACTIVE_BRIDGE_ID, LOCAL_TERMUX_BRIDGE_ID)
-                .putString(KEY_ACTIVE_PROFILE, EndpointProfile.LOCAL_TERMUX.name)
-                .putString(KEY_BASE_URL, localUrl)
-                .putString(KEY_BEARER_TOKEN, local.bearerToken)
-                .putString(KEY_LOCAL_URL, localUrl)
-                .apply()
-            return true
-        }
+    fun setBridgeEnabled(context: Context, bridgeId: String, enabled: Boolean): PairedBridge? {
+        val current = getPairedBridges(context).toMutableList()
+        val idx = current.indexOfFirst { it.bridgeId == bridgeId }
+        if (idx < 0) return null
+        val updated = current[idx].copy(enabled = enabled)
+        current[idx] = updated
+        getPrefs(context).edit()
+            .putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(current))
+            .apply()
+        return updated
+    }
 
-        val target = getPairedBridge(context, bridgeId) ?: return false
-        val editor = prefs.edit()
-        applyActiveBridgeToEditor(editor, target)
-        editor.apply()
-        return true
+    /**
+     * Adds or updates a manual-URL bridge entry (non-QR, optional Bearer token).
+     */
+    fun addManualBridge(
+        context: Context,
+        name: String,
+        baseUrl: String,
+        bearerToken: String? = null
+    ): PairedBridge {
+        val cleanUrl = baseUrl.trim().trimEnd('/')
+        val existingByUrl = findBridgeByUrl(context, cleanUrl)
+        val bridgeId = existingByUrl?.bridgeId ?: if (isLoopbackUrl(cleanUrl)) {
+            LOCAL_TERMUX_BRIDGE_ID
+        } else {
+            "manual_${UUID.randomUUID().toString().replace("-", "").take(12)}"
+        }
+        val cleanName = name.trim().ifBlank {
+            existingByUrl?.name?.takeIf { it.isNotBlank() }
+                ?: if (isLoopbackUrl(cleanUrl)) "Local Termux" else deriveNameFromUrl(cleanUrl)
+        }
+        val bridge = PairedBridge(
+            bridgeId = bridgeId,
+            name = cleanName,
+            url = cleanUrl,
+            bridgePubkey = existingByUrl?.bridgePubkey.orEmpty(),
+            pairedAt = existingByUrl?.pairedAt ?: (System.currentTimeMillis() / 1000L),
+            enabled = true,
+            runtimes = existingByUrl?.runtimes ?: DEFAULT_RUNTIMES,
+            enabledRuntimes = existingByUrl?.enabledRuntimes ?: DEFAULT_RUNTIMES,
+            bridgeVersion = existingByUrl?.bridgeVersion.orEmpty(),
+            discoveredProfiles = existingByUrl?.discoveredProfiles ?: emptyList(),
+            bearerToken = bearerToken?.trim().orEmpty()
+        )
+        return upsertPairedBridge(context, bridge)
     }
 
     /**
@@ -207,144 +302,47 @@ object FleetConfig {
     }
 
     /**
-     * Removes a paired bridge by [bridgeId]. If it was active, falls back to the first remaining
-     * paired bridge (or clears the active remote endpoint if none remain).
+     * Removes a paired bridge by [bridgeId].
      */
     fun removePairedBridge(context: Context, bridgeId: String): Boolean {
         val current = getPairedBridges(context)
         val remaining = current.filterNot { it.bridgeId == bridgeId }
         if (remaining.size == current.size) return false
 
-        val prefs = getPrefs(context)
-        val wasActive = getActiveBridgeId(context) == bridgeId
-        val editor = prefs.edit()
+        getPrefs(context).edit()
             .putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(remaining))
-
-        if (wasActive) {
-            val next = remaining.firstOrNull()
-            if (next != null) {
-                applyActiveBridgeToEditor(editor, next)
-            } else {
-                editor.remove(KEY_ACTIVE_BRIDGE_ID)
-                    .remove(KEY_BASE_URL)
-                    .remove(KEY_BEARER_TOKEN)
-            }
-        }
-        editor.apply()
+            .apply()
         return true
     }
 
-    private fun applyActiveBridgeToEditor(
-        editor: SharedPreferences.Editor,
-        bridge: PairedBridge
-    ) {
-        val profile = if (isLoopbackUrl(bridge.url)) {
-            EndpointProfile.LOCAL_TERMUX
-        } else {
-            EndpointProfile.REMOTE_HOST
-        }
-        editor.putString(KEY_ACTIVE_BRIDGE_ID, bridge.bridgeId)
-            .putString(KEY_BASE_URL, bridge.url)
-            .putString(KEY_BEARER_TOKEN, bridge.bearerToken)
-            .putString(KEY_ACTIVE_PROFILE, profile.name)
-        when (profile) {
-            EndpointProfile.LOCAL_TERMUX -> {
-                editor.putString(KEY_LOCAL_URL, bridge.url)
-                editor.putString(KEY_LOCAL_TOKEN, bridge.bearerToken)
-            }
-            EndpointProfile.REMOTE_HOST -> {
-                editor.putString(KEY_REMOTE_URL, bridge.url)
-                editor.putString(KEY_REMOTE_TOKEN, bridge.bearerToken)
-            }
-        }
-    }
+    // ---- Compatibility helpers ----
 
-    // ---- Existing endpoint / compatibility API ----
-
+    /**
+     * Saves a manual bridge URL + optional Bearer token into the multi-bridge registry.
+     */
     fun saveConfig(context: Context, baseUrl: String, bearerToken: String?) {
-        val profile = if (isLoopbackUrl(baseUrl)) {
-            EndpointProfile.LOCAL_TERMUX
-        } else {
-            EndpointProfile.REMOTE_HOST
-        }
-        saveProfileConfig(context, profile, baseUrl, bearerToken)
-    }
-
-    fun saveProfileConfig(
-        context: Context,
-        profile: EndpointProfile,
-        baseUrl: String,
-        bearerToken: String?
-    ) {
-        val normalizedUrl = baseUrl.trim().trimEnd('/')
-        val normalizedToken = bearerToken?.trim().orEmpty()
-        val editor = getPrefs(context).edit()
-            .putString(KEY_BASE_URL, normalizedUrl)
-            .putString(KEY_BEARER_TOKEN, normalizedToken)
-            .putString(KEY_ACTIVE_PROFILE, profile.name)
-        when (profile) {
-            EndpointProfile.LOCAL_TERMUX -> {
-                editor.putString(KEY_LOCAL_URL, normalizedUrl)
-                editor.putString(KEY_LOCAL_TOKEN, normalizedToken)
-                val matchingPaired = findBridgeByUrl(context, normalizedUrl)
-                editor.putString(
-                    KEY_ACTIVE_BRIDGE_ID,
-                    matchingPaired?.bridgeId ?: LOCAL_TERMUX_BRIDGE_ID
-                )
-            }
-            EndpointProfile.REMOTE_HOST -> {
-                editor.putString(KEY_REMOTE_URL, normalizedUrl)
-                editor.putString(KEY_REMOTE_TOKEN, normalizedToken)
-                val matchingPaired = findBridgeByUrl(context, normalizedUrl)
-                if (matchingPaired != null) {
-                    editor.putString(KEY_ACTIVE_BRIDGE_ID, matchingPaired.bridgeId)
-                } else {
-                    editor.remove(KEY_ACTIVE_BRIDGE_ID)
-                }
-            }
-        }
-        editor.apply()
-    }
-
-    fun getActiveProfile(context: Context): EndpointProfile {
-        val saved = getPrefs(context).getString(KEY_ACTIVE_PROFILE, null)
-        return if (saved == EndpointProfile.REMOTE_HOST.name) {
-            EndpointProfile.REMOTE_HOST
-        } else if (saved == EndpointProfile.LOCAL_TERMUX.name) {
-            EndpointProfile.LOCAL_TERMUX
-        } else if (isLoopbackUrl(getBaseUrl(context))) {
-            EndpointProfile.LOCAL_TERMUX
-        } else {
-            EndpointProfile.REMOTE_HOST
-        }
-    }
-
-    fun getProfileEndpoint(context: Context, profile: EndpointProfile): SavedEndpoint {
-        val prefs = getPrefs(context)
-        return when (profile) {
-            EndpointProfile.LOCAL_TERMUX -> SavedEndpoint(
-                url = prefs.getString(KEY_LOCAL_URL, null)?.takeIf { it.isNotBlank() }
-                    ?: LOCAL_TERMUX_URL,
-                bearerToken = prefs.getString(KEY_LOCAL_TOKEN, null).orEmpty()
-            )
-            EndpointProfile.REMOTE_HOST -> SavedEndpoint(
-                url = prefs.getString(KEY_REMOTE_URL, null).orEmpty(),
-                bearerToken = prefs.getString(KEY_REMOTE_TOKEN, null).orEmpty()
-            )
-        }
+        addManualBridge(
+            context = context,
+            name = if (isLoopbackUrl(baseUrl)) "Local Termux" else deriveNameFromUrl(baseUrl),
+            baseUrl = baseUrl,
+            bearerToken = bearerToken
+        )
     }
 
     fun getBaseUrl(context: Context): String? {
-        return getActiveBridge(context)?.url?.takeIf { it.isNotBlank() }
-            ?: getPrefs(context).getString(KEY_BASE_URL, null)?.takeIf { it.isNotBlank() }
+        return getEnabledBridges(context).firstOrNull()?.url?.takeIf { it.isNotBlank() }
+            ?: getPairedBridges(context).firstOrNull()?.url?.takeIf { it.isNotBlank() }
     }
 
     fun getBearerToken(context: Context): String? {
-        val activeBridge = getActiveBridge(context)
-        if (activeBridge != null) {
-            return activeBridge.bearerToken.takeIf { it.isNotBlank() }
-        }
-        return getPrefs(context).getString(KEY_BEARER_TOKEN, null)?.takeIf { it.isNotBlank() }
+        val primary = getEnabledBridges(context).firstOrNull() ?: getPairedBridges(context).firstOrNull()
+        return primary?.bearerToken?.takeIf { it.isNotBlank() }
+    }
+
+    fun getAllBearerTokens(context: Context): List<String> {
+        return getPairedBridges(context)
+            .mapNotNull { it.bearerToken.takeIf { token -> token.isNotBlank() } }
+            .distinct()
     }
 
     fun incognito(context: Context) = getPrefs(context).getBoolean("incognito", false)
@@ -353,11 +351,15 @@ object FleetConfig {
     }
 
     fun hasBearerToken(context: Context): Boolean {
-        return !getBearerToken(context).isNullOrBlank()
+        return getPairedBridges(context).any { it.bearerToken.isNotBlank() }
     }
 
     fun isConfigured(context: Context): Boolean {
-        return !getBaseUrl(context).isNullOrBlank() || getActiveBridge(context) != null
+        return getPairedBridges(context).isNotEmpty()
+    }
+
+    fun hasEnabledBridges(context: Context): Boolean {
+        return getEnabledBridges(context).isNotEmpty()
     }
 
     fun clearConfig(context: Context) {
@@ -365,8 +367,13 @@ object FleetConfig {
             .remove(KEY_BASE_URL)
             .remove(KEY_BEARER_TOKEN)
             .remove(KEY_ACTIVE_PROFILE)
+            .remove(KEY_LOCAL_URL)
+            .remove(KEY_LOCAL_TOKEN)
+            .remove(KEY_REMOTE_URL)
+            .remove(KEY_REMOTE_TOKEN)
             .remove(KEY_ACTIVE_BRIDGE_ID)
             .remove(KEY_PAIRED_BRIDGES_JSON)
+            .remove(KEY_MULTI_BRIDGE_MIGRATED)
             .apply()
     }
 
@@ -384,6 +391,17 @@ object FleetConfig {
             null
         } ?: return false
         return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "[::1]"
+    }
+
+    internal fun deriveNameFromUrl(url: String): String {
+        return try {
+            val host = URI(url.trim()).host?.takeIf { it.isNotBlank() }
+            if (host == null) url.trim()
+            else if (host == "127.0.0.1" || host == "localhost" || host == "::1") "Local Termux"
+            else host.substringBefore(".")
+        } catch (_: Exception) {
+            url.trim()
+        }
     }
 
     private fun normalizeUrl(url: String?): String? {

@@ -825,12 +825,19 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         ),
                         data["job_id"],
                     )
+                outgoing_params = dict(data)
+                outgoing_params.setdefault("bridge_id", identity.bridge_id)
+                outgoing_params.setdefault("bridge_name", bridge_display_name)
+                outgoing_message = {
+                    **message,
+                    "params": outgoing_params,
+                }
                 delivered_count = 0
                 for target, is_incog in list(session_incognito.items()):
                     if (ephemeral and target == sid) or (not ephemeral and not is_incog):
                         target_queue = sessions.get(target)
                         if target_queue is not None:
-                            await target_queue.put(message)
+                            await target_queue.put(outgoing_message)
                             delivered_count += 1
                 if delivered_count > 0:
                     pool_entry = pools.get(key)
@@ -845,6 +852,8 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 raw_params = dict(message.get("params") or {})
                 is_private_room = bool(raw_params.pop("private", ephemeral))
                 owner_sid = str(raw_params.pop("owner_session_id", sid) or sid)
+                raw_params.setdefault("bridge_id", identity.bridge_id)
+                raw_params.setdefault("bridge_name", bridge_display_name)
                 outgoing = {
                     "jsonrpc": "2.0",
                     "method": message.get("method"),
@@ -1633,6 +1642,8 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             rooms=scoped_rooms,
             agy_bin=cfg.agy_bin,
             browser_hub=browser_hub,
+            bridge_id=identity.bridge_id,
+            bridge_name=bridge_display_name,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -1657,6 +1668,8 @@ async def _handle_rpc_request(
     rooms: RoomManager | None = None,
     agy_bin: str = "agy",
     browser_hub: BrowserHub | None = None,
+    bridge_id: str = "",
+    bridge_name: str = "",
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
@@ -1689,6 +1702,11 @@ async def _handle_rpc_request(
             if brief := memory.briefing(namespace, max_chars=1600, max_entry_chars=240):
                 instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
+        server_info = dict(SERVER_INFO)
+        if bridge_id:
+            server_info["bridge_id"] = bridge_id
+        if bridge_name:
+            server_info["bridge_name"] = bridge_name
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1697,7 +1715,7 @@ async def _handle_rpc_request(
                 "capabilities": {
                     "tools": {"listChanged": False},
                 },
-                "serverInfo": SERVER_INFO,
+                "serverInfo": server_info,
                 "instructions": instructions,
                 "privateSession": private,
             },

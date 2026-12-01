@@ -160,23 +160,24 @@ class QrScannerAndPairedMachinesUiTest {
     }
 
     @Test
-    fun formatMachineSubtitle_showsActiveStatusAuthAndRuntimes() {
-        val bridge = FleetConfig.PairedBridge(
+    fun formatMachineSubtitle_showsEnabledStatusAuthAndRuntimes() {
+        val enabledBridge = FleetConfig.PairedBridge(
             bridgeId = "bridge_1",
             name = "Home Lab",
             url = "https://lab.example.ts.net:8765",
             bridgePubkey = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
             pairedAt = 1700000000L,
+            enabled = true,
             runtimes = listOf("agy", "hermes"),
             enabledRuntimes = listOf("agy", "hermes"),
             discoveredProfiles = listOf("coder", "ops")
         )
-        val activeSubtitle = PairingUiFormatter.formatMachineSubtitle(bridge, isActive = true)
-        assertTrue(activeSubtitle.startsWith("Active · Ed25519 · AGY, Hermes · 2 profiles"))
-        assertTrue(activeSubtitle.contains("https://lab.example.ts.net:8765"))
+        val enabledSubtitle = PairingUiFormatter.formatMachineSubtitle(enabledBridge)
+        assertTrue(enabledSubtitle.startsWith("Enabled · Ed25519 · AGY, Hermes · 2 profiles"))
+        assertTrue(enabledSubtitle.contains("https://lab.example.ts.net:8765"))
 
-        val standbySubtitle = PairingUiFormatter.formatMachineSubtitle(bridge, isActive = false)
-        assertTrue(standbySubtitle.startsWith("Standby · Ed25519 · AGY, Hermes · 2 profiles"))
+        val disabledSubtitle = PairingUiFormatter.formatMachineSubtitle(enabledBridge.copy(enabled = false))
+        assertTrue(disabledSubtitle.startsWith("Disabled · Ed25519 · AGY, Hermes · 2 profiles"))
     }
 
     @Test
@@ -200,26 +201,29 @@ class QrScannerAndPairedMachinesUiTest {
     }
 
     @Test
-    fun shouldSetPairedMachineActive_activatesWhenIdleAndStaysStandbyDuringCall() {
-        assertTrue(PairingUiFormatter.shouldSetPairedMachineActive(isCallActive = false))
-        assertFalse(PairingUiFormatter.shouldSetPairedMachineActive(isCallActive = true))
+    fun formatHeaderBridgeSummary_reflectsSimultaneousMultiBridgeState() {
+        val b1 = FleetConfig.PairedBridge("b1", "Studio Mac", "https://a.example", "pk1", 1L, enabled = true)
+        val b2 = FleetConfig.PairedBridge("b2", "Linux Box", "https://b.example", "pk2", 2L, enabled = true)
+        assertEquals("No bridges", PairingUiFormatter.formatHeaderBridgeSummary(emptyList()))
+        assertEquals("Studio Mac", PairingUiFormatter.formatHeaderBridgeSummary(listOf(b1), isSessionActive = false))
+        assertEquals("2 bridges", PairingUiFormatter.formatHeaderBridgeSummary(listOf(b1, b2), isSessionActive = false))
+        assertEquals(
+            "2/2 bridges",
+            PairingUiFormatter.formatHeaderBridgeSummary(listOf(b1, b2), listOf("Studio Mac", "Linux Box"), isSessionActive = true)
+        )
+        assertEquals(
+            "1/2 bridges",
+            PairingUiFormatter.formatHeaderBridgeSummary(listOf(b1, b2), listOf("Studio Mac"), isSessionActive = true)
+        )
     }
 
     @Test
-    fun formatAddedMachineToast_reflectsImmediateVsDeferredActivation() {
-        val immediate = PairingUiFormatter.formatAddedMachineToast(
+    fun formatAddedMachineToast_indicatesImmediateSimultaneousConnection() {
+        val toast = PairingUiFormatter.formatAddedMachineToast(
             bridgeName = "Workstation B",
-            runtimes = listOf("agy", "hermes"),
-            activatedImmediately = true
+            runtimes = listOf("agy", "hermes")
         )
-        assertEquals("Added Workstation B (AGY, Hermes)", immediate)
-
-        val standby = PairingUiFormatter.formatAddedMachineToast(
-            bridgeName = "Workstation B",
-            runtimes = listOf("agy"),
-            activatedImmediately = false
-        )
-        assertEquals("Added Workstation B (AGY) — tap Switch after call to activate", standby)
+        assertEquals("Added Workstation B (AGY, Hermes) — connected", toast)
     }
 
     // ---- FleetConfig.renamePairedBridge tests ----
@@ -235,13 +239,13 @@ class QrScannerAndPairedMachinesUiTest {
             runtimes = listOf("agy", "hermes"),
             discoveredProfiles = listOf("coder")
         )
-        FleetConfig.upsertPairedBridge(mockContext, bridge, setActive = true)
+        FleetConfig.upsertPairedBridge(mockContext, bridge)
 
         val updated = FleetConfig.renamePairedBridge(mockContext, "bridge_rename_1", "  Studio Mac  ")
         assertNotNull(updated)
         assertEquals("Studio Mac", updated?.name)
         assertEquals("https://box.example.ts.net:8765", updated?.url)
-        assertEquals("Studio Mac", FleetConfig.getActiveBridge(mockContext)?.name)
+        assertEquals("Studio Mac", FleetConfig.getPairedBridge(mockContext, "bridge_rename_1")?.name)
 
         // Blank name and unknown ID rejected without mutation
         assertNull(FleetConfig.renamePairedBridge(mockContext, "bridge_rename_1", "   "))

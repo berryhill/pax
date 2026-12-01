@@ -445,22 +445,20 @@ class SettingsActivity : AppCompatActivity() {
         tokenInput.setText(app.fleetBearerToken ?: "")
 
         termuxPresetButton.setOnClickListener {
-            val saved = uk.co.mrsheep.halive.core.FleetConfig.getProfileEndpoint(
+            val saved = uk.co.mrsheep.halive.core.FleetConfig.getPairedBridge(
                 this,
-                uk.co.mrsheep.halive.core.FleetConfig.EndpointProfile.LOCAL_TERMUX
+                uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_BRIDGE_ID
             )
-            urlInput.setText(saved.url.ifBlank { uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL })
-            tokenInput.setText(saved.bearerToken)
+            urlInput.setText(saved?.url?.ifBlank { uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL } ?: uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL)
+            tokenInput.setText(saved?.bearerToken.orEmpty())
             urlInput.error = null
         }
 
         remotePresetButton.setOnClickListener {
-            val saved = uk.co.mrsheep.halive.core.FleetConfig.getProfileEndpoint(
-                this,
-                uk.co.mrsheep.halive.core.FleetConfig.EndpointProfile.REMOTE_HOST
-            )
-            urlInput.setText(saved.url)
-            tokenInput.setText(saved.bearerToken)
+            val saved = uk.co.mrsheep.halive.core.FleetConfig.getPairedBridges(this)
+                .firstOrNull { !uk.co.mrsheep.halive.core.FleetConfig.isLoopbackUrl(it.url) }
+            urlInput.setText(saved?.url.orEmpty())
+            tokenInput.setText(saved?.bearerToken.orEmpty())
             urlInput.error = null
             urlInput.requestFocus()
         }

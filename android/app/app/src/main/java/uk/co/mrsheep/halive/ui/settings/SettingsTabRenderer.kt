@@ -102,92 +102,10 @@ class SettingsTabRenderer(
             container.addView(banner)
         }
 
-        // 1b. Paired Machines Management (QR Onboarding & Multi-Bridge Switcher)
+        // 1b. Paired Machines Management (Simultaneous Multi-Bridge Registry)
         renderPairedMachinesCard(container, app, locked)
 
-        // 2. Fleet MCP Bridge section (Termux Local / Tailscale Host presets)
-        val bridgeCard = makeCard()
-        val bridgeCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
-        bridgeCol.addView(sectionTitle("Fleet MCP Bridge"))
-
-        var selectedProfile = FleetConfig.getActiveProfile(context)
-        val initialEndpoint = FleetConfig.getProfileEndpoint(context, selectedProfile)
-
-        val urlInput = EditText(context).apply {
-            hint = "http://127.0.0.1:8765 or Tailscale host URL"
-            setText(FleetConfig.getBaseUrl(context) ?: initialEndpoint.url)
-            setSingleLine(true)
-            isEnabled = !locked
-        }
-        val tokenInput = EditText(context).apply {
-            hint = "Bearer Token (masked)"
-            setText(FleetConfig.getBearerToken(context) ?: initialEndpoint.bearerToken)
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-            setSingleLine(true)
-            isEnabled = !locked
-        }
-
-        val presetRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        presetRow.addView(smallBtn("Termux Local") {
-            if (locked) return@smallBtn
-            selectedProfile = FleetConfig.EndpointProfile.LOCAL_TERMUX
-            val ep = FleetConfig.getProfileEndpoint(context, selectedProfile)
-            urlInput.setText(ep.url.ifBlank { FleetConfig.LOCAL_TERMUX_URL })
-            tokenInput.setText(ep.bearerToken)
-        })
-        presetRow.addView(smallBtn("Tailscale Host") {
-            if (locked) return@smallBtn
-            selectedProfile = FleetConfig.EndpointProfile.REMOTE_HOST
-            val ep = FleetConfig.getProfileEndpoint(context, selectedProfile)
-            urlInput.setText(ep.url)
-            tokenInput.setText(ep.bearerToken)
-        })
-        bridgeCol.addView(presetRow)
-        bridgeCol.addView(urlInput)
-        bridgeCol.addView(tokenInput)
-
-        val bridgeStatusText = TextView(context).apply {
-            text = "Active profile: ${selectedProfile.name} · Bearer auth: ${if (FleetConfig.hasBearerToken(context)) "Configured" else "Unset"}"
-            textSize = 11f
-            setPadding(0, 4, 0, 6)
-        }
-        bridgeCol.addView(bridgeStatusText)
-
-        val bridgeActions = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-        bridgeActions.addView(smallBtn("Test Connection") {
-            bridgeStatusText.text = "Testing /health..."
-            scope.launch {
-                FleetBridgeClient.fromContext(context).testHealth().onSuccess { h ->
-                    bridgeStatusText.text = "OK (${h.latencyMs}ms) · skills=${h.skillsIndexed} · jobs=${h.activeJobs} · rooms=${h.activeRooms}"
-                }.onFailure { err ->
-                    bridgeStatusText.text = "Health check failed: ${err.message}"
-                }
-            }
-        })
-        bridgeActions.addView(MaterialButton(context).apply {
-            text = "Save"
-            isAllCaps = false
-            textSize = 12f
-            isEnabled = !locked
-            setOnClickListener {
-                val u = urlInput.text?.toString()?.trim().orEmpty()
-                val t = tokenInput.text?.toString()?.trim().orEmpty()
-                if (!FleetConfig.isValidUrl(u)) {
-                    Toast.makeText(context, "Enter a valid http:// or https:// bridge URL", Toast.LENGTH_SHORT).show()
-                    return@setOnClickListener
-                }
-                FleetConfig.saveProfileConfig(context, selectedProfile, u, t)
-                app.reloadFleetConfig()
-                onRefreshHeader()
-                bridgeStatusText.text = "Saved ${selectedProfile.name} ($u)"
-                Toast.makeText(context, "Fleet Bridge settings saved", Toast.LENGTH_SHORT).show()
-            }
-        })
-        bridgeCol.addView(bridgeActions)
-        bridgeCard.addView(bridgeCol)
-        container.addView(bridgeCard)
-
-        // 3. Gemini Live API status + Edit/Rotate Key
+        // 2. Gemini Live API status + Edit/Rotate Key
         val geminiCard = makeCard()
         val geminiCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         geminiCol.addView(sectionTitle("Gemini Live API"))
@@ -593,17 +511,17 @@ class SettingsTabRenderer(
 
         col.addView(sectionTitle("Paired Machines"))
         col.addView(TextView(context).apply {
-            text = "Pair multiple workstations via QR code with mutual Ed25519 auth. Your Gemini API key is stored once and reused automatically."
+            text = "All enabled machines connect simultaneously during voice sessions and in Fleet views — no switching required."
             textSize = 12f
             setPadding(0, 0, 0, 8)
         })
 
         val addRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, 8)
+            setPadding(0, 0, 0, 4)
         }
         addRow.addView(MaterialButton(context).apply {
-            text = "+ Add Machine (Scan QR)"
+            text = "+ Add Machine (QR)"
             isAllCaps = false
             textSize = 12f
             layoutParams = LinearLayout.LayoutParams(
@@ -615,32 +533,65 @@ class SettingsTabRenderer(
         addRow.addView(smallBtn("Paste URI") {
             onAddMachine(true)
         })
+        addRow.addView(smallBtn("+ Manual URL") {
+            showAddManualBridgeDialog(app, container)
+        })
         col.addView(addRow)
 
         val pairedBridges = FleetConfig.getPairedBridges(context)
-        val activeBridgeId = FleetConfig.getActiveBridgeId(context)
+        val connectedNames = app.uiCommandBus.state.value.connectedBridgeNames.toSet()
 
         if (pairedBridges.isEmpty()) {
             col.addView(TextView(context).apply {
-                text = "No QR-paired workstations yet. Run 'pax-bridge pair' on a workstation and scan its QR code."
+                text = "No paired workstations yet. Run 'pax-bridge pair' on a workstation and scan its QR code, or tap + Manual URL."
                 textSize = 12f
-                setPadding(0, 2, 0, 6)
+                setPadding(0, 4, 0, 6)
             })
         } else {
             for (bridge in pairedBridges) {
-                val isActive = bridge.bridgeId == activeBridgeId
+                val label = bridge.name.ifBlank { bridge.bridgeId }
+                val isConnectedLive = label in connectedNames || bridge.bridgeId in connectedNames
                 val itemBox = LinearLayout(context).apply {
                     orientation = LinearLayout.VERTICAL
                     setPadding(0, 8, 0, 8)
                 }
-                itemBox.addView(TextView(context).apply {
-                    val label = bridge.name.ifBlank { bridge.bridgeId }
-                    text = if (isActive) "● $label (Active)" else "○ $label"
+
+                val headerRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                }
+                headerRow.addView(TextView(context).apply {
+                    val dot = when {
+                        !bridge.enabled -> "○"
+                        isConnectedLive -> "●"
+                        else -> "◐"
+                    }
+                    text = "$dot $label"
                     textSize = 14f
                     setTypeface(typeface, android.graphics.Typeface.BOLD)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
                 })
+                headerRow.addView(SwitchMaterial(context).apply {
+                    text = if (bridge.enabled) "Enabled" else "Off"
+                    textSize = 11f
+                    isChecked = bridge.enabled
+                    setOnCheckedChangeListener { _, isChecked ->
+                        FleetConfig.setBridgeEnabled(context, bridge.bridgeId, isChecked)
+                        app.reloadFleetConfig()
+                        onRefreshHeader()
+                        text = if (isChecked) "Enabled" else "Off"
+                        Toast.makeText(
+                            context,
+                            if (isChecked) "$label enabled" else "$label disabled",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        render(container)
+                    }
+                })
+                itemBox.addView(headerRow)
+
                 itemBox.addView(TextView(context).apply {
-                    text = PairingUiFormatter.formatMachineSubtitle(bridge, isActive)
+                    text = PairingUiFormatter.formatMachineSubtitle(bridge)
                     textSize = 12f
                     setPadding(0, 2, 0, 4)
                 })
@@ -660,38 +611,27 @@ class SettingsTabRenderer(
                 }
                 itemBox.addView(testStatusText)
 
-                val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
-                if (!isActive) {
-                    actionRow.addView(MaterialButton(context).apply {
-                        text = "Switch"
-                        isAllCaps = false
-                        textSize = 11f
-                        minWidth = 0
-                        isEnabled = !locked
-                        layoutParams = LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT,
-                            LinearLayout.LayoutParams.WRAP_CONTENT
-                        ).apply { marginEnd = (6 * context.resources.displayMetrics.density).toInt() }
-                        setOnClickListener {
-                            FleetConfig.setActiveBridge(context, bridge.bridgeId)
-                            app.reloadFleetConfig()
-                            onRefreshHeader()
-                            Toast.makeText(context, "Switched active machine to ${bridge.name}", Toast.LENGTH_SHORT).show()
-                            render(container)
+                // Auto-probe live health for enabled machines
+                if (bridge.enabled) {
+                    testStatusText.visibility = android.view.View.VISIBLE
+                    testStatusText.text = if (isConnectedLive) "Connected (live MCP) · probing /health..." else "Checking /health..."
+                    scope.launch {
+                        val client = app.createBridgeClient(bridge)
+                        client.testHealth().onSuccess { h ->
+                            val liveSuffix = if (isConnectedLive) " · MCP live" else ""
+                            testStatusText.text = "Online (${h.latencyMs}ms)$liveSuffix · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
+                        }.onFailure { err ->
+                            testStatusText.text = "Offline: ${err.message}"
                         }
-                    })
+                    }
                 }
+
+                val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
                 actionRow.addView(smallBtn("Test") {
                     testStatusText.visibility = android.view.View.VISIBLE
                     testStatusText.text = "Checking /health..."
                     scope.launch {
-                        val token = bridge.bearerToken.takeIf { it.isNotBlank() }
-                        val client = FleetBridgeClient(
-                            sharedHttpClient = app.sharedHttpClient,
-                            baseUrlProvider = { bridge.url },
-                            bearerTokenProvider = { token },
-                            requestSignerProvider = { app.getFleetRequestSigner(bridge.url, token) }
-                        )
+                        val client = app.createBridgeClient(bridge)
                         client.testHealth().onSuccess { h ->
                             testStatusText.text = "Online (${h.latencyMs}ms) · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
                         }.onFailure { err ->
@@ -700,8 +640,8 @@ class SettingsTabRenderer(
                     }
                 })
                 actionRow.addView(smallBtn("Rename") {
-                    if (!locked) showRenameMachineDialog(bridge, app, container)
-                }.apply { isEnabled = !locked })
+                    showRenameMachineDialog(bridge, app, container)
+                })
                 actionRow.addView(smallBtn("Remove") {
                     if (!locked) showRemoveMachineDialog(bridge, app, container)
                 }.apply { isEnabled = !locked })
@@ -711,19 +651,54 @@ class SettingsTabRenderer(
             }
         }
 
-        if (activeBridgeId != FleetConfig.LOCAL_TERMUX_BRIDGE_ID) {
-            col.addView(smallBtn("Switch to Local Termux (127.0.0.1)") {
-                if (locked) return@smallBtn
-                FleetConfig.setActiveBridge(context, FleetConfig.LOCAL_TERMUX_BRIDGE_ID)
-                app.reloadFleetConfig()
-                onRefreshHeader()
-                Toast.makeText(context, "Switched to Local Termux loopback", Toast.LENGTH_SHORT).show()
-                render(container)
-            }.apply { isEnabled = !locked })
-        }
-
         machinesCard.addView(col)
         container.addView(machinesCard)
+    }
+
+    private fun showAddManualBridgeDialog(
+        app: HAGeminiApp,
+        container: LinearLayout
+    ) {
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 24, 40, 12)
+        }
+        val nameInput = EditText(context).apply {
+            hint = "Machine name (optional, e.g. Local Termux)"
+            setSingleLine(true)
+        }
+        val urlInput = EditText(context).apply {
+            hint = "Bridge URL (e.g. http://127.0.0.1:8765 or Tailscale URL)"
+            setSingleLine(true)
+        }
+        val tokenInput = EditText(context).apply {
+            hint = "Bearer token (optional for Ed25519/loopback)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+        }
+        layout.addView(nameInput)
+        layout.addView(urlInput)
+        layout.addView(tokenInput)
+
+        AlertDialog.Builder(context)
+            .setTitle("Add Machine (Manual URL)")
+            .setView(layout)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Add") { _, _ ->
+                val url = urlInput.text?.toString()?.trim().orEmpty()
+                val name = nameInput.text?.toString()?.trim().orEmpty()
+                val token = tokenInput.text?.toString()?.trim().orEmpty()
+                if (!FleetConfig.isValidUrl(url)) {
+                    Toast.makeText(context, "Enter a valid http:// or https:// bridge URL", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                val added = FleetConfig.addManualBridge(context, name, url, token.ifBlank { null })
+                app.reloadFleetConfig()
+                onRefreshHeader()
+                Toast.makeText(context, "Added ${added.name}", Toast.LENGTH_SHORT).show()
+                render(container)
+            }
+            .show()
     }
 
     private fun showRenameMachineDialog(

@@ -135,8 +135,9 @@ class LocalUiControlToolsTest {
 
         override fun getSettingsSnapshot() = RedactedSettingsSnapshot(
             themeMode = "dark",
-            bridgeProfile = "local_termux",
-            bridgeUrl = "http://user:$fakeBearer@127.0.0.1:8765",
+            pairedBridgesCount = 2,
+            enabledBridgesCount = 2,
+            enabledBridgeNames = listOf("Studio Mac $fakeBearer", "Linux Box"),
             bridgeAuthConfigured = true,
             geminiKeyConfigured = true,
             haConfigured = false,
@@ -153,7 +154,6 @@ class LocalUiControlToolsTest {
         override fun updateWakeWordSettings(enabled: Boolean?, mode: String?) = "wake enabled=$enabled mode=$mode"
         override fun updateCameraSettings(resolution: String?, frameRate: String?) = "cam res=$resolution fps=$frameRate"
         override fun manageQuickMessages(action: String, label: String?, message: String?, id: String?) = Result.success("qm $action ok")
-        override fun switchBridgeEndpoint(profile: String) = Result.success("switched to $profile")
         override suspend fun testBridgeConnection() = Result.success(
             BridgeHealthResult(ok = true, status = "ok", latencyMs = 14, skillsIndexed = 15, activeJobs = 1)
         )
@@ -182,12 +182,13 @@ class LocalUiControlToolsTest {
             "list_skills", "inspect_skill", "toggle_profile_skill", "invoke_skill",
             // 6. Settings & Diagnostics
             "get_settings", "update_wake_word_settings", "update_camera_settings",
-            "manage_quick_messages", "switch_bridge_endpoint", "test_bridge_connection",
+            "manage_quick_messages", "list_bridges", "set_bridge_enabled", "test_bridge_connection",
             "toggle_debug_option", "get_debug_logs"
         )
         for (name in expected) {
             assertTrue("Missing local UI control tool: $name", tools.containsKey(name))
         }
+        assertFalse("switch_bridge_endpoint must be removed", tools.containsKey("switch_bridge_endpoint"))
     }
 
     @Test
@@ -245,9 +246,6 @@ class LocalUiControlToolsTest {
         val unconfirmedDelete = tools["delete_profile"]!!.execute("delete_profile", mapOf("profile" to JsonPrimitive("Analyst")))
         assertTrue(unconfirmedDelete.isError == true)
         assertEquals(2, runtime.profiles.size)
-
-        val unconfirmedBridge = tools["switch_bridge_endpoint"]!!.execute("switch_bridge_endpoint", mapOf("profile" to JsonPrimitive("remote_host")))
-        assertTrue(unconfirmedBridge.isError == true)
 
         // Confirmed calls succeed cleanly
         val confirmedForget = tools["forget_memory_item"]!!.execute(

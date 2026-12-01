@@ -270,7 +270,6 @@ class QrScannerActivity : AppCompatActivity() {
             val result = pairingClient.pairWithPayload(
                 context = this@QrScannerActivity,
                 rawPayload = rawPayload,
-                setActive = setActiveOnPair,
                 discoverProfiles = true
             )
             result.onSuccess { pairingResult ->

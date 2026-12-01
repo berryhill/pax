@@ -35,7 +35,8 @@ object FleetUiFormatter {
     fun formatJobStatusBadge(job: BridgeJob): String {
         val elapsed = "${job.elapsedSeconds.roundToInt()}s"
         val steps = if (job.stepsCompleted > 0) " · ${job.stepsCompleted} steps" else ""
-        return "${job.status.uppercase()} · ${job.agent} · $elapsed$steps"
+        val host = job.bridgeName.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+        return "$host${job.status.uppercase()} · ${job.agent} · $elapsed$steps"
     }
 
     fun formatJobLogOutput(job: BridgeJob, knownSecrets: Collection<String> = emptyList()): String {
@@ -51,7 +52,8 @@ object FleetUiFormatter {
     fun formatRoomHeader(room: BridgeRoom): String {
         val members = if (room.participants.isEmpty()) "no agents joined" else room.participants.joinToString(", ")
         val title = room.topic.ifBlank { "Room ${room.roomId.take(8)}" }
-        return "$title · ${room.status.uppercase()} · $members"
+        val host = room.bridgeName.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+        return "$host$title · ${room.status.uppercase()} · $members"
     }
 
     fun formatRoomTurnLine(turn: BridgeRoomTurn, knownSecrets: Collection<String> = emptyList()): String {
@@ -66,6 +68,7 @@ object FleetUiFormatter {
             else -> "ONLINE"
         }
         val kind = agent.kind.ifBlank { "agent" }
-        return "${agent.name} [$state · $kind]"
+        val host = agent.bridgeName.takeIf { it.isNotBlank() }?.let { " @ $it" } ?: ""
+        return "${agent.name} [$state · $kind$host]"
     }
 }

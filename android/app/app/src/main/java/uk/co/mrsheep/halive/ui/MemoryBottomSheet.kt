@@ -21,6 +21,8 @@ import com.google.android.material.bottomsheet.BottomSheetDialogFragment
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.switchmaterial.SwitchMaterial
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.R
@@ -151,48 +153,62 @@ class MemoryBottomSheet : BottomSheetDialogFragment() {
 
     private fun loadMemoryFromBridge() {
         statusSummary.text = "Loading bridge memory..."
-        val client = FleetBridgeClient.fromContext(requireContext())
+        val app = requireContext().applicationContext as HAGeminiApp
+        val clients = app.getEnabledBridgeClients().map { it.second }.ifEmpty {
+            listOf(FleetBridgeClient.fromContext(requireContext()))
+        }
         viewLifecycleOwner.lifecycleScope.launch {
-            val settingsRes = client.getMemorySettings()
-            val itemsRes = client.listMemoryItems(limit = 100)
+            val perBridge = clients.map { c ->
+                async { c.getMemorySettings() to c.listMemoryItems(limit = 100) }
+            }.awaitAll()
 
-            settingsRes.onSuccess { status ->
-                memoryEnabled = status.enabled
+            val anyEnabled = perBridge.any { it.first.getOrNull()?.enabled == true }
+            if (perBridge.any { it.first.isSuccess }) {
+                memoryEnabled = anyEnabled
                 suppressSwitchCallback = true
-                memoryEnabledSwitch.isChecked = status.enabled
+                memoryEnabledSwitch.isChecked = anyEnabled
                 suppressSwitchCallback = false
             }
 
-            itemsRes.onSuccess { items ->
-                allItems = items
+            val merged = perBridge.flatMap { it.second.getOrDefault(emptyList()) }
+                .sortedByDescending { it.createdAt }
+            if (merged.isEmpty() && perBridge.all { it.second.isFailure }) {
+                val err = perBridge.first().second.exceptionOrNull()
+                allItems = emptyList()
+                statusSummary.text = "Bridge unavailable: ${err?.message ?: "check bridge settings"}"
+                renderEmptyMessage("Unable to load memory items from Fleet Bridge.")
+            } else {
+                allItems = merged
                 updateHeaderSummary()
                 renderItems()
-            }.onFailure { err ->
-                allItems = emptyList()
-                statusSummary.text = "Bridge unavailable: ${err.message ?: "check bridge settings"}"
-                renderEmptyMessage("Unable to load memory items from Fleet Bridge.")
             }
         }
     }
 
     private fun toggleBridgeMemory(enabled: Boolean) {
-        val client = FleetBridgeClient.fromContext(requireContext())
+        val app = requireContext().applicationContext as HAGeminiApp
+        val clients = app.getEnabledBridgeClients().map { it.second }.ifEmpty {
+            listOf(FleetBridgeClient.fromContext(requireContext()))
+        }
         viewLifecycleOwner.lifecycleScope.launch {
-            client.setMemoryEnabled(enabled).onSuccess { status ->
-                memoryEnabled = status.enabled
+            val results = clients.map { c -> async { c.setMemoryEnabled(enabled) } }.awaitAll()
+            val anyOk = results.any { it.isSuccess }
+            if (anyOk) {
+                memoryEnabled = enabled
                 updateHeaderSummary()
                 Toast.makeText(
                     requireContext(),
-                    if (status.enabled) "Always-On Memory enabled" else "Always-On Memory paused",
+                    if (enabled) "Always-On Memory enabled" else "Always-On Memory paused",
                     Toast.LENGTH_SHORT
                 ).show()
-            }.onFailure { err ->
+            } else {
+                val err = results.first().exceptionOrNull()
                 suppressSwitchCallback = true
                 memoryEnabledSwitch.isChecked = !enabled
                 suppressSwitchCallback = false
                 Toast.makeText(
                     requireContext(),
-                    "Failed updating memory setting: ${err.message}",
+                    "Failed updating memory setting: ${err?.message}",
                     Toast.LENGTH_SHORT
                 ).show()
             }
@@ -206,10 +222,12 @@ class MemoryBottomSheet : BottomSheetDialogFragment() {
             .setMessage("Delete this saved memory?\n\n\"$preview\"")
             .setNegativeButton("Cancel", null)
             .setPositiveButton("Forget") { _, _ ->
-                val client = FleetBridgeClient.fromContext(requireContext())
+                val app = requireContext().applicationContext as HAGeminiApp
+                val client = item.bridgeId.takeIf { it.isNotBlank() }?.let { app.getBridgeClientById(it) }
+                    ?: FleetBridgeClient.fromContext(requireContext())
                 viewLifecycleOwner.lifecycleScope.launch {
                     client.forgetMemoryItem(item.id).onSuccess {
-                        allItems = allItems.filterNot { it.id == item.id }
+                        allItems = allItems.filterNot { it.id == item.id && it.bridgeId == item.bridgeId }
                         updateHeaderSummary()
                         renderItems()
                         Toast.makeText(requireContext(), "Memory item forgotten", Toast.LENGTH_SHORT).show()
@@ -222,15 +240,20 @@ class MemoryBottomSheet : BottomSheetDialogFragment() {
     }
 
     private fun forgetAllMemory() {
-        val client = FleetBridgeClient.fromContext(requireContext())
+        val app = requireContext().applicationContext as HAGeminiApp
+        val clients = app.getEnabledBridgeClients().map { it.second }.ifEmpty {
+            listOf(FleetBridgeClient.fromContext(requireContext()))
+        }
         viewLifecycleOwner.lifecycleScope.launch {
-            client.forgetAllMemory().onSuccess {
+            val results = clients.map { c -> async { c.forgetAllMemory() } }.awaitAll()
+            if (results.any { it.isSuccess }) {
                 allItems = emptyList()
                 updateHeaderSummary()
                 renderItems()
                 Toast.makeText(requireContext(), "All saved memory cleared", Toast.LENGTH_SHORT).show()
-            }.onFailure { err ->
-                Toast.makeText(requireContext(), "Failed clearing memory: ${err.message}", Toast.LENGTH_SHORT).show()
+            } else {
+                val err = results.first().exceptionOrNull()
+                Toast.makeText(requireContext(), "Failed clearing memory: ${err?.message}", Toast.LENGTH_SHORT).show()
             }
         }
     }

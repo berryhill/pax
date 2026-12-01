@@ -34,8 +34,9 @@ import uk.co.mrsheep.halive.ui.DebugLogFormatter
 
 data class RedactedSettingsSnapshot(
     val themeMode: String,
-    val bridgeProfile: String,
-    val bridgeUrl: String,
+    val pairedBridgesCount: Int,
+    val enabledBridgesCount: Int,
+    val enabledBridgeNames: List<String>,
     val bridgeAuthConfigured: Boolean,
     val geminiKeyConfigured: Boolean,
     val haConfigured: Boolean,
@@ -47,6 +48,15 @@ data class RedactedSettingsSnapshot(
     val saveReceivedAudio: Boolean,
     val incognitoMode: Boolean,
     val quickMessagesCount: Int
+)
+
+data class BridgeStatusSummary(
+    val bridgeId: String,
+    val name: String,
+    val url: String,
+    val enabled: Boolean,
+    val authType: String,
+    val runtimes: List<String> = emptyList()
 )
 
 data class LocalDatabaseBackupResult(
@@ -124,8 +134,11 @@ interface AppControlRuntime {
     fun updateWakeWordSettings(enabled: Boolean?, mode: String?): String
     fun updateCameraSettings(resolution: String?, frameRate: String?): String
     fun manageQuickMessages(action: String, label: String?, message: String?, id: String?): Result<String>
-    fun switchBridgeEndpoint(profile: String): Result<String>
+    fun listBridges(): List<BridgeStatusSummary> = emptyList()
+    fun setBridgeEnabled(bridgeQuery: String, enabled: Boolean): Result<BridgeStatusSummary> =
+        Result.failure(UnsupportedOperationException("Multi-bridge toggle is not configured in this runtime."))
     suspend fun testBridgeConnection(): Result<BridgeHealthResult>
+    suspend fun testAllBridges(): List<Pair<BridgeStatusSummary, Result<BridgeHealthResult>>> = emptyList()
     fun toggleDebugOption(option: String, enabled: Boolean): Result<String>
 }
 
@@ -140,7 +153,6 @@ object LocalUiControlToolProvider {
         "delete_profile",
         "clear_transcript",
         "forget_memory_item",
-        "switch_bridge_endpoint",
         "restart_session"
     )
 
@@ -159,7 +171,7 @@ object LocalUiControlToolProvider {
         "get_app_state" to LocalTool(
             definition = McpTool(
                 name = "get_app_state",
-                description = "Inspect current Pax app UI state (active tab, open sheet, active profile, orb/call state, camera/PiP state, active fleet jobs, wake-word, theme, bridge mode).",
+                description = "Inspect current Pax app UI state (active tab, open sheet, active profile, orb/call state, camera/PiP state, active fleet jobs, wake-word, theme, connected bridges).",
                 inputSchema = McpInputSchema(type = "object", properties = emptyMap())
             ),
             execute = { _, _ ->
@@ -181,7 +193,24 @@ object LocalUiControlToolProvider {
                         put("active_video_source", snap.activeVideoSource)
                         put("active_jobs_count", snap.activeJobsCount)
                         put("wake_word_enabled", snap.wakeWordEnabled)
-                        put("bridge_mode", snap.bridgeMode.lowercase())
+                        put("enabled_bridges_count", snap.enabledBridgesCount)
+                        put("connected_bridges_count", snap.connectedBridgesCount)
+                        put(
+                            "enabled_bridges",
+                            buildJsonArray {
+                                snap.enabledBridgeNames.forEach {
+                                    add(kotlinx.serialization.json.JsonPrimitive(SecretRedactor.redact(it, secrets)))
+                                }
+                            }
+                        )
+                        put(
+                            "connected_bridges",
+                            buildJsonArray {
+                                snap.connectedBridgeNames.forEach {
+                                    add(kotlinx.serialization.json.JsonPrimitive(SecretRedactor.redact(it, secrets)))
+                                }
+                            }
+                        )
                         put("theme_mode", snap.themeMode.lowercase())
                         snap.activeSkillName?.let { put("active_skill", it) }
                         put("dummy_tools_enabled", snap.dummyToolsEnabled)
@@ -1126,8 +1155,16 @@ object LocalUiControlToolProvider {
                 okJson(
                     buildJsonObject {
                         put("theme_mode", s.themeMode)
-                        put("bridge_profile", s.bridgeProfile)
-                        put("bridge_url", SecretRedactor.redact(s.bridgeUrl, secrets))
+                        put("paired_bridges_count", s.pairedBridgesCount)
+                        put("enabled_bridges_count", s.enabledBridgesCount)
+                        put(
+                            "enabled_bridges",
+                            buildJsonArray {
+                                s.enabledBridgeNames.forEach {
+                                    add(kotlinx.serialization.json.JsonPrimitive(SecretRedactor.redact(it, secrets)))
+                                }
+                            }
+                        )
                         put("bridge_auth_configured", s.bridgeAuthConfigured)
                         put("gemini_key_configured", s.geminiKeyConfigured)
                         put("ha_configured", s.haConfigured)
@@ -1200,70 +1237,146 @@ object LocalUiControlToolProvider {
                 )
             }
         ),
-        "switch_bridge_endpoint" to LocalTool(
+        "list_bridges" to LocalTool(
             definition = McpTool(
-                name = "switch_bridge_endpoint",
-                description = "Switch Fleet MCP Bridge between local_termux and remote_host presets. Requires confirmed=true (triggers graceful reconnect).",
+                name = "list_bridges",
+                description = "List all paired Fleet MCP bridges, their enabled state, auth type, and live connection status.",
+                inputSchema = McpInputSchema(type = "object", properties = emptyMap())
+            ),
+            execute = { _, _ ->
+                val bridges = runtime.listBridges()
+                val connectedNames = runtime.uiCommandBus.state.value.connectedBridgeNames.toSet()
+                val secrets = runtime.getKnownSecrets()
+                okJson(
+                    buildJsonObject {
+                        put("count", bridges.size)
+                        put("enabled_count", bridges.count { it.enabled })
+                        put(
+                            "bridges",
+                            buildJsonArray {
+                                for (b in bridges) {
+                                    add(
+                                        buildJsonObject {
+                                            put("bridge_id", b.bridgeId)
+                                            put("name", SecretRedactor.redact(b.name, secrets))
+                                            put("url", SecretRedactor.redact(b.url, secrets))
+                                            put("enabled", b.enabled)
+                                            put("connected", b.name in connectedNames || b.bridgeId in connectedNames)
+                                            put("auth_type", b.authType)
+                                            put(
+                                                "runtimes",
+                                                buildJsonArray {
+                                                    b.runtimes.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                                                }
+                                            )
+                                        }
+                                    )
+                                }
+                            }
+                        )
+                    }.toString()
+                )
+            }
+        ),
+        "set_bridge_enabled" to LocalTool(
+            definition = McpTool(
+                name = "set_bridge_enabled",
+                description = "Enable or disable a paired Fleet MCP bridge by machine name or bridge_id. Takes effect immediately without restarting the call.",
                 inputSchema = McpInputSchema(
                     type = "object",
                     properties = mapOf(
-                        "profile" to McpProperty("string", "local_termux or remote_host"),
-                        "confirmed" to McpProperty("boolean", "Must be true after explicit user confirmation")
+                        "bridge" to McpProperty("string", "Machine name or bridge_id"),
+                        "enabled" to McpProperty("boolean", "true to enable simultaneous connection, false to disable")
                     ),
-                    required = listOf("profile")
+                    required = listOf("bridge", "enabled")
                 )
             ),
             execute = { _, args ->
-                val profile = args.str("profile")?.lowercase() ?: return@LocalTool errJson("profile is required.")
-                if (profile !in setOf("local_termux", "remote_host")) {
-                    return@LocalTool errJson("Invalid bridge profile '$profile'. Use local_termux or remote_host.")
-                }
-                if (args.bool("confirmed") != true) {
-                    return@LocalTool confirmationRequired("switch_bridge_endpoint", "Switching Fleet bridge endpoint to '$profile' requires confirmed=true and a session reconnect.")
-                }
-                runtime.switchBridgeEndpoint(profile).fold(
-                    onSuccess = { summary ->
+                val bridgeQuery = args.str("bridge") ?: return@LocalTool errJson("bridge is required.")
+                val enabled = args.bool("enabled") ?: return@LocalTool errJson("enabled boolean is required.")
+                runtime.setBridgeEnabled(bridgeQuery, enabled).fold(
+                    onSuccess = { updated ->
                         okJson(
                             buildJsonObject {
                                 put("ok", true)
-                                put("profile", profile)
-                                put("apply_mode", "graceful_reconnect")
-                                put("requires_reconnect", true)
-                                put("summary", SecretRedactor.redact(summary, runtime.getKnownSecrets()))
+                                put("bridge_id", updated.bridgeId)
+                                put("name", updated.name)
+                                put("enabled", updated.enabled)
+                                put("apply_mode", "hot_apply")
                             }.toString()
                         )
                     },
-                    onFailure = { errJson(it.message ?: "Failed switching bridge endpoint") }
+                    onFailure = { errJson(it.message ?: "Failed updating bridge enabled state") }
                 )
             }
         ),
         "test_bridge_connection" to LocalTool(
             definition = McpTool(
                 name = "test_bridge_connection",
-                description = "Probe the configured Fleet MCP bridge /health endpoint and report latency and counts.",
+                description = "Probe /health across all enabled Fleet MCP bridges (or the primary bridge) and report latency and counts.",
                 inputSchema = McpInputSchema(type = "object", properties = emptyMap())
             ),
             execute = { _, _ ->
-                runtime.testBridgeConnection().fold(
-                    onSuccess = { h ->
-                        okJson(
-                            buildJsonObject {
-                                put("ok", h.ok)
-                                put("status", h.status)
-                                put("latency_ms", h.latencyMs)
-                                put("termux_mode", h.termuxMode)
-                                put("auth_enabled", h.authEnabled)
-                                put("memory_enabled", h.memoryEnabled)
-                                put("skills_indexed", h.skillsIndexed)
-                                put("active_jobs", h.activeJobs)
-                                put("active_rooms", h.activeRooms)
-                                put("agents_count", h.agentsCount)
-                                h.error?.let { put("error", SecretRedactor.redact(it, runtime.getKnownSecrets())) }
-                            }.toString()
-                        )
-                    },
-                    onFailure = { errJson("Bridge health check failed: ${SecretRedactor.redact(it.message.orEmpty(), runtime.getKnownSecrets())}") }
-                )
+                val all = runtime.testAllBridges()
+                val secrets = runtime.getKnownSecrets()
+                if (all.isNotEmpty()) {
+                    okJson(
+                        buildJsonObject {
+                            put("bridge_count", all.size)
+                            put(
+                                "bridges",
+                                buildJsonArray {
+                                    for ((info, res) in all) {
+                                        add(
+                                            buildJsonObject {
+                                                put("bridge_id", info.bridgeId)
+                                                put("name", SecretRedactor.redact(info.name, secrets))
+                                                res.fold(
+                                                    onSuccess = { h ->
+                                                        put("ok", h.ok)
+                                                        put("status", h.status)
+                                                        put("latency_ms", h.latencyMs)
+                                                        put("skills_indexed", h.skillsIndexed)
+                                                        put("active_jobs", h.activeJobs)
+                                                        put("active_rooms", h.activeRooms)
+                                                        put("agents_count", h.agentsCount)
+                                                        h.error?.let { put("error", SecretRedactor.redact(it, secrets)) }
+                                                    },
+                                                    onFailure = { err ->
+                                                        put("ok", false)
+                                                        put("status", "offline")
+                                                        put("error", SecretRedactor.redact(err.message.orEmpty(), secrets))
+                                                    }
+                                                )
+                                            }
+                                        )
+                                    }
+                                }
+                            )
+                        }.toString()
+                    )
+                } else {
+                    runtime.testBridgeConnection().fold(
+                        onSuccess = { h ->
+                            okJson(
+                                buildJsonObject {
+                                    put("ok", h.ok)
+                                    put("status", h.status)
+                                    put("latency_ms", h.latencyMs)
+                                    put("termux_mode", h.termuxMode)
+                                    put("auth_enabled", h.authEnabled)
+                                    put("memory_enabled", h.memoryEnabled)
+                                    put("skills_indexed", h.skillsIndexed)
+                                    put("active_jobs", h.activeJobs)
+                                    put("active_rooms", h.activeRooms)
+                                    put("agents_count", h.agentsCount)
+                                    h.error?.let { put("error", SecretRedactor.redact(it, secrets)) }
+                                }.toString()
+                            )
+                        },
+                        onFailure = { errJson("Bridge health check failed: ${SecretRedactor.redact(it.message.orEmpty(), secrets)}") }
+                    )
+                }
             }
         ),
         "toggle_debug_option" to LocalTool(
