@@ -115,7 +115,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 testMcpClient = McpClientManager(
                     baseUrl = url,
                     bearerToken = app.fleetBearerToken,
-                    sharedHttpClient = app.sharedHttpClient
+                    sharedHttpClient = app.sharedHttpClient,
+                    requestSigner = app.getFleetRequestSigner(url, app.fleetBearerToken)
                 )
                 testMcpClient.connect()
                 val tools = testMcpClient.getTools()

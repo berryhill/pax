@@ -17,6 +17,7 @@ import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
 import uk.co.mrsheep.halive.services.ToolExecutor
+import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -28,7 +29,8 @@ class McpClientManager(
     private val incognito: Boolean = false,
     private val onServerNotification: ((String) -> Unit)? = null,
     private val onFleetUpdate: ((FleetUpdateNotification) -> Unit)? = null,
-    private val onRoomTurn: ((RoomTurnNotification) -> Unit)? = null
+    private val onRoomTurn: ((RoomTurnNotification) -> Unit)? = null,
+    private val requestSigner: PaxRequestSigner? = null
 ) : ToolExecutor {
 
     private val baseUrl: String = baseUrl.trim().trimEnd('/')
@@ -44,7 +46,15 @@ class McpClientManager(
     private val client = sharedHttpClient.newBuilder()
         .followRedirects(false)
         .addInterceptor { chain ->
-            chain.proceed(verifiedFleetRequest(chain.request(), this.baseUrl.toHttpUrl(), bearerToken, incognito))
+            chain.proceed(
+                verifiedFleetRequest(
+                    request = chain.request(),
+                    origin = this.baseUrl.toHttpUrl(),
+                    token = bearerToken,
+                    privateMode = incognito,
+                    requestSigner = requestSigner
+                )
+            )
         }
         .readTimeout(0, TimeUnit.SECONDS) // Infinite for SSE
         .build()
@@ -104,13 +114,10 @@ class McpClientManager(
     private suspend fun connectInternal(): Boolean {
         Log.d(TAG, "Connecting to: \"$baseUrl/mcp_server/sse\"")
 
-        // 1. Open SSE connection
+        // 1. Open SSE connection (authentication headers are attached by verifiedFleetRequest interceptor)
         val requestBuilder = Request.Builder()
             .url("$baseUrl/mcp_server/sse")
             .header("Accept", "text/event-stream")
-        if (!bearerToken.isNullOrBlank()) {
-            requestBuilder.header("Authorization", "Bearer $bearerToken")
-        }
 
         val sseListener = McpEventSourceListener()
         eventSource = EventSources.createFactory(client)
@@ -284,10 +291,6 @@ class McpClientManager(
                 .url(targetUrl)
                 .header("Content-Type", "application/json")
                 .post(message.toRequestBody("application/json".toMediaType()))
-
-            if (!bearerToken.isNullOrBlank()) {
-                requestBuilder.header("Authorization", "Bearer $bearerToken")
-            }
 
             client.newCall(requestBuilder.build()).execute().use { response ->
                 if (response.code == 401 || response.code == 403) {
@@ -547,15 +550,25 @@ internal fun isLoopbackHost(host: String): Boolean {
     return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
 }
 
-internal fun verifiedFleetRequest(request: Request, origin: HttpUrl, token: String?, privateMode: Boolean): Request {
+internal fun verifiedFleetRequest(
+    request: Request,
+    origin: HttpUrl,
+    token: String?,
+    privateMode: Boolean,
+    requestSigner: PaxRequestSigner? = null
+): Request {
     val url = request.url
     val sameOrigin = url.host == origin.host && url.scheme == origin.scheme && url.port == origin.port
-    val tokenOk = !token.isNullOrBlank() || isLoopbackHost(origin.host)
-    if (!sameOrigin || !tokenOk) {
+    val authOk = requestSigner != null || !token.isNullOrBlank() || isLoopbackHost(origin.host)
+    if (!sameOrigin || !authOk) {
         throw java.io.IOException("Verified Fleet credentials and a same-origin endpoint are required")
     }
     val builder = request.newBuilder()
         .header("X-Fleet-Incognito", if (privateMode) "1" else "0")
+    if (requestSigner != null) {
+        builder.removeHeader("Authorization")
+        return requestSigner.sign(builder.build())
+    }
     if (!token.isNullOrBlank()) {
         builder.header("Authorization", "Bearer $token")
     } else {
@@ -570,7 +583,8 @@ internal fun postFleetContextTurns(
     bearerToken: String?,
     incognito: Boolean,
     sessionId: String,
-    turns: List<VoiceContextTurn>
+    turns: List<VoiceContextTurn>,
+    requestSigner: PaxRequestSigner? = null
 ) {
     if (incognito || turns.isEmpty()) return
     try {
@@ -598,7 +612,13 @@ internal fun postFleetContextTurns(
             .header("Content-Type", "application/json")
             .post(payload.toRequestBody("application/json".toMediaType()))
             .build()
-        val verified = verifiedFleetRequest(rawRequest, origin, bearerToken, privateMode = false)
+        val verified = verifiedFleetRequest(
+            request = rawRequest,
+            origin = origin,
+            token = bearerToken,
+            privateMode = false,
+            requestSigner = requestSigner
+        )
         sharedHttpClient.newBuilder()
             .followRedirects(false)
             .build()
