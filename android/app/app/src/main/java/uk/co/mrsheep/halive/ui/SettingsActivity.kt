@@ -40,7 +40,14 @@ import uk.co.mrsheep.halive.core.CameraSettings
 import uk.co.mrsheep.halive.core.DebugConfig
 import uk.co.mrsheep.halive.core.LiveSessionConfig
 import uk.co.mrsheep.halive.core.LiveSessionSettings
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
+import com.meta.wearable.dat.core.types.RegistrationState
+import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
+import uk.co.mrsheep.halive.ui.settings.MetaGlassesUiFormatter
 import android.Manifest
 import android.content.pm.PackageManager
 import android.widget.ProgressBar
@@ -169,6 +176,26 @@ class SettingsActivity : AppCompatActivity() {
     private lateinit var cameraSettingsSection: LinearLayout
     private lateinit var cameraResolutionSpinner: Spinner
     private lateinit var cameraFrameRateSpinner: Spinner
+
+    // Meta Glasses section
+    private lateinit var metaGlassesStatusText: TextView
+    private lateinit var metaGlassesDevicesText: TextView
+    private lateinit var metaGlassesRegisterButton: Button
+    private lateinit var metaGlassesCameraPermButton: Button
+    private var metaGlassesRegState: RegistrationState = RegistrationState.UNAVAILABLE
+    private var metaGlassesLastError: String? = null
+
+    private val glassesCameraPermissionLauncher = registerForActivityResult(
+        Wearables.RequestPermissionContract()
+    ) { result ->
+        val status = result.getOrNull()
+        val msg = when (status) {
+            is PermissionStatus.Granted -> "Meta Glasses camera permission granted"
+            is PermissionStatus.Denied -> "Meta Glasses camera permission denied"
+            else -> "Meta Glasses permission error: ${result.errorOrNull()?.description ?: "unknown"}"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+    }
 
     // Quick messages section
     private lateinit var quickMessagesRecyclerView: RecyclerView
@@ -321,6 +348,13 @@ class SettingsActivity : AppCompatActivity() {
         cameraFrameRateSpinner = findViewById(R.id.cameraFrameRateSpinner)
 
         setupCameraSettings()
+
+        // Meta Glasses section
+        metaGlassesStatusText = findViewById(R.id.metaGlassesStatusText)
+        metaGlassesDevicesText = findViewById(R.id.metaGlassesDevicesText)
+        metaGlassesRegisterButton = findViewById(R.id.metaGlassesRegisterButton)
+        metaGlassesCameraPermButton = findViewById(R.id.metaGlassesCameraPermButton)
+        setupMetaGlassesSection()
 
         // Quick messages section
         quickMessagesRecyclerView = findViewById(R.id.quickMessagesRecyclerView)
@@ -1217,6 +1251,90 @@ class SettingsActivity : AppCompatActivity() {
 
             forceSyncButton.isEnabled = true
             syncProgressBar.visibility = View.GONE
+        }
+    }
+
+    private fun setupMetaGlassesSection() {
+        metaGlassesRegisterButton.setOnClickListener {
+            val initialized = runCatching { MetaWearablesSdkCameraBridge.ensureInitialized(this) }.getOrDefault(false)
+            if (!initialized) {
+                Toast.makeText(this, "Meta Wearables SDK failed to initialize. Verify Meta AI app is installed.", Toast.LENGTH_LONG).show()
+                return@setOnClickListener
+            }
+            runCatching {
+                if (MetaGlassesUiFormatter.shouldTriggerRegistration(metaGlassesRegState)) {
+                    Wearables.startRegistration(this)
+                } else {
+                    Wearables.startUnregistration(this)
+                }
+            }.onFailure { err ->
+                metaGlassesLastError = err.message ?: "Registration launch failed"
+                metaGlassesStatusText.text = MetaGlassesUiFormatter.formatRegistrationStatus(metaGlassesRegState, metaGlassesLastError)
+                Toast.makeText(this, "Meta Glasses error: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        metaGlassesCameraPermButton.setOnClickListener {
+            runCatching {
+                glassesCameraPermissionLauncher.launch(Permission.CAMERA)
+            }.onFailure { err ->
+                Toast.makeText(this, "Meta Glasses permission error: ${err.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+
+        val sdkReady = runCatching { MetaWearablesSdkCameraBridge.ensureInitialized(this) }.getOrDefault(false)
+        if (!sdkReady) {
+            metaGlassesStatusText.text = MetaGlassesUiFormatter.formatRegistrationStatus(
+                RegistrationState.UNAVAILABLE,
+                "Meta Wearables SDK not initialized"
+            )
+            metaGlassesDevicesText.text = MetaGlassesUiFormatter.formatDevicesSummary(RegistrationState.UNAVAILABLE, emptyList())
+            return
+        }
+
+        lifecycleScope.launch {
+            launch {
+                runCatching {
+                    Wearables.registrationErrorStream.collect { regError ->
+                        metaGlassesLastError = regError.description
+                        metaGlassesStatusText.text = MetaGlassesUiFormatter.formatRegistrationStatus(metaGlassesRegState, metaGlassesLastError)
+                        Toast.makeText(this@SettingsActivity, "Meta Glasses: ${regError.description}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            launch {
+                runCatching {
+                    combine(Wearables.registrationState, Wearables.devices) { state, deviceIds ->
+                        val summaries = deviceIds.map { id ->
+                            MetaGlassesUiFormatter.fromSdkDevice(id, Wearables.devicesMetadata[id]?.value)
+                        }.sortedBy { it.name.lowercase() }
+                        state to summaries
+                    }.collect { (state, summaries) ->
+                        metaGlassesRegState = state
+                        if (state == RegistrationState.REGISTERED) {
+                            metaGlassesLastError = null
+                        }
+                        metaGlassesStatusText.text = MetaGlassesUiFormatter.formatRegistrationStatus(state, metaGlassesLastError)
+                        metaGlassesDevicesText.text = MetaGlassesUiFormatter.formatDevicesSummary(state, summaries)
+                        metaGlassesRegisterButton.text = MetaGlassesUiFormatter.primaryActionLabel(state)
+                        metaGlassesRegisterButton.isEnabled = MetaGlassesUiFormatter.isPrimaryActionEnabled(state)
+
+                        if (state == RegistrationState.REGISTERED) {
+                            val permGranted = runCatching {
+                                Wearables.checkPermissionStatus(Permission.CAMERA).getOrNull() is PermissionStatus.Granted
+                            }.getOrDefault(false)
+                            metaGlassesCameraPermButton.visibility = if (permGranted) View.GONE else View.VISIBLE
+                        } else {
+                            metaGlassesCameraPermButton.visibility = View.GONE
+                        }
+                    }
+                }.onFailure { err ->
+                    metaGlassesStatusText.text = MetaGlassesUiFormatter.formatRegistrationStatus(
+                        RegistrationState.UNAVAILABLE,
+                        err.message
+                    )
+                }
+            }
         }
     }
 

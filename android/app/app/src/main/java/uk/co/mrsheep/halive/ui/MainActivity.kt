@@ -262,6 +262,25 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    // Activity Result Launcher for Meta Glasses camera permission via Meta AI app
+    private val glassesCameraPermissionLauncher = registerForActivityResult(
+        com.meta.wearable.dat.core.Wearables.RequestPermissionContract()
+    ) { result ->
+        val status = result.getOrNull()
+        val msg = when (status) {
+            is com.meta.wearable.dat.core.types.PermissionStatus.Granted ->
+                "Meta Glasses camera permission granted"
+            is com.meta.wearable.dat.core.types.PermissionStatus.Denied ->
+                "Meta Glasses camera permission denied"
+            else ->
+                "Meta Glasses permission error: ${result.errorOrNull()?.description ?: "unknown"}"
+        }
+        Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        if (::tabSettingsContainer.isInitialized && tabSettingsContainer.visibility == View.VISIBLE) {
+            renderSettingsTab()
+        }
+    }
+
     // Activity Result Launcher for camera permission
     private val requestCameraPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -534,8 +553,12 @@ class MainActivity : AppCompatActivity() {
     private fun handleMetaWearablesCallbackIntent(intent: Intent?) {
         if (intent?.action != Intent.ACTION_VIEW || intent.data?.scheme != "pax") return
         runCatching {
+            uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge.ensureInitialized(this)
             com.meta.wearable.dat.core.Wearables.handleIntent(intent) { request ->
                 Log.d("MainActivity", "Handled Meta Wearables registration callback: $request")
+            }
+            if (::tabSettingsContainer.isInitialized && tabSettingsContainer.visibility == View.VISIBLE) {
+                renderSettingsTab()
             }
         }.onFailure { e ->
             Log.w("MainActivity", "Meta Wearables callback handling failed: ${e.message}")
@@ -1354,6 +1377,13 @@ class MainActivity : AppCompatActivity() {
                         focusPaste = focusPaste
                     )
                 )
+            },
+            onRequestGlassesCameraPermission = {
+                runCatching {
+                    glassesCameraPermissionLauncher.launch(com.meta.wearable.dat.core.types.Permission.CAMERA)
+                }.onFailure { err ->
+                    Toast.makeText(this, "Meta Glasses permission error: ${err.message}", Toast.LENGTH_LONG).show()
+                }
             }
         )
     }

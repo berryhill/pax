@@ -21,6 +21,8 @@ import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.meta.wearable.dat.core.session.DeviceSessionState
+import com.meta.wearable.dat.core.types.RegistrationState
+import uk.co.mrsheep.halive.ui.settings.MetaGlassesUiFormatter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
@@ -115,6 +117,13 @@ class MetaWearablesSdkCameraBridge(
         withContext(Dispatchers.IO) {
             if (!ensureInitialized(context)) {
                 throw IllegalStateException("Meta Wearables SDK failed to initialize")
+            }
+
+            val regState = Wearables.registrationState.value
+            if (regState != RegistrationState.REGISTERED) {
+                throw IllegalStateException(
+                    "Meta glasses device is unregistered (state=$regState). Open Pax Settings and tap 'Register Meta Glasses'."
+                )
             }
 
             val sessionResult = Wearables.createSession(AutoDeviceSelector())
@@ -335,10 +344,15 @@ class MetaGlassesCameraProvider(
                 )
             }
         } catch (e: Exception) {
+            val recovery = if (MetaGlassesUiFormatter.isUnregisteredErrorMessage(e.message)) {
+                "No photo was taken. Your Meta glasses are not registered yet. Open Pax Settings and tap 'Register Meta Glasses' to link them in the Meta AI app, then try again."
+            } else {
+                "No photo was taken. Check your Meta glasses connection and try again."
+            }
             GlassesCaptureResult.Failure(
                 code = GlassesCaptureErrorCode.CAPTURE_FAILED,
                 message = "Glasses capture failed: ${e.message ?: "unknown error"}",
-                recoveryInstruction = "No photo was taken. Check your Meta glasses connection and try again."
+                recoveryInstruction = recovery
             )
         }
     }
