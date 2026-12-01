@@ -1112,6 +1112,27 @@ class JobManager:
         if rec is not None:
             rec.delivered = True
 
+    def refresh_adapters(self, adapters: dict[str, AgentAdapter]) -> None:
+        """Hot-swap adapter instances without disturbing running jobs.
+
+        Preserves existing `_session_lock` instances for matching adapter names so
+        in-flight serialized jobs keep accurate `is_busy` and overflow behavior.
+        """
+        updated: dict[str, AgentAdapter] = {}
+        for name, new_adapter in adapters.items():
+            old_adapter = self._adapters.get(name)
+            if old_adapter is not None:
+                old_lock = getattr(old_adapter, "_session_lock", None)
+                new_lock = getattr(new_adapter, "_session_lock", None)
+                if old_lock is not None and new_lock is not None:
+                    setattr(new_adapter, "_session_lock", old_lock)
+            updated[name] = new_adapter
+        self._adapters = updated
+
+    def set_max_history(self, max_history: int) -> None:
+        self._max_history = max(1, int(max_history))
+        self._trim_history()
+
     def active_job_count(self) -> int:
         return sum(1 for j in self._jobs.values() if j.status == "running")
 

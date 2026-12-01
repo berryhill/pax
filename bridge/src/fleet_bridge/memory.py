@@ -144,6 +144,9 @@ class Memory:
         self.budget = max(1, min(16384, default_budget))
         self.sweep()
 
+    def set_memory_chars(self, memory_chars: int) -> None:
+        self.budget = max(1, min(16384, int(memory_chars)))
+
     def sweep(self) -> None:
         now = time.time()
         with self.db:
