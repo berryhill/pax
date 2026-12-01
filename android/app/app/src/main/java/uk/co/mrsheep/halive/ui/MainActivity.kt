@@ -81,6 +81,9 @@ import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 import uk.co.mrsheep.halive.ui.camera.CameraPipFormatter
 import uk.co.mrsheep.halive.ui.components.PaxOrbView
 import uk.co.mrsheep.halive.ui.components.TalkDockStateReducer
+import uk.co.mrsheep.halive.ui.fleet.FleetTabRenderer
+import uk.co.mrsheep.halive.ui.fleet.FleetUiFormatter
+import uk.co.mrsheep.halive.ui.fleet.JobDetailBottomSheet
 import uk.co.mrsheep.halive.ui.history.HistoryFilter
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
 import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
@@ -139,7 +142,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wakeStatusBadge: TextView
     private lateinit var bargeInButton: MaterialButton
     private lateinit var archiveTranscriptButton: MaterialButton
+    private lateinit var homeJobsStripCard: MaterialCardView
+    private lateinit var homeJobsStripTitle: TextView
+    private lateinit var homeJobsInspectLink: TextView
     private lateinit var paxBottomNav: BottomNavigationView
+    private var latestBridgeJobs: List<uk.co.mrsheep.halive.services.bridge.BridgeJob> = emptyList()
+    private val fleetTabRenderer: FleetTabRenderer by lazy {
+        FleetTabRenderer(
+            context = this,
+            scope = lifecycleScope,
+            fragmentManager = supportFragmentManager,
+            onJobsLoaded = { jobs -> updateHomeJobsStripAndBadge(jobs) },
+            onSendToVoice = { msg ->
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(msg)
+                } else {
+                    Toast.makeText(this, "Start a call to send message to Pax", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onOpenSettings = {
+                val intent = Intent(this, SettingsActivity::class.java)
+                intent.putExtra("isChatActive", viewModel.isSessionActive())
+                startActivity(intent)
+            }
+        )
+    }
     private lateinit var tabHistoryContainer: LinearLayout
     private lateinit var tabFleetContainer: View
     private lateinit var fleetTabContent: LinearLayout
@@ -285,7 +313,21 @@ class MainActivity : AppCompatActivity() {
         wakeStatusBadge = findViewById(R.id.wakeStatusBadge)
         bargeInButton = findViewById(R.id.bargeInButton)
         archiveTranscriptButton = findViewById(R.id.archiveTranscriptButton)
+        homeJobsStripCard = findViewById(R.id.homeJobsStripCard)
+        homeJobsStripTitle = findViewById(R.id.homeJobsStripTitle)
+        homeJobsInspectLink = findViewById(R.id.homeJobsInspectLink)
         paxBottomNav = findViewById(R.id.paxBottomNav)
+        homeJobsStripCard.setOnClickListener {
+            val topJob = latestBridgeJobs.firstOrNull()
+            if (topJob != null) {
+                JobDetailBottomSheet.newInstance(topJob.jobId).show(supportFragmentManager, "JobDetailBottomSheet")
+            } else {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+            }
+        }
+        homeJobsInspectLink.setOnClickListener {
+            paxBottomNav.selectedItemId = R.id.nav_fleet
+        }
         tabHistoryContainer = findViewById(R.id.tabHistoryContainer)
         tabFleetContainer = findViewById(R.id.tabFleetContainer)
         fleetTabContent = findViewById(R.id.fleetTabContent)
@@ -327,6 +369,12 @@ class MainActivity : AppCompatActivity() {
         // Observe flows and update UI - only when activity is in STARTED state
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    while (isActive) {
+                        refreshFleetJobsStripFromBridge()
+                        delay(8000L)
+                    }
+                }
                 // Observe video start enabled state
                 launch {
                     viewModel.videoStartEnabled.collect { enabled ->
@@ -1185,33 +1233,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun renderFleetTab() {
-        fleetTabContent.removeAllViews()
+        fleetTabRenderer.render(fleetTabContent)
+    }
+
+    private fun updateHomeJobsStripAndBadge(jobs: List<uk.co.mrsheep.halive.services.bridge.BridgeJob>) {
+        latestBridgeJobs = jobs
+        val activeCount = FleetUiFormatter.countActiveJobs(jobs)
+        val stripText = FleetUiFormatter.formatHomeJobsStrip(jobs)
+        if (stripText != null) {
+            homeJobsStripTitle.text = stripText
+            homeJobsStripCard.visibility = View.VISIBLE
+        } else {
+            homeJobsStripCard.visibility = View.GONE
+        }
+        if (activeCount > 0) {
+            val badge = paxBottomNav.getOrCreateBadge(R.id.nav_fleet)
+            badge.isVisible = true
+            badge.number = activeCount
+        } else {
+            paxBottomNav.removeBadge(R.id.nav_fleet)
+        }
+        (application as HAGeminiApp).uiCommandBus.updateState {
+            it.copy(activeJobsCount = activeCount)
+        }
+    }
+
+    private fun refreshFleetJobsStripFromBridge() {
         val app = application as HAGeminiApp
-        fleetTabContent.addView(TextView(this).apply {
-            text = "Fleet Bridge"
-            textSize = 18f
-            setPadding(4, 4, 4, 12)
-        })
-        fleetTabContent.addView(TextView(this).apply {
-            text = "Endpoint: ${app.fleetBaseUrl ?: "Not configured"}\nIncognito: ${if (FleetConfig.incognito(this@MainActivity)) "On" else "Off"}"
-            setPadding(4, 4, 4, 16)
-        })
-        fleetTabContent.addView(MaterialButton(this).apply {
-            text = "Open Debug & Tool Logs"
-            isAllCaps = false
-            setOnClickListener {
-                DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
-            }
-        })
-        fleetTabContent.addView(MaterialButton(this).apply {
-            text = "Configure Bridge & Voice Memory"
-            isAllCaps = false
-            setOnClickListener {
-                val intent = Intent(this@MainActivity, SettingsActivity::class.java)
-                intent.putExtra("isChatActive", viewModel.isSessionActive())
-                startActivity(intent)
-            }
-        })
+        if ((FleetConfig.getBaseUrl(this) ?: app.fleetBaseUrl).isNullOrBlank()) return
+        lifecycleScope.launch {
+            uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                .listJobs()
+                .onSuccess { jobs -> updateHomeJobsStripAndBadge(jobs) }
+        }
     }
 
     private fun renderProfilesTab() {
@@ -1398,6 +1452,11 @@ class MainActivity : AppCompatActivity() {
                     PaxSheet.MEMORY -> {
                         MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
                     }
+                    PaxSheet.JOB_DETAIL -> {
+                        if (!command.targetId.isNullOrBlank()) {
+                            JobDetailBottomSheet.newInstance(command.targetId).show(supportFragmentManager, "JobDetailBottomSheet")
+                        }
+                    }
                     PaxSheet.TRANSCRIPT_READER -> {
                         if (!command.targetId.isNullOrBlank()) {
                             showTranscriptDialog(command.targetId)
@@ -1509,7 +1568,7 @@ class MainActivity : AppCompatActivity() {
             }
             is UiCommand.InspectFleetJob -> {
                 paxBottomNav.selectedItemId = R.id.nav_fleet
-                Toast.makeText(this, "Inspecting fleet job ${command.jobId}", Toast.LENGTH_SHORT).show()
+                JobDetailBottomSheet.newInstance(command.jobId).show(supportFragmentManager, "JobDetailBottomSheet")
             }
             is UiCommand.OpenFleetRoom -> {
                 paxBottomNav.selectedItemId = R.id.nav_fleet

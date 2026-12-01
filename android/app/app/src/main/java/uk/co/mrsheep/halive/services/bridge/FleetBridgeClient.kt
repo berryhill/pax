@@ -445,6 +445,25 @@ class FleetBridgeClient(
         }
     }
 
+    suspend fun sendRoomTurn(
+        roomId: String,
+        text: String,
+        addressee: String? = null,
+        sessionId: String? = null
+    ): Result<Boolean> = runCatching {
+        val payload = buildJsonObject {
+            put("text", text)
+            if (!addressee.isNullOrBlank()) put("addressee", addressee)
+        }.toString()
+        executeJson(
+            pathSegments = listOf("api", "v1", "rooms", roomId, "turns"),
+            queryParams = mapOf("session_id" to sessionId),
+            method = "POST",
+            jsonBody = payload
+        )
+        true
+    }
+
     suspend fun interruptRoom(roomId: String, sessionId: String? = null): Result<Boolean> = runCatching {
         executeJson(
             pathSegments = listOf("api", "v1", "rooms", roomId, "interrupt"),

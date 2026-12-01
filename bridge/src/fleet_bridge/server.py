@@ -975,6 +975,38 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    @app.post("/api/v1/rooms/{room_id}/turns")
+    async def api_post_room_turn(
+        request: Request,
+        room_id: str,
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        body = await request.json()
+        text = str(body.get("text") or "").strip()
+        if not text:
+            raise HTTPException(status_code=422, detail="text is required")
+        addressee = body.get("addressee")
+        pool_rooms = room_manager(session_id or "rest", private)
+        try:
+            data = pool_rooms.post_turn(
+                room_id,
+                speaker="user",
+                text=text,
+                addressee=addressee,
+                request_reply=True,
+                owner_session_id=session_id,
+                private=private,
+            )
+            return JSONResponse(data)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.post("/api/v1/rooms/{room_id}/interrupt")
     async def api_room_interrupt(
         request: Request,
@@ -995,6 +1027,14 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.get("/api/v1/agents")
+    async def api_list_agents(request: Request, session_id: str | None = None) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        pool_jobs, _, _ = manager(session_id or "rest", private)
+        agents_list = pool_jobs.list_agents()
+        return JSONResponse({"agents": agents_list, "count": len(agents_list)})
 
     @app.get("/api/v1/sessions")
     @app.get("/api/v1/jobs")
@@ -1030,7 +1070,39 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             }
         )
 
+    @app.post("/api/v1/jobs")
+    async def api_dispatch_job(
+        request: Request,
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        body = await request.json()
+        agent = str(body.get("agent") or "hermes").strip()
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            raise HTTPException(status_code=422, detail="prompt is required")
+        req_skills = body.get("skills")
+        skills_list = [str(s) for s in req_skills] if isinstance(req_skills, list) else None
+        workdir = str(body.get("workdir")).strip() if body.get("workdir") else None
+        pool_jobs, _, _ = manager(session_id or "rest", private)
+        try:
+            rec = pool_jobs.dispatch(
+                agent,
+                prompt,
+                skills=skills_list,
+                workdir=workdir,
+                origin_voice_session=session_id,
+            )
+            job_dict = rec.to_status_dict(include_output=True)
+            return JSONResponse({"job": job_dict, "session": job_dict}, status_code=202)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except (RuntimeError, ValueError) as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
     @app.get("/api/v1/sessions/{ref}")
+    @app.get("/api/v1/jobs/{ref}")
     async def api_get_session(
         request: Request,
         ref: str,
@@ -1042,7 +1114,13 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         res = pool_jobs.check_status(session=ref)
         if not res.get("found"):
             raise HTTPException(status_code=404, detail=f"Session '{ref}' not found")
-        return JSONResponse({"session": res["job"], "active_sessions": res.get("active_sessions", [])})
+        return JSONResponse(
+            {
+                "session": res["job"],
+                "job": res["job"],
+                "active_sessions": res.get("active_sessions", []),
+            }
+        )
 
     @app.post("/api/v1/sessions/{ref}/cancel")
     @app.post("/api/v1/jobs/{ref}/cancel")
