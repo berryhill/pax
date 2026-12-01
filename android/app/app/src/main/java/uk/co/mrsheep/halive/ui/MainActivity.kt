@@ -254,10 +254,10 @@ class MainActivity : AppCompatActivity() {
             val bridgeName = data?.getStringExtra(QrScannerActivity.RESULT_BRIDGE_NAME).orEmpty()
             val runtimes = data?.getStringArrayListExtra(QrScannerActivity.RESULT_RUNTIMES)
                 ?: ArrayList(FleetConfig.DEFAULT_RUNTIMES)
-            val label = bridgeName.ifBlank { "Machine" }
+            val activated = data?.getBooleanExtra(QrScannerActivity.RESULT_ACTIVATED, true) ?: true
             Toast.makeText(
                 this,
-                "Added $label (${PairingUiFormatter.formatRuntimes(runtimes)})",
+                PairingUiFormatter.formatAddedMachineToast(bridgeName, runtimes, activated),
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -493,6 +493,9 @@ class MainActivity : AppCompatActivity() {
                         if (isNowActive && !wasActive && viewModel.videoStartEnabled.value) {
                             // Just transitioned to ChatActive with video enabled
                             autoStartPreSelectedVideo()
+                        }
+                        if (isNowActive != wasActive && tabSettingsContainer.visibility == View.VISIBLE) {
+                            renderSettingsTab()
                         }
                         wasActive = isNowActive
                     }
@@ -1328,12 +1331,13 @@ class MainActivity : AppCompatActivity() {
             onRefreshQuickMessages = { populateQuickMessageChips() },
             onShowCrashLogs = { showCrashLogsQuickDialog() },
             onAddMachine = { focusPaste ->
+                val setActive = PairingUiFormatter.shouldSetPairedMachineActive(viewModel.isSessionActive())
                 addMachineQrLauncher.launch(
                     QrScannerActivity.createIntent(
                         context = this,
                         title = "Add Machine — Scan QR Code",
                         subtitle = "Run 'pax-bridge pair' on your workstation and scan the QR code. Your existing Gemini API key is reused automatically.",
-                        setActive = true,
+                        setActive = setActive,
                         focusPaste = focusPaste
                     )
                 )

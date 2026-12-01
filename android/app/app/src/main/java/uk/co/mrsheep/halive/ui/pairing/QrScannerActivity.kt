@@ -59,6 +59,7 @@ class QrScannerActivity : AppCompatActivity() {
         const val RESULT_RUNTIMES = "result_runtimes"
         const val RESULT_PROFILES = "result_profiles"
         const val RESULT_BOOTSTRAP_KEY_SAVED = "result_bootstrap_key_saved"
+        const val RESULT_ACTIVATED = "result_activated"
 
         fun createIntent(
             context: Context,
@@ -303,6 +304,7 @@ class QrScannerActivity : AppCompatActivity() {
                         ArrayList(result.bridge.discoveredProfiles)
                     )
                     putExtra(RESULT_BOOTSTRAP_KEY_SAVED, result.bootstrapGeminiKeySaved)
+                    putExtra(RESULT_ACTIVATED, setActiveOnPair)
                 }
                 setResult(RESULT_OK, data)
                 finish()

@@ -199,6 +199,29 @@ class QrScannerAndPairedMachinesUiTest {
         assertTrue(malformed.contains("pax://pair"))
     }
 
+    @Test
+    fun shouldSetPairedMachineActive_activatesWhenIdleAndStaysStandbyDuringCall() {
+        assertTrue(PairingUiFormatter.shouldSetPairedMachineActive(isCallActive = false))
+        assertFalse(PairingUiFormatter.shouldSetPairedMachineActive(isCallActive = true))
+    }
+
+    @Test
+    fun formatAddedMachineToast_reflectsImmediateVsDeferredActivation() {
+        val immediate = PairingUiFormatter.formatAddedMachineToast(
+            bridgeName = "Workstation B",
+            runtimes = listOf("agy", "hermes"),
+            activatedImmediately = true
+        )
+        assertEquals("Added Workstation B (AGY, Hermes)", immediate)
+
+        val standby = PairingUiFormatter.formatAddedMachineToast(
+            bridgeName = "Workstation B",
+            runtimes = listOf("agy"),
+            activatedImmediately = false
+        )
+        assertEquals("Added Workstation B (AGY) — tap Switch after call to activate", standby)
+    }
+
     // ---- FleetConfig.renamePairedBridge tests ----
 
     @Test
