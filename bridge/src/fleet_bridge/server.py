@@ -15,9 +15,13 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .adapters import build_default_registry, discover_remote_hermes_profiles
+from .adapters import (
+    build_default_registry,
+    discover_remote_hermes_profiles,
+    list_local_agy_conversations,
+)
 from .config import BridgeConfig, resolve_default_data_dir
-from .jobs import JobManager
+from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
 from .memory import Memory
 from .rooms import RoomManager
@@ -53,21 +57,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dispatch_task",
         "description": (
-            "Asynchronously dispatch a task directly to the exact agent requested by the user "
-            "(e.g. 'agy', 'agy_workstation', 'hermes', 'remote_hermes', 'hermes_worker', 'hermes_doer'). "
-            "Returns immediately while the agent executes in the background; an automatic fleet "
-            "update arrives when finished."
+            "Asynchronously start or resume a tracked background session on the exact agent requested "
+            "by the user (e.g. 'agy', 'agy_workstation', 'hermes', 'remote_hermes', 'hermes_worker', 'hermes_doer'). "
+            "Returns a short handle (e.g. 'S4') plus all currently active sessions; an automatic fleet "
+            "update arrives when finished. Pass session='S4' to resume a prior session, or worktree=true "
+            "for coding/editing tasks on agy to run in an isolated git worktree."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
                 "agent": {
                     "type": "string",
-                    "description": "Exact target agent name matching what the user asked for.",
+                    "description": "Exact target agent name matching what the user asked for (optional when resuming via session).",
                 },
                 "prompt": {
                     "type": "string",
                     "description": "Direct, self-contained instructions for the agent (include repo, issue number, and host when relevant).",
+                },
+                "session": {
+                    "type": "string",
+                    "description": "Optional short session handle (e.g. 'S4') or job_id to resume/continue an existing session.",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short human-readable title for organizing this session.",
+                },
+                "worktree": {
+                    "type": "boolean",
+                    "description": "Set true for coding/editing tasks on local agy to create an isolated git worktree + branch automatically.",
+                },
+                "allow_concurrent": {
+                    "type": "boolean",
+                    "description": "Set true for read-only agy checks when another agy session is already running in the same directory.",
                 },
                 "skills": {
                     "type": "array",
@@ -76,14 +97,53 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Optional project/repo directory name or path (e.g. 'pax' or '~/code/pax') to run the agent in.",
+                    "description": "Optional project/repo directory name or path (e.g. 'voicerr' or '~/code/voicerr') to run the agent in.",
                 },
                 "conversation_id": {
                     "type": "string",
                     "description": "Optional Antigravity conversation ID to resume an earlier agy task.",
                 },
             },
-            "required": ["agent", "prompt"],
+            "required": ["prompt"],
+        },
+    },
+    {
+        "name": "list_sessions",
+        "description": (
+            "List and search tracked agent sessions across conversations (running, undelivered, completed, "
+            "failed, cancelled, or interrupted) with short handles (S1, S2...), titles, branches, and resumable "
+            "conversation IDs. Use whenever the user asks what sessions exist, what was opened earlier, or which "
+            "session to resume or cancel."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "status": {
+                    "type": "string",
+                    "enum": ["all", "running", "undelivered", "completed", "failed", "cancelled", "interrupted"],
+                    "description": "Optional status filter (default 'all').",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional agent filter (e.g. 'agy', 'hermes', 'remote_hermes').",
+                },
+                "workdir": {
+                    "type": "string",
+                    "description": "Optional repo/workdir substring filter (e.g. 'voicerr').",
+                },
+                "query": {
+                    "type": "string",
+                    "description": "Optional keyword or issue/handle search (e.g. 'epic', 'issue-14', 'S4').",
+                },
+                "include_local_agy": {
+                    "type": "boolean",
+                    "description": "If true, also list saved local Antigravity CLI conversations on this machine.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Optional max sessions to return (1-30, default 12).",
+                },
+            },
         },
     },
     {
@@ -116,30 +176,51 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "check_status",
         "description": (
-            "Check status of a background job ONLY when the user explicitly asks for status."
+            "Check authoritative live status of background sessions. Do not poll on a timer unprompted, "
+            "but ALWAYS call check_status or list_sessions before claiming an agent is idle, before "
+            "reporting what is currently running, or before cancelling when multiple sessions exist."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "session": {
+                    "type": "string",
+                    "description": "Optional short session handle (e.g. 'S4') or conversation ID.",
+                },
                 "job_id": {
                     "type": "string",
-                    "description": "Optional internal job_id. Omit to check all active/recent jobs.",
-                }
+                    "description": "Optional internal job_id. Omit both to check all running, undelivered, and recent sessions.",
+                },
             },
         },
     },
     {
         "name": "cancel_task",
-        "description": "Cancel a currently running background fleet job by its job_id.",
+        "description": (
+            "Cancel one or more running background sessions safely by short handle (e.g. session='S4'), "
+            "job_id, agent, or all=true. Refuses to guess if multiple sessions match and always returns "
+            "which session was cancelled plus which sessions are still running."
+        ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "session": {
+                    "type": "string",
+                    "description": "Short session handle (e.g. 'S4') to cancel.",
+                },
                 "job_id": {
                     "type": "string",
-                    "description": "The internal job_id to cancel.",
-                }
+                    "description": "Optional internal job_id to cancel.",
+                },
+                "agent": {
+                    "type": "string",
+                    "description": "Optional agent name (cancels if exactly one session is running for that agent; otherwise lists matches).",
+                },
+                "all": {
+                    "type": "boolean",
+                    "description": "Set true to cancel all currently running sessions.",
+                },
             },
-            "required": ["job_id"],
         },
     },
     {
@@ -385,11 +466,27 @@ def _load_fleet_instructions() -> str:
 def _audit_event(event_type: str, data: dict[str, Any]) -> None:
     try:
         AUDIT_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
+        safe_fields: dict[str, Any] = {}
+        for k in (
+            "active_sessions",
+            "elapsed_ms",
+            "is_error",
+            "tool",
+            "job_id",
+            "handle",
+            "agent",
+            "status",
+            "room_id",
+        ):
+            if k in data and data[k] is not None:
+                safe_fields[k] = data[k]
+        if data.get("session_id"):
+            safe_fields["session"] = str(data["session_id"])[:8]
         record = {
             "ts": round(time.time(), 3),
             "iso": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
             "event": event_type,
-            **{k: data[k] for k in ('active_sessions','elapsed_ms','is_error') if k in data},
+            **safe_fields,
         }
         if AUDIT_LOG_PATH.exists() and AUDIT_LOG_PATH.stat().st_size > 1024 * 1024:
             AUDIT_LOG_PATH.replace(AUDIT_LOG_PATH.with_suffix('.old'))
@@ -561,7 +658,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         namespace,
                         origin_sid,
                         "agent_summary",
-                        f"[Result <- {data['agent']}] {data['summary']}",
+                        f"[Result {data.get('handle', '')} <- {data['agent']}] {data['summary']}".replace("  ", " "),
                     )
                     memory.put(
                         namespace,
@@ -569,18 +666,26 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         "job",
                         json.dumps(
                             {
+                                "handle": data.get("handle"),
                                 "agent": data["agent"],
+                                "title": data.get("title"),
                                 "status": data["status"],
+                                "conversation_id": data.get("conversation_id"),
+                                "branch": data.get("branch"),
                                 "summary": data["summary"][:2000],
                             }
                         ),
                         data["job_id"],
                     )
+                delivered_count = 0
                 for target, is_incog in list(session_incognito.items()):
                     if (ephemeral and target == sid) or (not ephemeral and not is_incog):
                         target_queue = sessions.get(target)
                         if target_queue is not None:
                             await target_queue.put(message)
+                            delivered_count += 1
+                if delivered_count > 0 and not ephemeral:
+                    memory.mark_sessions_delivered(namespace, [data["job_id"]])
 
             async def notify_room(message: dict[str, Any]) -> None:
                 if memory.settings(namespace)[1] != epoch:
@@ -623,8 +728,16 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 ),
                 notify,
                 cfg.max_job_history,
+                memory=memory,
+                namespace=namespace,
+                ephemeral=ephemeral,
             )
-            pool_rooms_inst = RoomManager(pool_jobs_inst, notify_room)
+            pool_rooms_inst = RoomManager(
+                pool_jobs_inst,
+                notify_room,
+                disconnect_grace_sec=cfg.room_disconnect_grace_sec,
+                idle_ttl_sec=cfg.room_idle_ttl_sec,
+            )
             pools[key] = (pool_jobs_inst, origins, pool_rooms_inst)
         pool_jobs, pool_origins, pool_rooms = pools[key]
         return pool_jobs, pool_origins, pool_rooms, epoch
@@ -883,6 +996,66 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         except PermissionError as exc:
             raise HTTPException(status_code=403, detail=str(exc)) from exc
 
+    @app.get("/api/v1/sessions")
+    @app.get("/api/v1/jobs")
+    async def api_list_sessions(
+        request: Request,
+        status: str | None = None,
+        agent: str | None = None,
+        workdir: str | None = None,
+        q: str = "",
+        limit: int = Query(20, ge=1, le=50),
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        if private and not session_id:
+            return JSONResponse({"sessions": [], "jobs": [], "active_count": 0, "undelivered_count": 0})
+        pool_jobs, _, _ = manager(session_id or "rest", private)
+        items = pool_jobs.list_sessions(
+            status=status,
+            agent=agent,
+            workdir=workdir,
+            query=q,
+            limit=limit,
+        )
+        active_count = sum(1 for item in items if item.get("status") == "running")
+        undelivered_count = sum(1 for item in items if item.get("undelivered"))
+        return JSONResponse(
+            {
+                "sessions": items,
+                "jobs": items,
+                "active_count": active_count,
+                "undelivered_count": undelivered_count,
+            }
+        )
+
+    @app.get("/api/v1/sessions/{ref}")
+    async def api_get_session(
+        request: Request,
+        ref: str,
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        pool_jobs, _, _ = manager(session_id or "rest", private)
+        res = pool_jobs.check_status(session=ref)
+        if not res.get("found"):
+            raise HTTPException(status_code=404, detail=f"Session '{ref}' not found")
+        return JSONResponse({"session": res["job"], "active_sessions": res.get("active_sessions", [])})
+
+    @app.post("/api/v1/sessions/{ref}/cancel")
+    @app.post("/api/v1/jobs/{ref}/cancel")
+    async def api_cancel_session(
+        request: Request,
+        ref: str,
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        pool_jobs, _, _ = manager(session_id or "rest", private)
+        return JSONResponse(pool_jobs.cancel(session=ref))
+
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse(
@@ -932,6 +1105,15 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             finally:
                 sessions.remove(session_id)
                 session_incognito.pop(session_id, None)
+                for _, _, pool_rooms in list(pools.values()):
+                    detached = pool_rooms.on_session_disconnected(session_id)
+                    if detached:
+                        logger.info(
+                            "Detached room(s) %s after SSE session %s closed (grace=%.0fs)",
+                            ", ".join(detached),
+                            session_id[:8],
+                            cfg.room_disconnect_grace_sec,
+                        )
 
         return StreamingResponse(
             event_stream(),
@@ -988,6 +1170,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             epoch,
             warm_sessions,
             rooms=scoped_rooms,
+            agy_bin=cfg.agy_bin,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -1010,6 +1193,7 @@ async def _handle_rpc_request(
     epoch: int = 0,
     warm_sessions: dict[tuple[str, int], tuple[str, float]] | None = None,
     rooms: RoomManager | None = None,
+    agy_bin: str = "agy",
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
@@ -1018,8 +1202,20 @@ async def _handle_rpc_request(
         default_skills_prompt = skills.build_default_startup_prompt(max_chars=2600)
         if default_skills_prompt:
             instructions += "\n\n" + default_skills_prompt
-        if not private and (brief := memory.briefing(namespace)):
-            instructions += "\n\n" + brief
+        if not private:
+            live_rooms = rooms.list_rooms(owner_session_id=session_id, private=private) if rooms else []
+            session_board, undelivered_ids = memory.session_board_briefing(
+                namespace,
+                live_running=jobs.active_sessions_snapshot(),
+                active_rooms=live_rooms,
+                max_chars=2400,
+            )
+            if session_board:
+                instructions += "\n\n" + session_board
+            if undelivered_ids:
+                memory.mark_sessions_delivered(namespace, undelivered_ids)
+            if brief := memory.briefing(namespace):
+                instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
         return {
             "jsonrpc": "2.0",
@@ -1146,7 +1342,14 @@ async def _handle_rpc_request(
             effective_agent: str | None = None
             effective_session_key: str | None = None
             if tool_name == "dispatch_task" and not private and original.strip():
-                requested_agent = str(arguments.get("agent") or "hermes")
+                requested_agent = str(arguments.get("agent") or "").strip()
+                if not requested_agent and arguments.get("session"):
+                    live_prev, db_prev = jobs.resolve_session_ref(str(arguments["session"]))
+                    if live_prev is not None:
+                        requested_agent = live_prev.agent
+                    elif db_prev is not None:
+                        requested_agent = str(db_prev.get("agent") or "")
+                requested_agent = requested_agent or "hermes"
                 try:
                     effective_agent, effective_session_key = jobs.resolve_effective_session(requested_agent)
                 except KeyError:
@@ -1163,7 +1366,7 @@ async def _handle_rpc_request(
                     brief = memory.briefing(namespace)
                 if brief:
                     arguments = {**arguments, "prompt": original + "\n\n" + brief}
-            result_obj, is_error = _execute_tool_call(
+            result_obj, is_error = await _execute_tool_call(
                 tool_name,
                 arguments,
                 jobs,
@@ -1171,41 +1374,46 @@ async def _handle_rpc_request(
                 rooms=rooms,
                 session_id=session_id,
                 private=private,
+                agy_bin=agy_bin,
             )
             if tool_name == "dispatch_task" and not is_error and not private:
                 origins[result_obj["job_id"]] = session_id
+                handle_tag = f" {result_obj['handle']}" if result_obj.get("handle") else ""
                 memory.put(
                     namespace,
                     session_id,
                     "dispatch_prompt",
-                    f"[Dispatch -> {result_obj['agent']}] {original}",
+                    f"[Dispatch{handle_tag} -> {result_obj['agent']}] {original}",
                 )
                 if effective_agent == "hermes" and effective_session_key is not None:
                     warm_sessions[(namespace, epoch)] = (effective_session_key, time.time())
             if tool_name == "check_status" and not private:
                 jid = arguments.get("job_id")
+                sess_ref = arguments.get("session")
+                lookup_id = jid or sess_ref
                 durable = memory.rows(namespace, kind="job", identifier=jid, limit=8)
-                if jid and durable and not result_obj.get("found"):
-                    result_obj = {"found": True, "job": {"job_id": jid, "summary": durable[0]["content"]}}
-                elif not jid:
+                if lookup_id and durable and not result_obj.get("found"):
+                    result_obj = {"found": True, "job": {"job_id": lookup_id, "summary": durable[0]["content"]}}
+                elif not lookup_id:
                     result_obj["stored"] = durable
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
-            "TOOL CALL -> err=%s in %.1fms",
+            "TOOL CALL %s -> err=%s in %.1fms",
+            tool_name,
             is_error,
             elapsed_ms,
         )
-        _audit_event(
-            "tool_call",
-            {
-                "session_id": session_id,
-                "tool": tool_name,
-                "arguments": arguments,
-                "is_error": is_error,
-                "elapsed_ms": elapsed_ms,
-                "result": result_obj,
-            },
-        )
+        audit_payload: dict[str, Any] = {
+            "session_id": session_id,
+            "tool": tool_name,
+            "is_error": is_error,
+            "elapsed_ms": elapsed_ms,
+        }
+        if isinstance(result_obj, dict):
+            for k in ("job_id", "handle", "agent", "status", "room_id"):
+                if result_obj.get(k) is not None:
+                    audit_payload[k] = result_obj[k]
+        _audit_event("tool_call", audit_payload)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1230,7 +1438,7 @@ async def _handle_rpc_request(
     }
 
 
-def _execute_tool_call(
+async def _execute_tool_call(
     tool_name: str,
     arguments: dict[str, Any],
     jobs: JobManager,
@@ -1238,10 +1446,48 @@ def _execute_tool_call(
     rooms: RoomManager | None = None,
     session_id: str = "",
     private: bool = False,
+    agy_bin: str = "agy",
 ) -> tuple[dict[str, Any], bool]:
     try:
         if tool_name == "list_agents":
             return {"agents": jobs.list_agents()}, False
+
+        if tool_name == "list_sessions":
+            status = arguments.get("status")
+            agent = arguments.get("agent")
+            workdir = arguments.get("workdir")
+            query = str(arguments.get("query") or "")
+            raw_limit = arguments.get("limit")
+            try:
+                limit = int(raw_limit) if raw_limit is not None else 12
+            except (TypeError, ValueError):
+                limit = 12
+            include_local_agy = bool(arguments.get("include_local_agy", False))
+            sessions_list = jobs.list_sessions(
+                status=str(status) if status else None,
+                agent=str(agent) if agent else None,
+                workdir=str(workdir) if workdir else None,
+                query=query,
+                limit=limit,
+            )
+            payload: dict[str, Any] = {
+                "sessions": sessions_list,
+                "active_sessions": jobs.active_sessions_snapshot(),
+                "count": len(sessions_list),
+            }
+            if rooms is not None:
+                active_rooms = [
+                    r
+                    for r in rooms.list_rooms(owner_session_id=session_id, private=private)
+                    if r.get("status") != "ended"
+                ]
+                if active_rooms:
+                    payload["active_rooms"] = active_rooms
+            if include_local_agy and not private:
+                payload["local_agy_conversations"] = await list_local_agy_conversations(
+                    agy_bin=agy_bin, limit=min(15, max(5, limit))
+                )
+            return payload, False
 
         if tool_name == "manage_skills":
             action = str(arguments.get("action") or "search").strip().lower()
@@ -1259,46 +1505,102 @@ def _execute_tool_call(
             return {"error": f"Unknown manage_skills action '{action}'. Use search, load, or list."}, True
 
         if tool_name == "dispatch_task":
-            agent = str(arguments.get("agent") or "hermes")
+            raw_agent = arguments.get("agent")
+            agent = str(raw_agent).strip() if raw_agent else None
             prompt = str(arguments.get("prompt") or "").strip()
             raw_skills = arguments.get("skills")
             skill_list = [str(s) for s in raw_skills] if isinstance(raw_skills, list) else None
             workdir = arguments.get("workdir")
             conversation_id = arguments.get("conversation_id")
+            session_ref = arguments.get("session")
+            title = arguments.get("title")
+            worktree = bool(arguments.get("worktree", False))
+            allow_concurrent = bool(arguments.get("allow_concurrent", False))
             if not prompt:
                 return {"error": "prompt is required"}, True
-            rec = jobs.dispatch(
-                agent,
-                prompt,
-                skills=skill_list,
-                workdir=str(workdir) if workdir else None,
-                conversation_id=str(conversation_id) if conversation_id else None,
-            )
+            try:
+                rec = await jobs.dispatch_async(
+                    agent,
+                    prompt,
+                    skills=skill_list,
+                    workdir=str(workdir) if workdir else None,
+                    conversation_id=str(conversation_id) if conversation_id else None,
+                    session_ref=str(session_ref) if session_ref else None,
+                    title=str(title) if title else None,
+                    worktree=worktree,
+                    allow_concurrent=allow_concurrent,
+                    origin_voice_session=session_id or None,
+                )
+            except WorkdirConflictError as exc:
+                return {
+                    "error": str(exc),
+                    "conflict": True,
+                    "active_sessions_in_workdir": exc.active_sessions,
+                    "active_sessions": jobs.active_sessions_snapshot(),
+                }, True
             overflow_note = (
                 f" ({rec.overflowed_from} was busy, so routed in parallel to {rec.agent})"
                 if rec.overflowed_from
                 else ""
             )
-            return {
+            branch_note = f" in isolated worktree branch {rec.branch}" if rec.branch else ""
+            resumed_note = " (resumed prior session)" if (session_ref or conversation_id) else ""
+            resp_payload: dict[str, Any] = {
+                "handle": rec.handle,
                 "job_id": rec.job_id,
                 "agent": rec.agent,
+                "title": rec.title,
                 "status": "dispatched",
+                "resumed": bool(session_ref or conversation_id),
+                "active_sessions": jobs.active_sessions_snapshot(),
                 "message": (
-                    f"Task sent to {rec.agent}{overflow_note}. Briefly acknowledge to the user without "
-                    "reading the job_id aloud, keep chatting naturally, and wait for the "
-                    "automatic fleet update."
+                    f"Session {rec.handle} sent to {rec.agent}{overflow_note}{branch_note}{resumed_note}. "
+                    "Briefly acknowledge to the user without reading the raw UUID aloud, keep chatting naturally, "
+                    "and wait for the automatic fleet update."
                 ),
-            }, False
+            }
+            if rec.workdir:
+                resp_payload["workdir"] = rec.workdir
+            if rec.branch:
+                resp_payload["branch"] = rec.branch
+            if rec.conversation_id:
+                resp_payload["conversation_id"] = rec.conversation_id
+            return resp_payload, False
 
         if tool_name == "check_status":
             job_id = arguments.get("job_id")
-            return jobs.check_status(str(job_id) if job_id else None), False
+            session_ref = arguments.get("session")
+            res = jobs.check_status(
+                str(job_id) if job_id else None,
+                session=str(session_ref) if session_ref else None,
+            )
+            if rooms is not None and not job_id and not session_ref:
+                active_rooms = [
+                    r
+                    for r in rooms.list_rooms(owner_session_id=session_id, private=private)
+                    if r.get("status") != "ended"
+                ]
+                if active_rooms:
+                    res["active_rooms"] = active_rooms
+            return res, False
 
         if tool_name == "cancel_task":
-            job_id = str(arguments.get("job_id") or "").strip()
-            if not job_id:
-                return {"error": "job_id is required"}, True
-            return jobs.cancel(job_id), False
+            job_id = str(arguments.get("job_id") or "").strip() or None
+            session_ref = str(arguments.get("session") or "").strip() or None
+            agent = str(arguments.get("agent") or "").strip() or None
+            cancel_all = bool(arguments.get("all", False))
+            if not any((job_id, session_ref, agent, cancel_all)):
+                return {
+                    "cancelled": False,
+                    "error": "Provide session (e.g. 'S2'), job_id, agent, or all=true.",
+                    "still_running": jobs.active_sessions_snapshot(),
+                }, True
+            return jobs.cancel(
+                job_id,
+                session=session_ref,
+                agent=agent,
+                cancel_all=cancel_all,
+            ), False
 
         if tool_name == "room_manage":
             if rooms is None:

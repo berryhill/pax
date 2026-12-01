@@ -59,5 +59,10 @@ Open **Pax** on your Pixel (or run `./fill-pixel-onboarding.sh http://127.0.0.1:
 - **Fleet MCP Bridge URL** (`http://127.0.0.1:8765` for Termux, or `http://<tailscale-ip>:8765` for a remote host)
 - **Bearer Token** (`FLEET_BEARER_TOKEN` in `bridge/.env`)
 
+## Pax v3 Status (Epic #11)
+- **Implemented & Closed:** Core 5-tab UI shell, top bar, theming, and connection status ribbon ([#12](https://github.com/berryhill/pax/issues/12)); compact live talk dock, animated 3-state orb visualizer, and barge-in ([#13](https://github.com/berryhill/pax/issues/13)).
+- **Outstanding (Open Issues #14–#20):** Floating PiP & camera source picker polish ([#14](https://github.com/berryhill/pax/issues/14)), History search/filters & card-fidelity Transcript Reader ([#15](https://github.com/berryhill/pax/issues/15)), Fleet jobs/rooms UI & bridge `/api/v1/jobs` routes ([#16](https://github.com/berryhill/pax/issues/16)), embedded Profiles/Settings & Skills Inspector UI ([#17](https://github.com/berryhill/pax/issues/17)), Always-On Memory sheet & redacted/filtered Debug Logs ([#18](https://github.com/berryhill/pax/issues/18)), modular local voice UI control tools & remaining `UiCommand` handlers ([#19](https://github.com/berryhill/pax/issues/19)), and bridge `/api/v1/skills` routes plus final Pixel E2E verification ([#20](https://github.com/berryhill/pax/issues/20)).
+- See [docs/pax-v3-epic-11-status.md](docs/pax-v3-epic-11-status.md) for the full audit breakdown of what is implemented versus outstanding for each issue.
+
 ## Attribution
 The Android client in `android/` is forked from [mrsheepuk/ha-live](https://github.com/mrsheepuk/ha-live) under the MIT License (see `android/LICENSE`).

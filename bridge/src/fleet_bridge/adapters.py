@@ -25,6 +25,7 @@ from .config import (
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[str], None]
+ConversationIdCallback = Callable[[str], None]
 
 _VOICE_HERMES_PREAMBLE = (
     "[Voice request: reply concisely in 3-5 clear spoken sentences with key findings first. "
@@ -69,20 +70,28 @@ def _sanitize_conversation_id(conversation_id: str | None) -> str | None:
 
 
 def _resolve_local_workdir(requested: str | None, fallback: str | None) -> str | None:
+    real_fallback = os.path.realpath(fallback) if fallback and os.path.isdir(fallback) else None
     if requested:
         raw = str(requested).strip()
         home = os.path.realpath(os.path.expanduser("~"))
+        allowed_roots = [home]
+        if real_fallback and real_fallback not in allowed_roots:
+            allowed_roots.append(real_fallback)
         candidates = [
             os.path.expanduser(raw),
             os.path.join(home, "code", raw),
             os.path.join(home, raw),
         ]
+        if real_fallback:
+            candidates.append(os.path.join(real_fallback, raw))
         for cand in candidates:
             real = os.path.realpath(cand)
-            if (real == home or real.startswith(home + os.sep)) and os.path.isdir(real):
+            if os.path.isdir(real) and any(
+                real == root or real.startswith(root + os.sep) for root in allowed_roots
+            ):
                 return real
-    if fallback and os.path.isdir(fallback):
-        return fallback
+    if real_fallback:
+        return real_fallback
     return None
 
 
@@ -109,29 +118,87 @@ def _format_skills_context(
     return "\n\n".join(blocks)
 
 
-def _parse_agy_json_output(raw: str, rc: int, stderr: str) -> str:
+def derive_task_title(prompt: str, max_chars: int = 72) -> str:
+    """Extract a short, clean human-readable task title from a raw dispatch prompt."""
+    base = (prompt or "").split("Prior conversation context", 1)[0]
+    flat = " ".join(base.split()).strip()
+    if not flat:
+        return "Untitled session"
+    if len(flat) <= max_chars:
+        return flat
+    cut = flat[: max_chars - 3].rsplit(" ", 1)[0].rstrip(" ,;:-")
+    return f"{cut or flat[: max_chars - 3]}..."
+
+
+def _extract_agy_result_payload(
+    payload: dict,
+    *,
+    on_conversation_id: ConversationIdCallback | None = None,
+    step_responses: dict[int, list[str]] | None = None,
+) -> str:
+    conv_id = payload.get("conversation_id") or payload.get("session_id")
+    if isinstance(conv_id, str) and conv_id.strip() and on_conversation_id:
+        safe_cid = _sanitize_conversation_id(conv_id)
+        if safe_cid:
+            on_conversation_id(safe_cid)
+    if payload.get("error"):
+        raise RuntimeError(f"agy error: {str(payload['error'])[:300]}")
+
+    resp = payload.get("response")
+    resp_text = resp.strip() if isinstance(resp, str) else ""
+
+    # If stream-json captured multiple agent_response steps (e.g. an earlier
+    # intermediate "Waiting for..." turn followed by the true final answer),
+    # prefer the final non-empty response turn so callers don't mistake a
+    # finished job for still-waiting.
+    if step_responses:
+        ordered = [
+            "".join(chunks).strip()
+            for _, chunks in sorted(step_responses.items())
+            if "".join(chunks).strip()
+        ]
+        if len(ordered) >= 2:
+            last_turn = ordered[-1]
+            if len(last_turn) >= 40 or (resp_text and len(last_turn) >= len(resp_text) * 0.35):
+                return last_turn
+
+    if resp_text:
+        return resp_text
+    denied = payload.get("denied_actions") or []
+    if denied:
+        names = ", ".join(
+            str(d.get("display_name") or d.get("action") or "tool")
+            for d in denied
+            if isinstance(d, dict)
+        )
+        return (
+            f"Antigravity could not complete that automatically because a tool "
+            f"action ({names}) requires interactive approval in headless mode."
+        )
+    return "Antigravity finished without returning a text response."
+
+
+def _parse_agy_json_output(
+    raw: str,
+    rc: int,
+    stderr: str,
+    *,
+    on_conversation_id: ConversationIdCallback | None = None,
+) -> str:
     stripped = raw.strip()
     if stripped:
         try:
             payload = json.loads(stripped)
             if isinstance(payload, dict):
-                if payload.get("error"):
-                    raise RuntimeError(f"agy error: {str(payload['error'])[:300]}")
-                resp = payload.get("response")
-                if isinstance(resp, str) and resp.strip():
-                    return resp.strip()
-                denied = payload.get("denied_actions") or []
-                if denied:
-                    names = ", ".join(
-                        str(d.get("display_name") or d.get("action") or "tool")
-                        for d in denied
-                        if isinstance(d, dict)
+                if payload.get("event") == "result" and isinstance(payload.get("result"), dict):
+                    return _extract_agy_result_payload(
+                        payload["result"],
+                        on_conversation_id=on_conversation_id,
                     )
-                    return (
-                        f"Antigravity could not complete that automatically because a tool "
-                        f"action ({names}) requires interactive approval in headless mode."
-                    )
-                return "Antigravity finished without returning a text response."
+                return _extract_agy_result_payload(
+                    payload,
+                    on_conversation_id=on_conversation_id,
+                )
         except json.JSONDecodeError:
             pass
 
@@ -140,6 +207,262 @@ def _parse_agy_json_output(raw: str, rc: int, stderr: str) -> str:
         raise RuntimeError(f"agy exited with code {rc}: {detail[:300]}")
 
     return stripped
+
+
+async def _exec_agy_stream(
+    cmd: list[str],
+    *,
+    cwd: str | None = None,
+    stdin_text: str | None = None,
+    timeout_sec: int = 240,
+    on_progress: ProgressCallback | None = None,
+    on_conversation_id: ConversationIdCallback | None = None,
+) -> str:
+    """Execute `agy` with `--output-format stream-json` (falling back to plain JSON/text).
+
+    Captures `conversation_id` immediately from the `init` event, streams real step
+    progress updates, and isolates the final agent_response turn when intermediate
+    progress text was emitted earlier in the run.
+    """
+    proc = await asyncio.create_subprocess_exec(
+        *cmd,
+        cwd=cwd if cwd and os.path.isdir(cwd) else None,
+        stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+
+    assert proc.stdout is not None
+    assert proc.stderr is not None
+
+    try:
+        if stdin_text is not None and proc.stdin is not None:
+            proc.stdin.write(stdin_text.encode("utf-8"))
+            await proc.stdin.drain()
+            proc.stdin.close()
+
+        raw_lines: list[str] = []
+        stream_events_seen = False
+        final_result_payload: dict | None = None
+        step_responses: dict[int, list[str]] = {}
+        seen_conv_id: str | None = None
+        last_step_label: tuple[int, str] | None = None
+
+        def _record_conv(cid: object) -> None:
+            nonlocal seen_conv_id
+            if not isinstance(cid, str) or not cid.strip():
+                return
+            safe = _sanitize_conversation_id(cid)
+            if safe and safe != seen_conv_id:
+                seen_conv_id = safe
+                if on_conversation_id:
+                    on_conversation_id(safe)
+
+        async def _read_stream() -> None:
+            nonlocal stream_events_seen, final_result_payload, last_step_label
+            while True:
+                line_b = await proc.stdout.readline()
+                if not line_b:
+                    break
+                line = line_b.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                raw_lines.append(line)
+                try:
+                    ev = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(ev, dict):
+                    continue
+                ev_name = ev.get("event")
+                if not ev_name:
+                    _record_conv(ev.get("conversation_id") or ev.get("session_id"))
+                    continue
+                stream_events_seen = True
+                if ev_name == "init":
+                    _record_conv(ev.get("conversation_id"))
+                    if on_progress:
+                        on_progress("agy session started")
+                elif ev_name == "step_update":
+                    su = ev.get("step_update")
+                    if not isinstance(su, dict):
+                        continue
+                    _record_conv(su.get("conversation_id"))
+                    step_idx = su.get("step_index")
+                    idx = int(step_idx) if isinstance(step_idx, int) else 0
+                    step_type = str(su.get("step_type") or "").strip().lower()
+                    delta = su.get("text_delta")
+                    if step_type == "agent_response":
+                        if isinstance(delta, str) and delta:
+                            step_responses.setdefault(idx, []).append(delta)
+                        label = (idx, "composing response")
+                        if on_progress and label != last_step_label:
+                            last_step_label = label
+                            on_progress(f"step {idx}: composing response")
+                    elif step_type and step_type != "user_input":
+                        readable = step_type.replace("_", " ")
+                        label = (idx, readable)
+                        if on_progress and label != last_step_label:
+                            last_step_label = label
+                            on_progress(f"step {idx}: {readable}")
+                elif ev_name == "result":
+                    res = ev.get("result")
+                    if isinstance(res, dict):
+                        _record_conv(res.get("conversation_id"))
+                        final_result_payload = res
+
+        await asyncio.wait_for(_read_stream(), timeout=timeout_sec)
+        stderr_b = await asyncio.wait_for(proc.stderr.read(), timeout=10)
+        rc = await asyncio.wait_for(proc.wait(), timeout=10)
+        stderr_txt = stderr_b.decode("utf-8", errors="replace")
+
+        if final_result_payload is not None:
+            return _extract_agy_result_payload(
+                final_result_payload,
+                on_conversation_id=on_conversation_id,
+                step_responses=step_responses,
+            )
+
+        if stream_events_seen:
+            if rc != 0:
+                detail = (stderr_txt or "\n".join(raw_lines)).strip()
+                raise RuntimeError(f"agy exited with code {rc}: {detail[:300]}")
+            ordered = [
+                "".join(chunks).strip()
+                for _, chunks in sorted(step_responses.items())
+                if "".join(chunks).strip()
+            ]
+            if ordered:
+                return ordered[-1]
+            return "Antigravity finished without returning a text response."
+
+        return _parse_agy_json_output(
+            "\n".join(raw_lines),
+            rc,
+            stderr_txt,
+            on_conversation_id=on_conversation_id,
+        )
+    except (asyncio.CancelledError, asyncio.TimeoutError):
+        await _terminate_process_group(proc)
+        raise
+
+
+def _slugify_branch_part(text: str, max_len: int = 32) -> str:
+    cleaned = re.sub(r"[^a-z0-9]+", "-", (text or "").lower()).strip("-")
+    if not cleaned:
+        return "task"
+    return cleaned[:max_len].rstrip("-") or "task"
+
+
+async def create_git_worktree(
+    repo_dir: str,
+    handle: str,
+    title: str,
+) -> tuple[str, str]:
+    """Create an isolated git worktree under `<repo>/.worktrees/` on branch `pax/<handle>-<slug>`.
+
+    Returns (worktree_path, branch_name). Raises RuntimeError if `repo_dir` is not a git repo
+    or worktree creation fails.
+    """
+    git_bin = shutil.which("git")
+    if not git_bin:
+        raise RuntimeError("git binary not found; cannot create isolated worktree.")
+
+    rc, top_out, top_err = await _run_subprocess(
+        [git_bin, "-C", repo_dir, "rev-parse", "--show-toplevel"],
+        timeout_sec=10,
+    )
+    if rc != 0 or not top_out.strip():
+        raise RuntimeError(
+            f"Directory '{repo_dir}' is not a git repository: {(top_err or top_out).strip()[:200]}"
+        )
+    toplevel = os.path.realpath(top_out.strip())
+
+    # If repo_dir is already inside a worktree under .worktrees/, resolve the main git common dir parent
+    rc_common, common_out, _ = await _run_subprocess(
+        [git_bin, "-C", toplevel, "rev-parse", "--git-common-dir"],
+        timeout_sec=10,
+    )
+    if rc_common == 0 and common_out.strip():
+        common_dir = common_out.strip()
+        if not os.path.isabs(common_dir):
+            common_dir = os.path.normpath(os.path.join(toplevel, common_dir))
+        if os.path.basename(common_dir) == ".git":
+            toplevel = os.path.realpath(os.path.dirname(common_dir))
+
+    slug = f"{handle.lower()}-{_slugify_branch_part(title)}"
+    worktrees_root = os.path.join(toplevel, ".worktrees")
+    os.makedirs(worktrees_root, exist_ok=True)
+    wt_path = os.path.join(worktrees_root, slug)
+    branch = f"pax/{slug}"
+
+    # Ensure unique path/branch if a prior worktree with the same slug exists
+    suffix = 1
+    while os.path.exists(wt_path):
+        suffix += 1
+        wt_path = os.path.join(worktrees_root, f"{slug}-{suffix}")
+        branch = f"pax/{slug}-{suffix}"
+
+    # Ensure .worktrees/ is excluded locally even in repos without it in .gitignore
+    exclude_path = os.path.join(toplevel, ".git", "info", "exclude")
+    try:
+        if os.path.isfile(exclude_path):
+            with open(exclude_path, "r+", encoding="utf-8") as fh:
+                existing = fh.read()
+                if ".worktrees/" not in existing.splitlines():
+                    if existing and not existing.endswith("\n"):
+                        fh.write("\n")
+                    fh.write(".worktrees/\n")
+    except OSError:
+        pass
+
+    rc_add, add_out, add_err = await _run_subprocess(
+        [git_bin, "-C", toplevel, "worktree", "add", "-b", branch, wt_path, "HEAD"],
+        timeout_sec=20,
+    )
+    if rc_add != 0:
+        detail = (add_err or add_out).strip()
+        raise RuntimeError(f"Failed to create git worktree: {detail[:240]}")
+    return wt_path, branch
+
+
+async def list_local_agy_conversations(
+    agy_bin: str = "agy",
+    limit: int = 12,
+) -> list[dict]:
+    """Read local saved Antigravity CLI conversations via `agy conversations list`."""
+    resolved = shutil.which(agy_bin)
+    if not resolved:
+        return []
+    try:
+        rc, stdout, _ = await _run_subprocess(
+            [resolved, "conversations", "list", "--limit", str(max(1, min(50, limit)))],
+            timeout_sec=5,
+        )
+    except Exception:
+        return []
+    if rc != 0 or not stdout.strip():
+        return []
+
+    rows: list[dict] = []
+    line_re = re.compile(
+        r"^([0-9a-fA-F-]{8,})\s+(\S+\s+\S+)\s+(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2})\s+(\S+)\s+(.*)$"
+    )
+    for line in stdout.splitlines():
+        m = line_re.match(line.strip())
+        if not m:
+            continue
+        rows.append(
+            {
+                "conversation_id": m.group(1),
+                "size": m.group(2),
+                "modified": m.group(3),
+                "status": m.group(4),
+                "title": m.group(5).strip(),
+            }
+        )
+    return rows
 
 
 def _format_remote_dir_arg(raw: str | None) -> str | None:
@@ -180,6 +503,7 @@ class AgentAdapter(ABC):
         skills: list[str] | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
+        on_conversation_id: ConversationIdCallback | None = None,
     ) -> str:
         """Execute a prompt asynchronously and return raw text output."""
 
@@ -383,11 +707,14 @@ class HermesAdapter(AgentAdapter):
         skills: list[str] | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
+        on_conversation_id: ConversationIdCallback | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError(f"Hermes binary not found: {self._bin}")
 
         session_name = self._effective_session_name()
+        if session_name and on_conversation_id:
+            on_conversation_id(session_name)
         safe_skills = _sanitize_skills(skills)
         effective_workdir = _resolve_local_workdir(workdir, self._workdir)
         cmd: list[str] = [self._bin]
@@ -548,6 +875,7 @@ class RemoteHermesAdapter(AgentAdapter):
         skills: list[str] | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
+        on_conversation_id: ConversationIdCallback | None = None,
     ) -> str:
         if self.info.gateway_only:
             raise RuntimeError(
@@ -555,6 +883,10 @@ class RemoteHermesAdapter(AgentAdapter):
             )
         if not self.info.available:
             raise RuntimeError(f"Remote SSH Hermes adapter '{self.info.name}' is not configured")
+
+        session_name = self._effective_session_name()
+        if session_name and on_conversation_id:
+            on_conversation_id(session_name)
 
         remote_cmd = self.build_remote_cmd(skills=skills, workdir=workdir)
         cmd = [
@@ -602,7 +934,7 @@ class RemoteHermesAdapter(AgentAdapter):
 
 
 class AgyCliAdapter(AgentAdapter):
-    """Runs Antigravity CLI (`agy -p`) non-interactively with JSON output."""
+    """Runs Antigravity CLI (`agy -p`) non-interactively with stream-json progress and session capture."""
 
     def __init__(
         self,
@@ -623,12 +955,20 @@ class AgyCliAdapter(AgentAdapter):
         self._effort = effort
         self._skip_permissions = skip_permissions
         self._skill_loader = skill_loader
+        self._active_runs = 0
         self.info = AgentInfo(
             name=name,
             kind="agy",
             description=description,
             available=resolved is not None,
         )
+
+    @property
+    def is_busy(self) -> bool:
+        return self._active_runs > 0
+
+    def resolve_workdir(self, workdir: str | None = None) -> str | None:
+        return _resolve_local_workdir(workdir, self._workdir)
 
     async def run(
         self,
@@ -637,6 +977,7 @@ class AgyCliAdapter(AgentAdapter):
         skills: list[str] | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
+        on_conversation_id: ConversationIdCallback | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError(f"agy binary not found: {self._bin}")
@@ -647,22 +988,28 @@ class AgyCliAdapter(AgentAdapter):
         effective_workdir = _resolve_local_workdir(workdir, self._workdir)
         safe_conv_id = _sanitize_conversation_id(conversation_id)
         skills_ctx = _format_skills_context(skills, self._skill_loader)
+        task_title = derive_task_title(prompt, max_chars=72)
 
+        context_parts = [f"[Task: {task_title}]"]
         if self._skip_permissions:
-            context_parts = [
+            context_parts.append(
                 "You are executing a live voice-dispatched task via Antigravity CLI on this machine. "
                 "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
                 "the requested task (don't just describe a plan unless asked for a plan). "
+                "Complete all tool calls, subagents, and verification before emitting your final answer — "
+                "never end your turn early saying you are waiting for background work. "
                 "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
                 "or raw paths) summarizing exactly what you did, verification results, and any PR/commit/issue status."
-            ]
+            )
         else:
-            context_parts = [
-                "You are answering a live voice request via headless CLI. "
-                "Respond quickly and concisely in 2-4 plain spoken sentences (no markdown).",
-                "Note: Shell/Bash commands require interactive approval and will be denied in this "
-                "headless mode — never call Bash; only use read-only file tools if truly needed.",
-            ]
+            context_parts.extend(
+                [
+                    "You are answering a live voice request via headless CLI. "
+                    "Respond quickly and concisely in 2-4 plain spoken sentences (no markdown).",
+                    "Note: Shell/Bash commands require interactive approval and will be denied in this "
+                    "headless mode — never call Bash; only use read-only file tools if truly needed.",
+                ]
+            )
 
         if skills_ctx:
             context_parts.append(f"Preloaded skills:\n{skills_ctx}")
@@ -673,7 +1020,7 @@ class AgyCliAdapter(AgentAdapter):
         cmd = [
             self._bin,
             "--output-format",
-            "json",
+            "stream-json",
             "--print-timeout",
             f"{self._timeout_sec}s",
         ]
@@ -696,13 +1043,18 @@ class AgyCliAdapter(AgentAdapter):
             self._skip_permissions,
             bool(safe_conv_id),
         )
-        rc, stdout, stderr = await _run_subprocess(
-            cmd,
-            cwd=effective_workdir,
-            stdin_text=None,
-            timeout_sec=self._timeout_sec + 30,
-        )
-        return _parse_agy_json_output(stdout, rc, stderr)
+        self._active_runs += 1
+        try:
+            return await _exec_agy_stream(
+                cmd,
+                cwd=effective_workdir,
+                stdin_text=None,
+                timeout_sec=self._timeout_sec + 30,
+                on_progress=on_progress,
+                on_conversation_id=on_conversation_id,
+            )
+        finally:
+            self._active_runs = max(0, self._active_runs - 1)
 
 
 class RemoteAgyAdapter(AgentAdapter):
@@ -729,6 +1081,7 @@ class RemoteAgyAdapter(AgentAdapter):
         self._effort = effort
         self._skip_permissions = skip_permissions
         self._skill_loader = skill_loader
+        self._active_runs = 0
         mode_note = (
             "full autonomous coding, git/gh, and shell execution"
             if skip_permissions
@@ -743,6 +1096,14 @@ class RemoteAgyAdapter(AgentAdapter):
             ),
             available=bool(ssh_bin and ssh_host and remote_agy_bin),
         )
+
+    @property
+    def is_busy(self) -> bool:
+        return self._active_runs > 0
+
+    def resolve_workdir(self, workdir: str | None = None) -> str | None:
+        val = (workdir or self._default_workdir or "").strip()
+        return val or None
 
     def _safe_cd_prefix(self, requested: str | None) -> str:
         raw = (requested or self._default_workdir or "").strip()
@@ -763,6 +1124,7 @@ class RemoteAgyAdapter(AgentAdapter):
         skills: list[str] | None = None,
         workdir: str | None = None,
         conversation_id: str | None = None,
+        on_conversation_id: ConversationIdCallback | None = None,
     ) -> str:
         if not self.info.available:
             raise RuntimeError("Remote SSH agy adapter is not configured")
@@ -771,20 +1133,24 @@ class RemoteAgyAdapter(AgentAdapter):
 
         safe_conv_id = _sanitize_conversation_id(conversation_id)
         skills_ctx = _format_skills_context(skills, self._skill_loader)
+        task_title = derive_task_title(prompt, max_chars=72)
 
+        context_parts = [f"[Task: {task_title}]"]
         if self._skip_permissions:
-            context_parts = [
+            context_parts.append(
                 "You are executing a live voice-dispatched task via Antigravity CLI on this workstation. "
                 "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
                 "the requested task (don't just describe a plan unless asked for a plan). "
+                "Complete all tool calls, subagents, and verification before emitting your final answer — "
+                "never end your turn early saying you are waiting for background work. "
                 "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
                 "or raw paths) summarizing exactly what you did and any PR/commit/issue status."
-            ]
+            )
         else:
-            context_parts = [
+            context_parts.append(
                 "You are answering a live voice request via headless CLI on this workstation. "
                 "Respond concisely in 2-4 plain spoken sentences (no markdown)."
-            ]
+            )
 
         if skills_ctx:
             context_parts.append(f"Preloaded skills:\n{skills_ctx}")
@@ -793,7 +1159,7 @@ class RemoteAgyAdapter(AgentAdapter):
 
         flags = [
             "--output-format",
-            "json",
+            "stream-json",
             "--print-timeout",
             f"{self._timeout_sec}s",
         ]
@@ -821,12 +1187,17 @@ class RemoteAgyAdapter(AgentAdapter):
             remote_script,
         ]
         logger.info("Running RemoteAgyAdapter %s via SSH (skip_permissions=%s)", self.info.name, self._skip_permissions)
-        rc, stdout, stderr = await _run_subprocess(
-            cmd,
-            stdin_text=full_prompt,
-            timeout_sec=self._timeout_sec + 30,
-        )
-        return _parse_agy_json_output(stdout, rc, stderr)
+        self._active_runs += 1
+        try:
+            return await _exec_agy_stream(
+                cmd,
+                stdin_text=full_prompt,
+                timeout_sec=self._timeout_sec + 30,
+                on_progress=on_progress,
+                on_conversation_id=on_conversation_id,
+            )
+        finally:
+            self._active_runs = max(0, self._active_runs - 1)
 
 
 _PROFILE_LIST_IGNORED = frozenset({"default", "name", "profile", "profiles", "active", "none"})
