@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import logging
 import re
 import time
@@ -112,6 +113,8 @@ class Room:
     max_auto_hops: int = 3
     status: RoomStatus = "active"
     created_at: float = field(default_factory=time.time)
+    last_activity_at: float = field(default_factory=time.time)
+    detached_at: float | None = None
     ended_at: float | None = None
     next_seq: int = 1
     auto_hops: int = 0
@@ -119,6 +122,7 @@ class Room:
     turns: list[RoomTurn] = field(default_factory=list)
     participants: dict[str, RoomParticipant] = field(default_factory=dict)
     seen_external_ids: set[str] = field(default_factory=set)
+    _disconnect_timer: asyncio.Task[None] | None = field(default=None, repr=False)
 
     @property
     def latest_seq(self) -> int:
@@ -139,6 +143,8 @@ class Room:
             "max_auto_hops": self.max_auto_hops,
             "participants": [p.to_dict() for p in self.participants.values()],
         }
+        if self.detached_at is not None and self.status != "ended":
+            data["detached"] = True
         if include_recent_turns > 0:
             data["recent_turns"] = [t.to_dict() for t in self.turns[-include_recent_turns:]]
         return data
@@ -176,14 +182,98 @@ class RoomManager:
         max_rooms: int = 20,
         max_turns_per_room: int = 400,
         default_max_auto_hops: int = 3,
+        disconnect_grace_sec: float = 120.0,
+        idle_ttl_sec: float = 900.0,
     ) -> None:
         self._jobs = jobs
         self._on_event = on_event
         self._max_rooms = max_rooms
         self._max_turns_per_room = max_turns_per_room
         self._default_max_auto_hops = default_max_auto_hops
+        self._disconnect_grace_sec = max(0.0, float(disconnect_grace_sec))
+        self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
         self._rooms: dict[str, Room] = {}
         self._active_room_by_session: dict[str, str] = {}
+
+    def _cancel_disconnect_timer(self, room: Room) -> None:
+        timer = room._disconnect_timer
+        room._disconnect_timer = None
+        if timer is not None and not timer.done():
+            timer.cancel()
+
+    def _reattach_room(self, room: Room, session_id: str | None) -> None:
+        self._cancel_disconnect_timer(room)
+        room.detached_at = None
+        room.last_activity_at = time.time()
+        if session_id and session_id not in ("rest", "mcp"):
+            room.owner_session_id = session_id
+            self._active_room_by_session[session_id] = room.room_id
+
+    def expire_idle_rooms(self) -> list[str]:
+        if self._idle_ttl_sec <= 0:
+            return []
+        now = time.time()
+        expired: list[str] = []
+        for room in list(self._rooms.values()):
+            if room.status == "ended":
+                continue
+            if any(p.busy for p in room.joined_agents()):
+                continue
+            if (now - room.last_activity_at) > self._idle_ttl_sec:
+                logger.info("Auto-ending idle room %s after %.0fs", room.room_id, now - room.last_activity_at)
+                self.end_room(room.room_id, owner_session_id=room.owner_session_id, private=room.private)
+                expired.append(room.room_id)
+        return expired
+
+    def on_session_disconnected(self, session_id: str) -> list[str]:
+        """Detach rooms owned by a disconnected SSE call and schedule auto-end after grace window.
+
+        Detached rooms stop receiving passive voice-turn fan-out immediately so they can never
+        silently hijack a future voice call, while still allowing intentional reconnect/rejoin
+        within `disconnect_grace_sec`.
+        """
+        if not session_id:
+            return []
+        self._active_room_by_session.pop(session_id, None)
+        detached_ids: list[str] = []
+        now = time.time()
+        for room in list(self._rooms.values()):
+            if room.status == "ended" or room.owner_session_id != session_id:
+                continue
+            room.detached_at = now
+            detached_ids.append(room.room_id)
+            self._cancel_disconnect_timer(room)
+            if self._disconnect_grace_sec <= 0:
+                self.end_room(room.room_id, owner_session_id=session_id, private=room.private)
+                continue
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                continue
+
+            async def _auto_end_after_grace(rid: str, expected_detached_at: float) -> None:
+                try:
+                    await asyncio.sleep(self._disconnect_grace_sec)
+                except asyncio.CancelledError:
+                    return
+                target = self._rooms.get(rid)
+                if (
+                    target is not None
+                    and target.status != "ended"
+                    and target.detached_at == expected_detached_at
+                ):
+                    logger.info(
+                        "Auto-ending detached room %s after %.0fs disconnect grace",
+                        rid,
+                        self._disconnect_grace_sec,
+                    )
+                    self.end_room(rid, owner_session_id=target.owner_session_id, private=target.private)
+
+            room._disconnect_timer = loop.create_task(
+                _auto_end_after_grace(room.room_id, now),
+                name=f"room-grace-{room.room_id}",
+            )
+        return detached_ids
 
     def create_room(
         self,
@@ -233,11 +323,12 @@ class RoomManager:
         owner_session_id: str | None = None,
         private: bool = False,
     ) -> Room:
+        self.expire_idle_rooms()
         target_id = (room_id or "").strip()
         if not target_id and owner_session_id:
             target_id = self._active_room_by_session.get(owner_session_id, "")
         if not target_id and not private:
-            # Fall back to the most recent active non-private room (supports reconnects)
+            # Fall back to the most recent active non-private room (supports explicit reconnects)
             for candidate in reversed(list(self._rooms.values())):
                 if not candidate.private and candidate.status != "ended":
                     target_id = candidate.room_id
@@ -255,20 +346,27 @@ class RoomManager:
         *,
         private: bool = False,
     ) -> Room | None:
+        self.expire_idle_rooms()
         rid = self._active_room_by_session.get(session_id)
         if rid and rid in self._rooms:
             room = self._rooms[rid]
-            if room.status != "ended":
+            if room.status != "ended" and room.detached_at is None:
                 if room.private and room.owner_session_id != session_id:
                     return None
                 return room
         if not private:
+            # Only route passive turns to a non-detached room whose owning voice call is still live.
             for candidate in reversed(list(self._rooms.values())):
-                if not candidate.private and candidate.status != "ended":
+                if (
+                    not candidate.private
+                    and candidate.status != "ended"
+                    and candidate.detached_at is None
+                ):
                     return candidate
         return None
 
     def list_rooms(self, *, owner_session_id: str | None = None, private: bool = False) -> list[dict[str, Any]]:
+        self.expire_idle_rooms()
         result: list[dict[str, Any]] = []
         for room in self._rooms.values():
             if room.private and room.owner_session_id != owner_session_id:
@@ -289,6 +387,8 @@ class RoomManager:
         room = self.get_room(room_id, owner_session_id=owner_session_id, private=private)
         if room.status == "ended":
             raise RuntimeError(f"Room '{room.room_id}' has already ended.")
+        if room.detached_at is not None:
+            self._reattach_room(room, owner_session_id)
 
         joined: list[str] = []
         already_joined: list[str] = []
@@ -406,6 +506,7 @@ class RoomManager:
         else:
             room.status = "active"
             room.auto_hops = 0
+            self._reattach_room(room, owner_session_id)
 
         return {
             "room_id": room.room_id,
@@ -455,6 +556,8 @@ class RoomManager:
         private: bool = False,
     ) -> dict[str, Any]:
         room = self.get_room(room_id, owner_session_id=owner_session_id, private=private)
+        self._cancel_disconnect_timer(room)
+        room.detached_at = None
         room.status = "ended"
         room.ended_at = time.time()
         room.room_generation += 1
@@ -499,6 +602,9 @@ class RoomManager:
         room = self.get_room(room_id, owner_session_id=owner_session_id, private=private)
         if room.status == "ended":
             raise RuntimeError(f"Room '{room.room_id}' has already ended.")
+        if room.detached_at is not None and external_id is None:
+            # Explicit room_send reattaches a detached room to the calling voice session.
+            self._reattach_room(room, owner_session_id)
 
         cleaned_text = str(text or "").strip()
         if not cleaned_text:
@@ -612,6 +718,10 @@ class RoomManager:
     async def shutdown(self) -> None:
         tasks: list[asyncio.Task[None]] = []
         for room in self._rooms.values():
+            if room._disconnect_timer is not None and not room._disconnect_timer.done():
+                room._disconnect_timer.cancel()
+                tasks.append(room._disconnect_timer)
+            room._disconnect_timer = None
             room.status = "ended"
             room.room_generation += 1
             for participant in room.participants.values():
@@ -651,6 +761,7 @@ class RoomManager:
             latency_ms=latency_ms,
         )
         room.next_seq += 1
+        room.last_activity_at = time.time()
         room.turns.append(turn)
         if len(room.turns) > self._max_turns_per_room:
             del room.turns[: len(room.turns) - self._max_turns_per_room]
@@ -894,11 +1005,25 @@ class RoomManager:
 
                     participant.busy = True
                     t0 = time.monotonic()
+
+                    def _capture_conv_id(cid: str) -> None:
+                        if cid:
+                            participant.conversation_id = cid
+
+                    run_kwargs: dict[str, Any] = {
+                        "conversation_id": participant.conversation_id,
+                    }
+                    try:
+                        sig = inspect.signature(adapter.run)
+                        if "on_conversation_id" in sig.parameters or any(
+                            p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                        ):
+                            run_kwargs["on_conversation_id"] = _capture_conv_id
+                    except (TypeError, ValueError):
+                        pass
+
                     run_task = asyncio.create_task(
-                        adapter.run(
-                            prompt,
-                            conversation_id=participant.conversation_id,
-                        ),
+                        adapter.run(prompt, **run_kwargs),
                         name=f"room-run-{room.room_id}-{participant.name}",
                     )
                     participant._active_run_task = run_task

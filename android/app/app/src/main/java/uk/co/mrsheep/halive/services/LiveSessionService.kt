@@ -322,6 +322,54 @@ class LiveSessionService : Service(), AppLogger {
                     bearerToken = app.fleetBearerToken,
                     incognito = incognitoMode,
                     sharedHttpClient = app.sharedHttpClient,
+                    onFleetUpdate = { update ->
+                        serviceScope.launch {
+                            if (_isSessionActive.value) {
+                                val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                                    .format(java.util.Date())
+                                val labelParts = listOfNotNull(
+                                    update.handle?.takeIf { it.isNotBlank() },
+                                    update.agent?.takeIf { it.isNotBlank() },
+                                    update.status?.takeIf { it.isNotBlank() }
+                                )
+                                val paramsSummary = if (labelParts.isNotEmpty()) {
+                                    labelParts.joinToString(" · ")
+                                } else {
+                                    "SSE push-back"
+                                }
+                                val succeeded = update.status?.lowercase() != "failed"
+                                Log.i(TAG, "Queueing Fleet SSE update ($paramsSummary) for Gemini Live")
+                                try {
+                                    conversationService?.sendFleetUpdate(update.formatForVoice())
+                                    addLogEntry(
+                                        LogEntry(
+                                            timestamp = timestamp,
+                                            toolName = "Fleet Update",
+                                            parameters = paramsSummary,
+                                            success = succeeded,
+                                            result = update.summary
+                                        )
+                                    )
+                                    addToolCallToTranscript(
+                                        toolName = "Fleet Update",
+                                        targetName = update.handle ?: update.agent,
+                                        parameters = update.title ?: paramsSummary,
+                                        success = succeeded,
+                                        result = update.summary
+                                    )
+                                    savePhoneTurnAsync(
+                                        turnId = java.util.UUID.randomUUID().toString(),
+                                        sessionId = activeFleetSessionId,
+                                        speaker = "fleet_update",
+                                        text = update.formatForVoice(),
+                                        createdAtMs = System.currentTimeMillis()
+                                    )
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                }
+                            }
+                        }
+                    },
                     onServerNotification = { summary ->
                         serviceScope.launch {
                             if (_isSessionActive.value) {
@@ -329,7 +377,9 @@ class LiveSessionService : Service(), AppLogger {
                                     .format(java.util.Date())
                                 Log.i(TAG, "Queueing Fleet SSE update for Gemini Live")
                                 try {
-                                    conversationService?.sendFleetUpdate("[Fleet update]: $summary")
+                                    conversationService?.sendFleetUpdate(
+                                        if (summary.startsWith("[Fleet update")) summary else "[Fleet update]: $summary"
+                                    )
                                     addLogEntry(
                                         LogEntry(
                                             timestamp = timestamp,

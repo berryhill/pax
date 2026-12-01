@@ -27,6 +27,7 @@ class McpClientManager(
     sharedHttpClient: OkHttpClient,
     private val incognito: Boolean = false,
     private val onServerNotification: ((String) -> Unit)? = null,
+    private val onFleetUpdate: ((FleetUpdateNotification) -> Unit)? = null,
     private val onRoomTurn: ((RoomTurnNotification) -> Unit)? = null
 ) : ToolExecutor {
 
@@ -431,8 +432,25 @@ class McpClientManager(
                     val summary = params?.get("summary")?.jsonPrimitive?.content
                         ?: params?.toString()
                         ?: return
-                    Log.i(TAG, "Fleet update notification")
-                    onServerNotification?.invoke(summary)
+                    val notification = FleetUpdateNotification(
+                        jobId = params?.get("job_id")?.jsonPrimitive?.content,
+                        handle = params?.get("handle")?.jsonPrimitive?.content,
+                        agent = params?.get("agent")?.jsonPrimitive?.content,
+                        status = params?.get("status")?.jsonPrimitive?.content,
+                        title = params?.get("title")?.jsonPrimitive?.content,
+                        branch = params?.get("branch")?.jsonPrimitive?.content,
+                        conversationId = params?.get("conversation_id")?.jsonPrimitive?.content,
+                        summary = summary
+                    )
+                    Log.i(
+                        TAG,
+                        "Fleet update notification: handle=${notification.handle ?: "?"} agent=${notification.agent ?: "?"} status=${notification.status ?: "?"}"
+                    )
+                    if (onFleetUpdate != null) {
+                        onFleetUpdate.invoke(notification)
+                    } else {
+                        onServerNotification?.invoke(notification.formatForVoice())
+                    }
                 }
                 "notifications/room_turn" -> {
                     val params = obj["params"]?.jsonObject ?: return
@@ -481,6 +499,30 @@ class McpClientManager(
 
     companion object {
         private const val TAG = "McpClientManager"
+    }
+}
+
+data class FleetUpdateNotification(
+    val jobId: String?,
+    val handle: String?,
+    val agent: String?,
+    val status: String?,
+    val title: String?,
+    val branch: String?,
+    val conversationId: String?,
+    val summary: String
+) {
+    fun formatForVoice(): String {
+        val headerParts = listOfNotNull(
+            handle?.takeIf { it.isNotBlank() },
+            agent?.takeIf { it.isNotBlank() },
+            status?.takeIf { it.isNotBlank() }
+        )
+        return if (headerParts.isNotEmpty()) {
+            "[Fleet update | ${headerParts.joinToString(" | ")}]: $summary"
+        } else {
+            "[Fleet update]: $summary"
+        }
     }
 }
 

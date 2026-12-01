@@ -272,6 +272,8 @@ class BridgeConfig:
     termux_mode: bool = False
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
+    room_disconnect_grace_sec: float = 120.0
+    room_idle_ttl_sec: float = 900.0
     enable_doer: bool = True
     enable_agy: bool = True
     gemini_api_key: str = ""
@@ -402,6 +404,12 @@ class BridgeConfig:
             termux_mode=termux,
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),
+            room_disconnect_grace_sec=max(
+                0.0, float(os.environ.get("FLEET_ROOM_DISCONNECT_GRACE_SEC", "120"))
+            ),
+            room_idle_ttl_sec=max(
+                0.0, float(os.environ.get("FLEET_ROOM_IDLE_TTL_SEC", "900"))
+            ),
             enable_doer=os.environ.get(
                 "FLEET_ENABLE_DOER", "1" if hermes_profiles_dir.is_dir() else "0"
             ).lower()

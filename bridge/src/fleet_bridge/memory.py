@@ -92,8 +92,36 @@ class Memory:
             );
             CREATE INDEX IF NOT EXISTS by_user_kind ON records(user_id, kind, created DESC);
             CREATE INDEX IF NOT EXISTS by_user_created ON records(user_id, created DESC);
+            CREATE TABLE IF NOT EXISTS sessions(
+                user_id TEXT REFERENCES users,
+                job_id TEXT NOT NULL,
+                handle TEXT NOT NULL,
+                agent TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                workdir TEXT,
+                worktree_path TEXT,
+                branch TEXT,
+                conversation_id TEXT,
+                origin_voice_session TEXT,
+                status TEXT NOT NULL,
+                current_step TEXT NOT NULL DEFAULT '',
+                summary TEXT NOT NULL DEFAULT '',
+                error TEXT NOT NULL DEFAULT '',
+                tags TEXT NOT NULL DEFAULT '',
+                created REAL NOT NULL,
+                updated REAL NOT NULL,
+                finished REAL,
+                delivered REAL,
+                expires REAL NOT NULL,
+                PRIMARY KEY(user_id, job_id)
+            );
+            CREATE UNIQUE INDEX IF NOT EXISTS by_user_session_handle ON sessions(user_id, handle);
+            CREATE INDEX IF NOT EXISTS by_user_session_updated ON sessions(user_id, updated DESC);
+            CREATE INDEX IF NOT EXISTS by_user_session_status ON sessions(user_id, status, updated DESC);
             INSERT OR IGNORE INTO schema_migrations VALUES(1);
             INSERT OR IGNORE INTO schema_migrations VALUES(2);
+            INSERT OR IGNORE INTO schema_migrations VALUES(3);
             """
         )
         self.days = max(1, min(365, int(os.getenv("FLEET_RETENTION_DAYS", "30"))))
@@ -102,8 +130,10 @@ class Memory:
         self.sweep()
 
     def sweep(self) -> None:
+        now = time.time()
         with self.db:
-            self.db.execute("DELETE FROM records WHERE expires <= ?", (time.time(),))
+            self.db.execute("DELETE FROM records WHERE expires <= ?", (now,))
+            self.db.execute("DELETE FROM sessions WHERE expires <= ?", (now,))
 
     def settings(self, u: str) -> tuple[bool, int]:
         r = self.db.execute(
@@ -287,7 +317,376 @@ class Memory:
                 (u, identifier, identifier, since, since, session, session),
             )
             self.db.execute(
+                "DELETE FROM sessions WHERE user_id=? AND (? IS NULL OR job_id=? OR lower(handle)=lower(?)) AND (? IS NULL OR created>=?) AND (? IS NULL OR origin_voice_session=?)",
+                (u, identifier, identifier, identifier, since, since, session, session),
+            )
+            self.db.execute(
                 """INSERT INTO users(user_id, memory_enabled, epoch) VALUES(?, 1, 1)
                 ON CONFLICT(user_id) DO UPDATE SET epoch = epoch + 1""",
                 (u,),
             )
+
+    # ------------------------------------------------------------------
+    # Persistent Session Registry (schema v3)
+    # ------------------------------------------------------------------
+
+    def _ensure_user(self, u: str) -> None:
+        self.db.execute(
+            "INSERT OR IGNORE INTO users(user_id, memory_enabled, epoch) VALUES(?, 1, 0)",
+            (u,),
+        )
+
+    def next_session_handle(self, u: str) -> str:
+        row = self.db.execute(
+            """SELECT MAX(CAST(substr(handle, 2) AS INTEGER))
+               FROM sessions
+               WHERE user_id=? AND handle LIKE 'S%'""",
+            (u,),
+        ).fetchone()
+        max_num = int(row[0]) if row and row[0] is not None else 0
+        return f"S{max_num + 1}"
+
+    def _row_to_session(self, row: sqlite3.Row) -> dict:
+        d = dict(row)
+        raw_tags = str(d.get("tags") or "")
+        d["tags"] = [t for t in raw_tags.split(",") if t]
+        return d
+
+    def upsert_session(
+        self,
+        u: str,
+        *,
+        job_id: str,
+        handle: str,
+        agent: str,
+        title: str,
+        prompt: str,
+        status: str = "running",
+        workdir: str | None = None,
+        worktree_path: str | None = None,
+        branch: str | None = None,
+        conversation_id: str | None = None,
+        origin_voice_session: str | None = None,
+        current_step: str = "starting",
+        summary: str = "",
+        error: str = "",
+        tags: list[str] | tuple[str, ...] = (),
+        created: float | None = None,
+        updated: float | None = None,
+        finished: float | None = None,
+        delivered: float | None = None,
+    ) -> dict | None:
+        if not self.settings(u)[0]:
+            return None
+        now = time.time()
+        c_ts = created if created is not None else now
+        u_ts = updated if updated is not None else now
+        exp = now + self.days * 86400
+        clean_title = clean(title).strip()[:160] or "Untitled session"
+        clean_prompt = clean(prompt).strip()[:2000]
+        clean_summary = clean(summary).strip()[:2400]
+        clean_error = clean(error).strip()[:500]
+        clean_tags = ",".join(
+            sorted({str(t).strip().lower() for t in tags if str(t).strip()})
+        )[:300]
+        with self.db:
+            self._ensure_user(u)
+            self.db.execute(
+                """INSERT OR REPLACE INTO sessions(
+                    user_id, job_id, handle, agent, title, prompt,
+                    workdir, worktree_path, branch, conversation_id, origin_voice_session,
+                    status, current_step, summary, error, tags,
+                    created, updated, finished, delivered, expires
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (
+                    u,
+                    job_id,
+                    handle,
+                    agent,
+                    clean_title,
+                    clean_prompt,
+                    workdir,
+                    worktree_path,
+                    branch,
+                    conversation_id,
+                    origin_voice_session,
+                    status,
+                    current_step[:160],
+                    clean_summary,
+                    clean_error,
+                    clean_tags,
+                    c_ts,
+                    u_ts,
+                    finished,
+                    delivered,
+                    exp,
+                ),
+            )
+        return self.get_session(u, job_id)
+
+    def update_session(self, u: str, job_id: str, **fields) -> bool:
+        if not self.settings(u)[0]:
+            return False
+        allowed = {
+            "title",
+            "workdir",
+            "worktree_path",
+            "branch",
+            "conversation_id",
+            "status",
+            "current_step",
+            "summary",
+            "error",
+            "tags",
+            "finished",
+            "delivered",
+        }
+        updates: list[str] = []
+        params: list = []
+        for key, val in fields.items():
+            if key not in allowed:
+                continue
+            if key in ("title", "summary", "error") and isinstance(val, str):
+                limit = 160 if key == "title" else (2400 if key == "summary" else 500)
+                val = clean(val).strip()[:limit]
+            elif key == "current_step" and isinstance(val, str):
+                val = val.strip()[:160]
+            elif key == "tags" and isinstance(val, (list, tuple, set)):
+                val = ",".join(sorted({str(t).strip().lower() for t in val if str(t).strip()}))[:300]
+            updates.append(f"{key}=?")
+            params.append(val)
+        if not updates:
+            return False
+        now = time.time()
+        updates.extend(["updated=?", "expires=?"])
+        params.extend([now, now + self.days * 86400, u, job_id])
+        with self.db:
+            cur = self.db.execute(
+                f"UPDATE sessions SET {', '.join(updates)} WHERE user_id=? AND job_id=?",
+                params,
+            )
+            return cur.rowcount > 0
+
+    def mark_interrupted_running(self, u: str) -> int:
+        now = time.time()
+        with self.db:
+            cur = self.db.execute(
+                """UPDATE sessions
+                   SET status='interrupted',
+                       current_step='interrupted',
+                       finished=COALESCE(finished, ?),
+                       updated=?,
+                       summary=CASE
+                           WHEN summary='' THEN 'Interrupted when the bridge restarted; resume with its session handle if needed.'
+                           ELSE summary
+                       END
+                   WHERE user_id=? AND status='running'""",
+                (now, now, u),
+            )
+            return cur.rowcount
+
+    def get_session(self, u: str, ref: str) -> dict | None:
+        raw = (ref or "").strip()
+        if not raw:
+            return None
+        now = time.time()
+        normalized_handle = raw.upper()
+        if normalized_handle.startswith("#") and normalized_handle[1:].isdigit():
+            normalized_handle = f"S{normalized_handle[1:]}"
+        elif normalized_handle.isdigit():
+            normalized_handle = f"S{normalized_handle}"
+
+        row = self.db.execute(
+            """SELECT * FROM sessions
+               WHERE user_id=? AND expires>?
+                 AND (job_id=? OR upper(handle)=? OR conversation_id=?)
+               ORDER BY updated DESC LIMIT 1""",
+            (u, now, raw, normalized_handle, raw),
+        ).fetchone()
+        if row:
+            return self._row_to_session(row)
+
+        # Prefix match on job_id or conversation_id if >= 6 chars and unique
+        if len(raw) >= 6:
+            rows = self.db.execute(
+                """SELECT * FROM sessions
+                   WHERE user_id=? AND expires>?
+                     AND (job_id LIKE ? OR conversation_id LIKE ?)
+                   ORDER BY updated DESC LIMIT 2""",
+                (u, now, f"{raw}%", f"{raw}%"),
+            ).fetchall()
+            if len(rows) == 1:
+                return self._row_to_session(rows[0])
+        return None
+
+    def list_sessions(
+        self,
+        u: str,
+        *,
+        status: str | None = None,
+        agent: str | None = None,
+        workdir: str | None = None,
+        query: str = "",
+        limit: int = 20,
+    ) -> list[dict]:
+        clauses = ["user_id=?", "expires>?"]
+        params: list = [u, time.time()]
+        if status and status.lower() not in ("all", "any"):
+            st = status.strip().lower()
+            if st == "undelivered":
+                clauses.append("status IN ('completed','failed','interrupted')")
+                clauses.append("delivered IS NULL")
+            elif st == "active":
+                clauses.append("status='running'")
+            else:
+                clauses.append("status=?")
+                params.append(st)
+        if agent:
+            clauses.append("lower(agent)=lower(?)")
+            params.append(agent.strip())
+        if workdir:
+            clauses.append("instr(lower(COALESCE(workdir,'')), lower(?))>0")
+            params.append(workdir.strip())
+        if query:
+            q = query.strip()
+            clauses.append(
+                "(instr(lower(title), lower(?))>0 OR instr(lower(prompt), lower(?))>0 "
+                "OR instr(lower(summary), lower(?))>0 OR instr(lower(tags), lower(?))>0 "
+                "OR instr(lower(COALESCE(branch,'')), lower(?))>0 "
+                "OR upper(handle)=upper(?))"
+            )
+            params.extend([q, q, q, q, q, q])
+        sql = (
+            "SELECT * FROM sessions "
+            f"WHERE {' AND '.join(clauses)} "
+            "ORDER BY CASE WHEN status='running' THEN 0 ELSE 1 END, updated DESC"
+        )
+        if limit >= 0:
+            sql += " LIMIT ?"
+            params.append(limit)
+        return [self._row_to_session(r) for r in self.db.execute(sql, params)]
+
+    def undelivered_sessions(self, u: str, limit: int = 8) -> list[dict]:
+        return self.list_sessions(u, status="undelivered", limit=limit)
+
+    def mark_sessions_delivered(self, u: str, job_ids: list[str]) -> int:
+        if not job_ids:
+            return 0
+        now = time.time()
+        placeholders = ",".join("?" for _ in job_ids)
+        with self.db:
+            cur = self.db.execute(
+                f"UPDATE sessions SET delivered=? WHERE user_id=? AND delivered IS NULL AND job_id IN ({placeholders})",
+                [now, u, *job_ids],
+            )
+            return cur.rowcount
+
+    def session_board_briefing(
+        self,
+        u: str,
+        *,
+        live_running: list[dict] | None = None,
+        active_rooms: list[dict] | None = None,
+        max_chars: int = 2400,
+    ) -> tuple[str, list[str]]:
+        """Build a dedicated live session board for MCP initialize.
+
+        Returns (formatted_text, undelivered_job_ids_included).
+        """
+        if not self.settings(u)[0]:
+            return "", []
+
+        running_items = list(live_running or [])
+        running_ids = {str(item.get("job_id") or "") for item in running_items}
+        undelivered = [
+            s for s in self.undelivered_sessions(u, limit=6) if s["job_id"] not in running_ids
+        ]
+        undelivered_ids = {s["job_id"] for s in undelivered}
+        recent_all = self.list_sessions(u, limit=10)
+        recent = [
+            s
+            for s in recent_all
+            if s["job_id"] not in running_ids
+            and s["job_id"] not in undelivered_ids
+            and s["status"] != "running"
+        ][:6]
+        rooms_list = [r for r in (active_rooms or []) if r.get("status") != "ended"]
+
+        if not running_items and not undelivered and not recent and not rooms_list:
+            return "", []
+
+        lines: list[str] = [
+            "Live Fleet Session Board (authoritative bridge state — use handles like S1/S2 to resume or cancel; never invent running status from memory):"
+        ]
+
+        if running_items:
+            lines.append("Currently running:")
+            for item in running_items[:8]:
+                handle = item.get("handle") or item.get("job_id", "")[:8]
+                agent = item.get("agent", "agent")
+                title = item.get("title") or item.get("task_preview") or "running task"
+                elapsed = item.get("elapsed_seconds")
+                step = item.get("current_step") or ""
+                branch = item.get("branch")
+                repo = os.path.basename(item["workdir"].rstrip("/")) if item.get("workdir") else ""
+                meta = ", ".join(
+                    p
+                    for p in [
+                        f"repo={repo}" if repo else "",
+                        f"branch={branch}" if branch else "",
+                        f"{int(elapsed)}s" if isinstance(elapsed, (int, float)) else "",
+                        f"step={step}" if step else "",
+                    ]
+                    if p
+                )
+                lines.append(f"- {handle} [{agent}] RUNNING ({meta}): {title}")
+        else:
+            lines.append("Currently running: none.")
+
+        included_undelivered: list[str] = []
+        if undelivered:
+            lines.append("Undelivered updates (finished while disconnected — mention naturally if relevant):")
+            for s in undelivered:
+                included_undelivered.append(s["job_id"])
+                summ = " ".join(str(s.get("summary") or s.get("error") or "").split())[:220]
+                resumable = " [resumable]" if s.get("conversation_id") else ""
+                lines.append(
+                    f"- {s['handle']} [{s['agent']}] {s['status'].upper()}{resumable}: {s['title']} — {summ}"
+                )
+
+        if recent:
+            lines.append("Recent sessions (retrievable via list_sessions or resumable via dispatch_task(session='<handle>')):")
+            for s in recent:
+                ts_str = _format_ts(s["updated"])
+                repo = os.path.basename(s["workdir"].rstrip("/")) if s.get("workdir") else ""
+                branch = s.get("branch") or ""
+                meta = ", ".join(
+                    p
+                    for p in [
+                        ts_str,
+                        s["status"],
+                        repo,
+                        f"branch={branch}" if branch else "",
+                        "resumable" if s.get("conversation_id") else "",
+                    ]
+                    if p
+                )
+                lines.append(f"- {s['handle']} [{s['agent']}] ({meta}): {s['title']}")
+
+        if rooms_list:
+            lines.append("Group rooms:")
+            for r in rooms_list[:4]:
+                agents = [
+                    p.get("name")
+                    for p in (r.get("participants") or [])
+                    if p.get("kind") == "agent"
+                ]
+                detached = " (detached/paused from prior call — call room_manage to unmute or end)" if r.get("detached") else ""
+                lines.append(
+                    f"- {r.get('room_id')} \"{r.get('title', 'Room')}\" [{r.get('status')}]{detached}: {', '.join(agents) or 'no agents'}"
+                )
+
+        text = "\n".join(lines)
+        if len(text) > max_chars:
+            text = text[: max_chars - 3].rsplit("\n", 1)[0] + "\n..."
+        return text, included_undelivered
