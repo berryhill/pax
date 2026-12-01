@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "ddg-search": {
+      "command": "node",
+      "args": ["node_tools/node_modules/ddg-mcp-search/dist/index.js"],
+      "fallbackCommand": "npx",
+      "fallbackArgs": ["-y", "ddg-mcp-search@1.1.0"],
+      "enabled": true,
+      "timeoutSec": 20
+    }
+  }
+}

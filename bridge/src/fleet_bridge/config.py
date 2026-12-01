@@ -1,8 +1,19 @@
 from __future__ import annotations
 
 import os
+import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
+
+TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+
+
+def is_termux() -> bool:
+    """Return True when running inside a Termux Android environment."""
+    if os.environ.get("TERMUX_VERSION"):
+        return True
+    prefix = os.environ.get("PREFIX", "")
+    return prefix == TERMUX_PREFIX or prefix.startswith(TERMUX_PREFIX + "/")
 
 
 @dataclass(frozen=True)
@@ -27,6 +38,9 @@ class BridgeConfig:
     remote_agy_workdir: str = ""
     remote_agy_skip_permissions: bool = False
     skill_dirs: tuple[tuple[str, Path], ...] = field(default_factory=tuple)
+    mcp_servers_file: Path | None = None
+    data_dir: Path | None = None
+    termux_mode: bool = False
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
     enable_doer: bool = True
@@ -38,6 +52,7 @@ class BridgeConfig:
         # Load local .env if present (without overriding existing env vars)
         _load_dotenv_if_present()
 
+        termux = is_termux()
         default_workdir = str(Path(__file__).resolve().parents[3])
         bridge_root = Path(__file__).resolve().parents[2]
         hermes_profiles_dir = Path.home() / ".hermes" / "profiles" / "doer"
@@ -56,8 +71,26 @@ class BridgeConfig:
                 ("hermes", Path.home() / ".hermes" / "skills"),
             )
 
+        raw_mcp_file = os.environ.get("FLEET_MCP_SERVERS_FILE", "").strip()
+        if raw_mcp_file:
+            mcp_servers_file: Path | None = Path(raw_mcp_file).expanduser()
+        else:
+            default_mcp_file = bridge_root / "mcp_servers.json"
+            mcp_servers_file = default_mcp_file if default_mcp_file.is_file() else None
+
+        raw_data_dir = os.environ.get("FLEET_DATA_DIR", "").strip()
+        data_dir = (
+            Path(raw_data_dir).expanduser()
+            if raw_data_dir
+            else Path.home() / ".local" / "share" / "voicerr"
+        )
+
+        default_host = "127.0.0.1" if termux else "0.0.0.0"
+        agy_bin = os.environ.get("AGY_BIN", "agy")
+        default_enable_agy = "1" if (not termux or shutil.which(agy_bin)) else "0"
+
         return cls(
-            host=os.environ.get("FLEET_BRIDGE_HOST", "0.0.0.0"),
+            host=os.environ.get("FLEET_BRIDGE_HOST", default_host),
             port=int(os.environ.get("FLEET_BRIDGE_PORT", "8765")),
             bearer_token=os.environ.get("FLEET_BEARER_TOKEN", "").strip(),
             workdir=os.environ.get("FLEET_WORKDIR", default_workdir),
@@ -65,7 +98,7 @@ class BridgeConfig:
             hermes_session=os.environ.get("HERMES_VOICE_SESSION", "voice-router"),
             hermes_doer_session=os.environ.get("HERMES_DOER_SESSION", "voice-doer"),
             hermes_run_budget_sec=int(os.environ.get("HERMES_RUN_BUDGET_SEC", "240")),
-            agy_bin=os.environ.get("AGY_BIN", "agy"),
+            agy_bin=agy_bin,
             agy_timeout_sec=int(os.environ.get("AGY_TIMEOUT_SEC", "240")),
             agy_effort=os.environ.get("AGY_EFFORT", "low").strip(),
             agy_skip_permissions=os.environ.get("AGY_SKIP_PERMISSIONS", "0").lower()
@@ -86,13 +119,16 @@ class BridgeConfig:
             ).lower()
             in ("1", "true", "yes"),
             skill_dirs=parsed_skill_dirs,
+            mcp_servers_file=mcp_servers_file,
+            data_dir=data_dir,
+            termux_mode=termux,
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),
             enable_doer=os.environ.get(
                 "FLEET_ENABLE_DOER", "1" if hermes_profiles_dir.is_dir() else "0"
             ).lower()
             in ("1", "true", "yes"),
-            enable_agy=os.environ.get("FLEET_ENABLE_AGY", "1").lower()
+            enable_agy=os.environ.get("FLEET_ENABLE_AGY", default_enable_agy).lower()
             in ("1", "true", "yes"),
         )
 

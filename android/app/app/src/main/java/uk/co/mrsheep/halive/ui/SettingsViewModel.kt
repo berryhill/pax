@@ -35,10 +35,15 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             app.reloadFleetConfig()
             val fleetUrl = app.fleetBaseUrl ?: "Not configured"
+            val profileLabel = when {
+                app.fleetBaseUrl == null -> ""
+                FleetConfig.isLoopbackUrl(app.fleetBaseUrl) -> "Local Termux • "
+                else -> "Remote Host • "
+            }
             val tokenDisplay = when {
                 app.fleetBaseUrl == null -> "Not configured"
-                !app.fleetBearerToken.isNullOrBlank() -> "Static Bearer Token (••••••••)"
-                else -> "None (unauthenticated)"
+                !app.fleetBearerToken.isNullOrBlank() -> "${profileLabel}Static Bearer Token (••••••••)"
+                else -> "${profileLabel}None (unauthenticated)"
             }
 
             val geminiKey = GeminiConfig.getApiKey(getApplication()) ?: "Not configured"
@@ -118,12 +123,23 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
 
                 if (tools.isNotEmpty()) {
                     val names = tools.joinToString(", ") { it.name }
-                    _settingsState.value = SettingsState.ConnectionSuccess("Connected! Found ${tools.size} tools: $names")
+                    val msg = if (FleetConfig.isLoopbackUrl(url)) {
+                        "Bridge reachable (127.0.0.1:8765) — Found ${tools.size} tools: $names"
+                    } else {
+                        "Connected! Found ${tools.size} tools: $names"
+                    }
+                    _settingsState.value = SettingsState.ConnectionSuccess(msg)
                 } else {
                     _settingsState.value = SettingsState.ConnectionFailed("Connected, but no MCP tools found")
                 }
             } catch (e: Exception) {
-                _settingsState.value = SettingsState.ConnectionFailed(e.message ?: "Connection failed")
+                val url = app.fleetBaseUrl
+                val msg = if (FleetConfig.isLoopbackUrl(url)) {
+                    "Termux bridge stopped (open Termux and run sv up voicerr-bridge) — ${e.message ?: "Connection failed"}"
+                } else {
+                    e.message ?: "Connection failed"
+                }
+                _settingsState.value = SettingsState.ConnectionFailed(msg)
             } finally {
                 testMcpClient?.shutdown()
             }

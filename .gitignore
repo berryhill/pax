@@ -5,6 +5,7 @@ __pycache__/
 .pytest_cache/
 bridge/logs/
 bridge/fleet_context.md
+bridge/node_tools/node_modules/
 android/app/local.properties
 android/app/.gradle/
 android/app/build/

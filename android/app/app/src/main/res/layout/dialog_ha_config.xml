@@ -17,15 +17,41 @@
     <TextView
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
-        android:text="Enter the base URL (e.g., Tailscale IP + port) and optional static Bearer token."
+        android:text="Switch between Local Termux (on-device loopback) and your saved Remote Host without re-entering credentials."
         android:textSize="12sp"
-        android:layout_marginBottom="16dp" />
+        android:layout_marginBottom="12dp" />
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:layout_marginBottom="12dp">
+
+        <Button
+            android:id="@+id/termuxPresetButton"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginEnd="6dp"
+            android:text="Local Termux"
+            android:textSize="12sp" />
+
+        <Button
+            android:id="@+id/remotePresetButton"
+            style="?attr/materialButtonOutlinedStyle"
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:text="Remote Host"
+            android:textSize="12sp" />
+    </LinearLayout>
 
     <com.google.android.material.textfield.TextInputLayout
         android:id="@+id/fleetUrlLayout"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:hint="Fleet MCP URL (e.g., http://100.x.y.z:8765)"
+        android:hint="Fleet MCP URL (e.g., http://127.0.0.1:8765)"
         android:layout_marginBottom="12dp">
 
         <com.google.android.material.textfield.TextInputEditText

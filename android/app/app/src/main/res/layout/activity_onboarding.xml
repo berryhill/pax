@@ -27,9 +27,35 @@
             android:id="@+id/subtitleText"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
-            android:text="Configure Gemini Live and your Fleet MCP SSE bridge (Tailscale or LAN). All keys are stored in Android KeyStore encrypted preferences."
+            android:text="Configure Gemini Live and your Fleet MCP SSE bridge (Local Termux on-device by default, or a remote Tailscale/LAN host). All keys are stored in Android KeyStore encrypted preferences."
             android:textSize="14sp"
-            android:layout_marginBottom="24dp" />
+            android:layout_marginBottom="20dp" />
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:orientation="horizontal"
+            android:layout_marginBottom="16dp">
+
+            <Button
+                android:id="@+id/termuxPresetButton"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:layout_marginEnd="8dp"
+                android:text="Local Termux (On-Device)"
+                android:textSize="12sp" />
+
+            <Button
+                android:id="@+id/remotePresetButton"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:text="Remote Host"
+                android:textSize="12sp" />
+        </LinearLayout>
 
         <com.google.android.material.textfield.TextInputLayout
             android:id="@+id/geminiApiKeyLayout"
@@ -53,7 +79,7 @@
             style="@style/Widget.MaterialComponents.TextInputLayout.OutlinedBox"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:hint="Fleet MCP Bridge URL (e.g., http://100.x.y.z:8765)"
+            android:hint="Fleet MCP Bridge URL (e.g., http://127.0.0.1:8765)"
             android:layout_marginBottom="16dp">
 
             <com.google.android.material.textfield.TextInputEditText

@@ -25,6 +25,8 @@ class OnboardingActivity : AppCompatActivity() {
     private lateinit var fleetUrlLayout: TextInputLayout
     private lateinit var fleetUrlInput: TextInputEditText
     private lateinit var fleetTokenInput: TextInputEditText
+    private lateinit var termuxPresetButton: Button
+    private lateinit var remotePresetButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
     private lateinit var connectButton: Button
@@ -45,10 +47,31 @@ class OnboardingActivity : AppCompatActivity() {
         fleetUrlLayout = findViewById(R.id.fleetUrlLayout)
         fleetUrlInput = findViewById(R.id.fleetUrlInput)
         fleetTokenInput = findViewById(R.id.fleetTokenInput)
+        termuxPresetButton = findViewById(R.id.termuxPresetButton)
+        remotePresetButton = findViewById(R.id.remotePresetButton)
         progressBar = findViewById(R.id.progressBar)
         statusText = findViewById(R.id.statusText)
         connectButton = findViewById(R.id.connectButton)
         saveOfflineButton = findViewById(R.id.saveOfflineButton)
+
+        termuxPresetButton.setOnClickListener {
+            val saved = FleetConfig.getProfileEndpoint(this, FleetConfig.EndpointProfile.LOCAL_TERMUX)
+            fleetUrlInput.setText(saved.url.ifBlank { FleetConfig.LOCAL_TERMUX_URL })
+            fleetTokenInput.setText(saved.bearerToken)
+            fleetUrlLayout.error = null
+            statusText.visibility = View.VISIBLE
+            statusText.text = "Selected Local Termux preset (${FleetConfig.LOCAL_TERMUX_URL}). Paste your Bearer token from bridge/.env."
+        }
+
+        remotePresetButton.setOnClickListener {
+            val saved = FleetConfig.getProfileEndpoint(this, FleetConfig.EndpointProfile.REMOTE_HOST)
+            fleetUrlInput.setText(saved.url)
+            fleetTokenInput.setText(saved.bearerToken)
+            fleetUrlLayout.error = null
+            fleetUrlInput.requestFocus()
+            statusText.visibility = View.VISIBLE
+            statusText.text = "Enter your remote Tailscale or LAN Fleet MCP URL and Bearer token."
+        }
 
         connectButton.setOnClickListener {
             submit(testConnection = true)
@@ -61,7 +84,12 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun prefillExistingValues() {
         GeminiConfig.getLocalApiKey(this)?.let { geminiApiKeyInput.setText(it) }
-        FleetConfig.getBaseUrl(this)?.let { fleetUrlInput.setText(it) }
+        val existingUrl = FleetConfig.getBaseUrl(this)
+        if (existingUrl != null) {
+            fleetUrlInput.setText(existingUrl)
+        } else {
+            fleetUrlInput.setText(FleetConfig.LOCAL_TERMUX_URL)
+        }
         FleetConfig.getBearerToken(this)?.let { fleetTokenInput.setText(it) }
     }
 
@@ -103,7 +131,12 @@ class OnboardingActivity : AppCompatActivity() {
                     is OnboardingState.ConnectionError -> {
                         setLoading(false)
                         statusText.visibility = View.VISIBLE
-                        statusText.text = "Connection failed: ${state.error}\n\nCheck that the bridge is running and reachable over Tailscale/LAN, or tap 'Save Without Testing'."
+                        val currentUrl = fleetUrlInput.text?.toString()?.trim().orEmpty()
+                        statusText.text = if (FleetConfig.isLoopbackUrl(currentUrl)) {
+                            "Termux bridge stopped (open Termux and run sv up voicerr-bridge)\n\nDetails: ${state.error}"
+                        } else {
+                            "Connection failed: ${state.error}\n\nCheck that the bridge is running and reachable over Tailscale/LAN, or tap 'Save Without Testing'."
+                        }
                     }
                     is OnboardingState.Finished -> {
                         val intent = Intent(this@OnboardingActivity, MainActivity::class.java)

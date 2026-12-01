@@ -1,0 +1,39 @@
+version: 1
+skills:
+  - name: deep-research
+    version: "1.0.0"
+    path: deep-research/SKILL.md
+    required_mcp:
+      - ddg-search
+    platforms:
+      - termux
+      - linux
+  - name: grounded-citations
+    version: "1.0.0"
+    path: grounded-citations/SKILL.md
+    required_mcp: []
+    platforms:
+      - termux
+      - linux
+  - name: web-search-ddg
+    version: "1.0.0"
+    path: web-search-ddg/SKILL.md
+    required_mcp:
+      - ddg-search
+    platforms:
+      - termux
+      - linux
+  - name: termux-host
+    version: "1.0.0"
+    path: termux-host/SKILL.md
+    required_mcp: []
+    platforms:
+      - termux
+      - linux
+  - name: fleet-triage
+    version: "1.1.0"
+    path: fleet-triage/SKILL.md
+    required_mcp: []
+    platforms:
+      - termux
+      - linux

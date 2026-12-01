@@ -1,0 +1,9 @@
+{
+  "name": "voicerr-bridge-node-tools",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Pinned pure-JS MCP tool servers preinstalled for Termux and Linux Voicerr bridge",
+  "dependencies": {
+    "ddg-mcp-search": "1.1.0"
+  }
+}

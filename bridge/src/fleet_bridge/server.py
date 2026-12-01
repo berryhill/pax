@@ -20,6 +20,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from .adapters import build_default_registry
 from .config import BridgeConfig
 from .jobs import JobManager
+from .mcp_proxy import McpProxyManager
 from .skills import SkillRegistry
 
 logger = logging.getLogger(__name__)
@@ -146,6 +147,56 @@ MEMORY_TOOLS = [
     ]
 ]
 
+WEB_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web directly via DuckDuckGo (fast, on-device). Use for up-to-date facts, "
+            "documentation, news, and quick research before escalating to remote agents."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Focused web search query.",
+                },
+                "max_results": {
+                    "type": "integer",
+                    "description": "Optional maximum number of results (1-10, default 5).",
+                },
+                "region": {
+                    "type": "string",
+                    "description": "Optional DuckDuckGo region code (e.g. 'us-en', 'wt-wt').",
+                },
+                "safesearch": {
+                    "type": "string",
+                    "enum": ["strict", "moderate", "off"],
+                    "description": "Optional SafeSearch level.",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "web_fetch",
+        "description": (
+            "Fetch and extract readable page text from a public http(s) URL via DuckDuckGo MCP. "
+            "Use after web_search to verify details directly from primary sources."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url": {
+                    "type": "string",
+                    "description": "Public http:// or https:// URL to fetch.",
+                },
+            },
+            "required": ["url"],
+        },
+    },
+]
+
 
 def _load_fleet_instructions() -> str:
     if FLEET_CONTEXT_PATH.is_file():
@@ -230,7 +281,8 @@ class SseSessionRegistry:
 
 def create_app(config: BridgeConfig | None = None) -> FastAPI:
     cfg = config or BridgeConfig.from_env()
-    memory = Memory(Path(os.getenv('FLEET_DATA_DIR', Path.home()/'.local/share/voicerr')))
+    data_dir = cfg.data_dir or Path(os.getenv('FLEET_DATA_DIR', Path.home()/'.local/share/voicerr'))
+    memory = Memory(data_dir)
     owners = {}
     pools = {}
 
@@ -258,6 +310,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         return pools[key]
     sessions = SseSessionRegistry()
     skills = SkillRegistry(list(cfg.skill_dirs))
+    mcp_proxy = McpProxyManager.from_file(cfg.mcp_servers_file, BRIDGE_ROOT)
     adapters = build_default_registry(cfg, skill_loader=skills.load)
     jobs = JobManager(
         adapters=adapters,
@@ -273,10 +326,13 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 memory.sweep()
         cleaner = asyncio.create_task(sweep())
         logger.info(
-            "Fleet MCP bridge v%s ready (context=%s, skills=%d, agents=%s)",
+            "Fleet MCP bridge v%s ready (context=%s, skills=%d, mcp=%s, agents=%s)",
             SERVER_INFO["version"],
             FLEET_CONTEXT_PATH.name if FLEET_CONTEXT_PATH.is_file() else "fallback",
             skills.count(),
+            ", ".join(
+                f"{name}({info.get('status')})" for name, info in mcp_proxy.health().items()
+            ) or "none",
             ", ".join(
                 f"{a.info.name}({'ok' if a.info.available else 'missing'})"
                 for a in adapters.values()
@@ -289,6 +345,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             await asyncio.gather(cleaner,return_exceptions=True)
             for pool,_ in pools.values():
                 await pool.shutdown()
+            await mcp_proxy.shutdown()
             memory.db.close()
             await jobs.shutdown()
 
@@ -297,6 +354,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     app.state.sessions = sessions
     app.state.jobs = jobs
     app.state.skills = skills
+    app.state.mcp_proxy = mcp_proxy
     app.state.memory = memory
 
     @app.get('/api/v1/memory/settings')
@@ -329,6 +387,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             {
                 "status": "ok",
                 "server": SERVER_INFO,
+                "termux_mode": cfg.termux_mode,
                 "auth_enabled": bool(
                     os.getenv("FLEET_USER_TOKEN_HASHES")
                     or (cfg.bearer_token and os.getenv("FLEET_BEARER_USER_ID"))
@@ -338,6 +397,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
                 "active_jobs": sum(pool.active_job_count() for pool,_ in pools.values()),
+                "mcp_servers": mcp_proxy.health(),
                 "agents": jobs.list_agents(),
             }
         )
@@ -410,19 +470,22 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
         private = owners[session_id][1] or not memory.settings(u)[0]
         scoped_jobs, origins = manager(u,session_id,private)
-        response_payload = _handle_rpc_request(msg_id, method, params, scoped_jobs, skills, session_id, memory, u, private, origins)
+        response_payload = await _handle_rpc_request(
+            msg_id, method, params, scoped_jobs, skills, mcp_proxy, session_id, memory, u, private, origins
+        )
         await queue.put(response_payload)
         return Response(status_code=202)
 
     return app
 
 
-def _handle_rpc_request(
+async def _handle_rpc_request(
     msg_id: Any,
     method: str | None,
     params: dict[str, Any],
     jobs: JobManager,
     skills: SkillRegistry,
+    mcp_proxy: McpProxyManager,
     session_id: str,
     memory: Memory, user: str, private: bool, origins: dict,
 ) -> dict[str, Any]:
@@ -466,6 +529,8 @@ def _handle_rpc_request(
                 tools_payload.append(t_copy)
             else:
                 tools_payload.append(t)
+        if mcp_proxy.has_enabled_server("ddg-search"):
+            tools_payload.extend(WEB_TOOLS)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -485,6 +550,22 @@ def _handle_rpc_request(
         elif tool_name == 'forget_memory' and not private:
             memory.forget(user,arguments.get('id'),arguments.get('since'),arguments.get('session_id'))
             result_obj,is_error = {'forgotten':True},False
+        elif tool_name == "web_search":
+            raw_max = arguments.get("max_results")
+            try:
+                max_results = int(raw_max) if raw_max is not None else None
+            except (TypeError, ValueError):
+                max_results = None
+            result_obj, is_error = await mcp_proxy.web_search(
+                query=str(arguments.get("query") or ""),
+                max_results=max_results,
+                region=str(arguments.get("region")) if arguments.get("region") else None,
+                safesearch=str(arguments.get("safesearch")) if arguments.get("safesearch") else None,
+            )
+        elif tool_name == "web_fetch":
+            result_obj, is_error = await mcp_proxy.web_fetch(
+                url=str(arguments.get("url") or ""),
+            )
         else:
             original = str(arguments.get('prompt',''))
             if tool_name=='dispatch_task' and not private and original.strip():

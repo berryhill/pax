@@ -1,22 +1,29 @@
 ---
 name: fleet-triage
-description: Best-practice voice workflow for triaging multi-agent fleet status cleanly without overlapping dispatches or confusion.
+description: Termux-first voice workflow for routing between on-device tools (web_search, web_fetch, manage_skills) and remote SSH fleet agents cleanly without overlapping dispatches.
 tags:
   - voice
   - fleet
   - triage
   - routing
+  - termux
 ---
 
-# Voice Fleet Triage
+# Voice Fleet Triage (Termux-First)
 
-Use this procedure when the user asks for an overall fleet check or troubleshooting across multiple agents.
+Use this procedure to decide whether to handle a request directly on-device or dispatch to a remote fleet agent.
 
 ## Rules
-1. **Pick ONE primary target per question** instead of shotgunning 3 parallel dispatches at once.
-   - Local codebase / Antigravity session history → `agy`.
-   - Remote workstation fleet (agents, gateways, task board, remote sessions) → direct remote agent (if configured) or `hermes`.
-   - Local shell, GitHub CLI (`gh`), or laptop checks → `hermes`.
-2. **Never send two agents to inspect the same host simultaneously** (e.g., don't dispatch both a direct workstation agent and local `hermes` to inspect the same workstation).
-3. **Track incoming `[Fleet update]` labels carefully:** each update names both the agent and the exact original question it answered, plus any jobs still running. Summarize the completed answer in 2–3 clear spoken sentences and mention briefly if another job is still in progress.
-4. **If the user asks to go deeper**, only then dispatch a targeted follow-up to the single best agent (passing any relevant skill name in `skills` when calling `hermes`).
+1. **Default to on-device tools first:**
+   - Web lookup, current events, documentation, or quick fact checks → `web_search` and `web_fetch` directly (no agent dispatch needed).
+   - Workflow procedures or operational instructions → `manage_skills(action="search" | "load")`.
+   - Local Termux host questions → load `termux-host` skill before escalating.
+2. **Escalate over SSH only when needed:**
+   - Only dispatch to remote hosts (`remote_hermes`, `agy_workstation`, or laptop agents) when the user explicitly asks about remote repos, desktop-only tooling (`agy`), or workstation services.
+   - If a remote host is asleep or Tailscale is offline, report that cleanly and offer what can be done locally on-device.
+3. **Pick ONE primary target per question** instead of shotgunning multiple parallel dispatches at once:
+   - Local or remote codebase / Antigravity coding & GitHub tasks → `agy` or `agy_workstation`.
+   - Remote workstation fleet (agents, gateways, task board, remote sessions) → `remote_hermes` (or `hermes` if local).
+4. **Never send two agents to inspect the same host simultaneously.**
+5. **Track incoming `[Fleet update]` labels carefully:** each update names both the agent and the exact original question it answered, plus any jobs still running. Summarize the completed answer in 2–3 clear spoken sentences and mention briefly if another job is still in progress.
+6. **If the user asks to go deeper**, only then dispatch a targeted follow-up to the single best agent (passing any relevant skill name in `skills`).
