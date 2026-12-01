@@ -6,21 +6,34 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothManager
 import android.content.Context
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.os.Build
 import android.util.Log
 import androidx.core.content.ContextCompat
+import com.meta.wearable.dat.camera.Camera
+import com.meta.wearable.dat.camera.Stream
+import com.meta.wearable.dat.camera.addCamera
+import com.meta.wearable.dat.camera.types.PhotoData
+import com.meta.wearable.dat.camera.types.StreamConfiguration
+import com.meta.wearable.dat.camera.types.StreamState
+import com.meta.wearable.dat.camera.types.VideoQuality
+import com.meta.wearable.dat.core.Wearables
+import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
+import com.meta.wearable.dat.core.session.DeviceSessionState
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Adapter interface to the official Meta Wearables / Camera Access SDK surface.
+ * Adapter interface to the official Meta Wearables Device Access Toolkit (DAT) SDK.
  *
- * Kept behind an interface so:
- * 1. Offline/CI builds compile cleanly even when the private Meta Wearables Maven
- *    artifact is not configured in the build environment.
- * 2. When the Meta Wearables SDK classes are present on the runtime classpath,
- *    [ReflectionMetaCameraAccessBridge] invokes the official single-still capture API.
- * 3. Unit tests can inject deterministic fakes without physical glasses hardware.
+ * Kept behind an interface so unit tests can inject deterministic fakes without
+ * physical glasses hardware while production builds use [MetaWearablesSdkCameraBridge].
  */
 interface MetaCameraAccessSdkBridge {
     fun isSdkPresent(): Boolean
@@ -28,76 +41,152 @@ interface MetaCameraAccessSdkBridge {
 }
 
 /**
- * Reflection bridge to the official Meta Wearables / Camera Access Android SDK.
+ * Production bridge to the official Meta Wearables Device Access Toolkit (DAT) SDK
+ * (`com.meta.wearable:mwdat-core` + `com.meta.wearable:mwdat-camera`).
  *
- * Probed entry points:
- * - `com.meta.wearable.dat.camera.CameraAccessClient` / `capturePhoto(Context)`
- * - `com.meta.wearable.dat.core.Wearables` / `captureStill(Context)`
- *
- * When the Meta Wearables SDK AAR is added to `app/build.gradle.kts`, this bridge
- * invokes it directly without requiring compile-time private repository credentials
- * for open-source or CI builds.
+ * Uses `Wearables.initialize`, `Wearables.createSession`, `DeviceSession.addCamera`,
+ * `Stream.start`, and `Stream.capturePhoto` to capture a single still frame from
+ * paired Ray-Ban Meta glasses and cleanly tears down the session afterward.
  */
-class ReflectionMetaCameraAccessBridge(
+class MetaWearablesSdkCameraBridge(
     private val context: Context
 ) : MetaCameraAccessSdkBridge {
 
     companion object {
-        private const val TAG = "MetaCameraSdkBridge"
-        private val CANDIDATE_CLASSES = listOf(
-            "com.meta.wearable.dat.camera.CameraAccessClient",
-            "com.meta.wearable.dat.camera.MetaCameraAccess",
-            "com.meta.wearable.dat.core.Wearables"
-        )
+        private const val TAG = "MetaWearablesSdkBridge"
+        private const val SESSION_START_TIMEOUT_MS = 10_000L
+        private const val STREAM_START_TIMEOUT_MS = 10_000L
+        private const val CAPTURE_TIMEOUT_MS = 10_000L
+        private const val JPEG_ENCODE_QUALITY = 92
+
+        private val initialized = AtomicBoolean(false)
+
+        fun ensureInitialized(context: Context): Boolean {
+            if (initialized.get()) return true
+            val result = Wearables.initialize(context.applicationContext)
+            if (result.isSuccess) {
+                initialized.set(true)
+                return true
+            }
+            val err = result.errorOrNull()?.description ?: result.exceptionOrNull()?.message ?: "unknown error"
+            Log.w(TAG, "Wearables.initialize failed: $err")
+            return false
+        }
+
+        internal fun encodePhotoDataToJpeg(photoData: PhotoData): ByteArray? {
+            return when (photoData) {
+                is PhotoData.Bitmap -> compressBitmapToJpeg(photoData.bitmap)
+                is PhotoData.HEIC -> decodeHeicBufferToJpeg(photoData.data)
+                else -> null
+            }
+        }
+
+        internal fun compressBitmapToJpeg(bitmap: Bitmap): ByteArray {
+            val out = ByteArrayOutputStream()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, JPEG_ENCODE_QUALITY, out)
+            return out.toByteArray()
+        }
+
+        internal fun extractByteBuffer(buffer: ByteBuffer): ByteArray {
+            val dup = buffer.duplicate()
+            val bytes = ByteArray(dup.remaining())
+            dup.get(bytes)
+            return bytes
+        }
+
+        private fun decodeHeicBufferToJpeg(buffer: ByteBuffer): ByteArray? {
+            val raw = extractByteBuffer(buffer)
+            if (raw.isEmpty()) return null
+            val bitmap = BitmapFactory.decodeByteArray(raw, 0, raw.size)
+            if (bitmap != null) {
+                return try {
+                    compressBitmapToJpeg(bitmap)
+                } finally {
+                    bitmap.recycle()
+                }
+            }
+            return raw
+        }
     }
 
-    override fun isSdkPresent(): Boolean {
-        return resolveSdkClass() != null
-    }
+    override fun isSdkPresent(): Boolean = true
 
     override suspend fun captureSingleStill(device: PairedGlassesDevice): ByteArray? =
         withContext(Dispatchers.IO) {
-            val sdkClass = resolveSdkClass() ?: return@withContext null
+            if (!ensureInitialized(context)) {
+                throw IllegalStateException("Meta Wearables SDK failed to initialize")
+            }
+
+            val sessionResult = Wearables.createSession(AutoDeviceSelector())
+            val session = sessionResult.getOrNull() ?: throw IllegalStateException(
+                "Failed to create Meta Wearables session: " +
+                    (sessionResult.errorOrNull()?.description ?: sessionResult.exceptionOrNull()?.message ?: "unknown error")
+            )
+
+            var camera: Camera? = null
+            var stream: Stream? = null
             try {
-                // Attempt static/companion capturePhoto(Context) or captureStill(Context)
-                val method = sdkClass.methods.firstOrNull { m ->
-                    (m.name == "capturePhoto" || m.name == "captureStill") &&
-                        m.parameterCount == 1 &&
-                        Context::class.java.isAssignableFrom(m.parameterTypes[0])
+                session.start()
+                val sessionState = withTimeout(SESSION_START_TIMEOUT_MS) {
+                    session.state.first { state ->
+                        state == DeviceSessionState.STARTED || state == DeviceSessionState.STOPPED
+                    }
                 }
-                if (method != null) {
-                    val result = method.invoke(null, context.applicationContext)
-                    return@withContext extractBytes(result)
+                if (sessionState != DeviceSessionState.STARTED) {
+                    throw IllegalStateException("Meta Wearables device session ended in state $sessionState for ${device.name}")
                 }
-                Log.w(TAG, "Meta SDK class ${sdkClass.name} found but no matching capture method")
-                null
+
+                val cameraResult = session.addCamera(
+                    StreamConfiguration(
+                        videoQuality = VideoQuality.HIGH,
+                        frameRate = 24
+                    )
+                )
+                camera = cameraResult.getOrNull() ?: throw IllegalStateException(
+                    "Failed to attach Meta Wearables camera: " +
+                        (cameraResult.errorOrNull()?.description ?: cameraResult.exceptionOrNull()?.message ?: "unknown error")
+                )
+
+                stream = camera.stream
+                val startResult = stream.start()
+                if (startResult.isFailure) {
+                    throw IllegalStateException(
+                        "Failed to start Meta Wearables camera stream: " +
+                            (startResult.errorOrNull()?.description ?: startResult.exceptionOrNull()?.message ?: "unknown error")
+                    )
+                }
+
+                val streamState = withTimeout(STREAM_START_TIMEOUT_MS) {
+                    stream.state.first { state ->
+                        state == StreamState.STREAMING ||
+                            state == StreamState.STOPPED ||
+                            state == StreamState.CLOSED
+                    }
+                }
+                if (streamState != StreamState.STREAMING) {
+                    throw IllegalStateException("Meta Wearables camera stream entered state $streamState before capture")
+                }
+
+                val photoResult = withTimeout(CAPTURE_TIMEOUT_MS) {
+                    stream.capturePhoto()
+                }
+                val photoData = photoResult.getOrNull() ?: throw IllegalStateException(
+                    "Meta Wearables capturePhoto failed: " +
+                        (photoResult.errorOrNull()?.description ?: photoResult.exceptionOrNull()?.message ?: "unknown error")
+                )
+
+                encodePhotoDataToJpeg(photoData)
             } catch (e: Exception) {
-                Log.e(TAG, "Meta Camera Access SDK capture failed for ${device.name}", e)
+                Log.e(TAG, "Meta Wearables SDK capture failed for ${device.name}", e)
                 throw e
+            } finally {
+                runCatching { stream?.stop() }
+                runCatching { stream?.close() }
+                runCatching { camera?.stop() }
+                runCatching { camera?.close() }
+                runCatching { session.stop() }
             }
         }
-
-    private fun resolveSdkClass(): Class<*>? {
-        for (className in CANDIDATE_CLASSES) {
-            val found = runCatching { Class.forName(className) }.getOrNull()
-            if (found != null) return found
-        }
-        return null
-    }
-
-    private fun extractBytes(result: Any?): ByteArray? {
-        return when (result) {
-            is ByteArray -> result
-            null -> null
-            else -> {
-                val getter = result.javaClass.methods.firstOrNull {
-                    (it.name == "getBytes" || it.name == "getJpegBytes" || it.name == "toByteArray") &&
-                        it.parameterCount == 0
-                }
-                getter?.invoke(result) as? ByteArray
-            }
-        }
-    }
 }
 
 /**
@@ -179,7 +268,7 @@ class MetaGlassesCameraProvider(
 
     constructor(context: Context) : this(
         environmentChecker = AndroidGlassesEnvironmentChecker(context.applicationContext),
-        sdkBridge = ReflectionMetaCameraAccessBridge(context.applicationContext)
+        sdkBridge = MetaWearablesSdkCameraBridge(context.applicationContext)
     )
 
     override suspend fun checkReadiness(): GlassesCaptureResult.Failure? {
