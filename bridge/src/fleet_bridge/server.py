@@ -12,7 +12,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 
 from .adapters import (
@@ -20,6 +20,7 @@ from .adapters import (
     discover_remote_hermes_profiles,
     list_local_agy_conversations,
 )
+from .browser_hub import BrowserHub, BrowserHubError
 from .config import BridgeConfig, resolve_default_data_dir
 from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
@@ -450,6 +451,89 @@ REDDIT_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+BROWSER_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "browser_status",
+        "description": (
+            "Check whether a Pax Chrome browser extension is connected to the bridge and list "
+            "connected browsers and open tabs."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional specific browser clientId to inspect.",
+                },
+                "include_tabs": {
+                    "type": "boolean",
+                    "description": "If true (default), also fetch the open tabs list from the connected browser.",
+                },
+            },
+        },
+    },
+    {
+        "name": "browser_inspect",
+        "description": (
+            "Read the active (or specified) browser tab in one call: returns title, URL, "
+            "visible text excerpt, and interactive DOM elements with selectors for clicking or typing."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional numeric Chrome tab ID; omit to inspect the active tab.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+                "max_elements": {
+                    "type": "integer",
+                    "description": "Optional max interactive DOM elements to include (default 60).",
+                },
+                "max_text_chars": {
+                    "type": "integer",
+                    "description": "Optional max visible text characters to include (default 6000).",
+                },
+            },
+        },
+    },
+    {
+        "name": "browser_command",
+        "description": (
+            "Execute any full-control command on a connected Pax Chrome browser extension. "
+            "Supports tabs.* (list, active, create, navigate, reload, back, forward, focus, close, screenshot), "
+            "windows.* (list, create, update, close), page.* (content, snapshot, eval), "
+            "dom.* (query, click, type, press, scroll, waitFor), cdp.* (attach, detach, targets, send), "
+            "cookies.* (getAll, set, remove), history.search, bookmarks.*, downloads.*, and browser.methods."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "method": {
+                    "type": "string",
+                    "description": "Extension command method (e.g. 'tabs.create', 'tabs.navigate', 'dom.click', 'dom.type', 'page.eval', 'tabs.screenshot', 'cdp.send').",
+                },
+                "params": {
+                    "type": "object",
+                    "description": "Method parameters object (e.g. {'url': 'https://example.com', 'waitForLoad': true}).",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+                "timeout_sec": {
+                    "type": "number",
+                    "description": "Optional command timeout in seconds (default 30).",
+                },
+            },
+            "required": ["method"],
+        },
+    },
+]
+
 
 def _load_fleet_instructions() -> str:
     if FLEET_CONTEXT_PATH.is_file():
@@ -596,6 +680,11 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     sessions = SseSessionRegistry()
     skills = SkillRegistry(list(cfg.skill_dirs))
     mcp_proxy = McpProxyManager.from_file(cfg.mcp_servers_file, BRIDGE_ROOT)
+    browser_hub = BrowserHub(
+        bearer_token=cfg.bearer_token,
+        bind_host=cfg.host,
+        screenshots_dir=data_dir / "browser_screenshots",
+    )
     voice_previews = VoicePreviewService(
         data_dir / "voice_previews",
         api_key=cfg.gemini_api_key,
@@ -781,6 +870,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             for pool, _, pool_rooms in pools.values():
                 await pool_rooms.shutdown()
                 await pool.shutdown()
+            await browser_hub.shutdown()
             await mcp_proxy.shutdown()
             memory.db.close()
 
@@ -789,6 +879,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     app.state.sessions = sessions
     app.state.skills = skills
     app.state.mcp_proxy = mcp_proxy
+    app.state.browser_hub = browser_hub
     app.state.memory = memory
     app.state.voice_previews = voice_previews
     app.state.get_manager = manager
@@ -1124,6 +1215,62 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Skill '{skill_name}' not found")
         return JSONResponse(detail)
 
+    @app.get("/api/v1/browser/clients")
+    async def api_browser_clients(request: Request) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        return JSONResponse({"ok": True, "clients": browser_hub.list_clients()})
+
+    @app.get("/api/v1/browser/events")
+    async def api_browser_events(request: Request, limit: int = 50) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        return JSONResponse({"ok": True, "events": browser_hub.recent_events(limit=limit)})
+
+    @app.post("/api/v1/browser/command")
+    async def api_browser_command(request: Request) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        method = str(body.get("method") or "").strip()
+        params = body.get("params") if isinstance(body.get("params"), dict) else {}
+        client_id = str(body.get("clientId") or body.get("client_id") or "").strip() or None
+        raw_timeout_ms = body.get("timeoutMs")
+        raw_timeout_sec = body.get("timeout_sec")
+        timeout_sec: float | None = None
+        if raw_timeout_sec is not None:
+            timeout_sec = float(raw_timeout_sec)
+        elif raw_timeout_ms is not None:
+            timeout_sec = float(raw_timeout_ms) / 1000.0
+
+        if method == "bridge.clients":
+            return JSONResponse({"ok": True, "result": {"clients": browser_hub.list_clients()}})
+
+        try:
+            result = await browser_hub.send_command(
+                method,
+                params,
+                client_id=client_id,
+                timeout_sec=timeout_sec,
+            )
+            return JSONResponse({"ok": True, "result": result})
+        except BrowserHubError as exc:
+            return JSONResponse(
+                {"ok": False, "error": exc.to_dict()},
+                status_code=exc.status_code,
+            )
+
+    @app.websocket("/ws/extension")
+    async def ws_browser_extension(websocket: WebSocket) -> None:
+        await browser_hub.handle_extension_ws(websocket)
+
+    @app.websocket("/ws/controller")
+    async def ws_browser_controller(websocket: WebSocket) -> None:
+        await browser_hub.handle_controller_ws(websocket)
+
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse(
@@ -1136,6 +1283,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "fleet_context_chars": len(_load_fleet_instructions()),
                 "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
+                "connected_browsers": browser_hub.count(),
                 "active_jobs": sum(pool.active_job_count() for pool, _, _ in pools.values()),
                 "active_rooms": sum(
                     sum(1 for r in pool_rooms.list_rooms() if r.get("status") != "ended")
@@ -1239,6 +1387,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             warm_sessions,
             rooms=scoped_rooms,
             agy_bin=cfg.agy_bin,
+            browser_hub=browser_hub,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -1262,6 +1411,7 @@ async def _handle_rpc_request(
     warm_sessions: dict[tuple[str, int], tuple[str, float]] | None = None,
     rooms: RoomManager | None = None,
     agy_bin: str = "agy",
+    browser_hub: BrowserHub | None = None,
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
@@ -1335,6 +1485,8 @@ async def _handle_rpc_request(
                 tools_payload.append(t)
         tools_payload.extend(WEB_TOOLS)
         tools_payload.extend(REDDIT_TOOLS)
+        if browser_hub is not None:
+            tools_payload.extend(BROWSER_TOOLS)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -1405,6 +1557,8 @@ async def _handle_rpc_request(
                 url_or_id=str(arguments.get("url_or_id") or ""),
                 comment_limit=comment_limit,
             )
+        elif tool_name in ("browser_status", "browser_inspect", "browser_command"):
+            result_obj, is_error = await _execute_browser_tool(tool_name, arguments, browser_hub)
         else:
             original = str(arguments.get("prompt", ""))
             effective_agent: str | None = None
@@ -1504,6 +1658,80 @@ async def _handle_rpc_request(
             "message": f"Method not found: {method}",
         },
     }
+
+
+async def _execute_browser_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    browser_hub: BrowserHub | None,
+) -> tuple[dict[str, Any], bool]:
+    if browser_hub is None:
+        return {"error": "Browser hub is unavailable"}, True
+
+    client_id = str(arguments.get("client_id") or arguments.get("clientId") or "").strip() or None
+    try:
+        if tool_name == "browser_status":
+            clients = browser_hub.list_clients()
+            payload: dict[str, Any] = {
+                "connected": len(clients) > 0,
+                "clients": clients,
+            }
+            if clients and arguments.get("include_tabs", True):
+                payload["tabs"] = await browser_hub.send_command("tabs.list", {}, client_id=client_id)
+            return payload, False
+
+        if tool_name == "browser_inspect":
+            raw_tab_id = arguments.get("tab_id")
+            tab_params: dict[str, Any] = {}
+            if raw_tab_id is not None:
+                tab_params["tabId"] = int(raw_tab_id)
+            max_elements = int(arguments.get("max_elements") or 60)
+            max_text_chars = int(arguments.get("max_text_chars") or 6000)
+
+            snap = await browser_hub.send_command(
+                "page.snapshot",
+                {**tab_params, "maxElements": max_elements},
+                client_id=client_id,
+            )
+            content = await browser_hub.send_command(
+                "page.content",
+                {**tab_params, "maxChars": max_text_chars},
+                client_id=client_id,
+            )
+            return {
+                "title": snap.get("title") or content.get("title"),
+                "url": snap.get("url") or content.get("url"),
+                "viewport": snap.get("viewport"),
+                "text": str(content.get("text") or "")[:max_text_chars],
+                "elementCount": snap.get("elementCount", 0),
+                "elements": snap.get("elements") or [],
+            }, False
+
+        if tool_name == "browser_command":
+            method = str(arguments.get("method") or "").strip()
+            if not method:
+                return {"error": "method is required"}, True
+            params = arguments.get("params") if isinstance(arguments.get("params"), dict) else {}
+            raw_timeout = arguments.get("timeout_sec")
+            timeout_sec = float(raw_timeout) if raw_timeout is not None else None
+            include_base64 = bool(params.get("include_base64", False))
+            ext_params = {k: v for k, v in params.items() if k != "include_base64"}
+
+            result = await browser_hub.send_command(
+                method,
+                ext_params,
+                client_id=client_id,
+                timeout_sec=timeout_sec,
+            )
+            if method == "tabs.screenshot" and isinstance(result, dict):
+                result = browser_hub.persist_screenshot_result(result, include_base64=include_base64)
+            return {"ok": True, "method": method, "result": result}, False
+
+        return {"error": f"Unknown browser tool: {tool_name}"}, True
+    except BrowserHubError as exc:
+        return {"error": exc.message, "code": exc.code}, True
+    except Exception as exc:
+        return {"error": str(exc)}, True
 
 
 async def _execute_tool_call(

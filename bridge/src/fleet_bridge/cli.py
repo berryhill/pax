@@ -20,6 +20,7 @@ def main() -> None:
         port=config.port,
         log_level="info",
         timeout_graceful_shutdown=3,
+        ws_max_size=32 * 1024 * 1024,
     )
 
 
