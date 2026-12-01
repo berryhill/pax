@@ -1,0 +1,165 @@
+{
+  "schema_version": 1,
+  "description": "Canonical cross-language golden test vectors for Pax Secure QR Onboarding & Ed25519 Mutual Auth (v1).",
+  "constants": {
+    "empty_body_sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "max_timestamp_skew_seconds": 60,
+    "nonce_replay_ttl_seconds": 180
+  },
+  "keys": {
+    "bridge": {
+      "seed_hex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "pubkey_hex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "pubkey_b64url": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+      "bridge_id": "brg_21fe31dfa154a261"
+    },
+    "device": {
+      "seed_hex": "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb",
+      "pubkey_hex": "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c",
+      "pubkey_b64url": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      "device_id": "dev_39f713d0a644253f"
+    },
+    "other": {
+      "seed_hex": "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7",
+      "pubkey_hex": "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025",
+      "pubkey_b64url": "_FHNjmIYoaONpH7QAjDwWAgW7RO6MwOsXeuRFUiQgCU",
+      "bridge_id": "brg_dac073e0123bdea5",
+      "device_id": "dev_dac073e0123bdea5"
+    }
+  },
+  "qr_pairing": {
+    "token_sha256_hex": "9026aad3bac2f9768a75df0e8dc917c5e83e972748403e4d253f2ed23bf14ffe",
+    "minimal_no_gemini_key": {
+      "payload": {
+        "v": 1,
+        "bridge_id": "brg_21fe31dfa154a261",
+        "name": "workstation-1",
+        "url": "https://bridge.example.invalid:8765",
+        "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "token": "pax_tok_0123456789abcdef01234567",
+        "exp": 1764600300
+      },
+      "compact_json": "{\"v\":1,\"bridge_id\":\"brg_21fe31dfa154a261\",\"name\":\"workstation-1\",\"url\":\"https://bridge.example.invalid:8765\",\"pubkey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"token\":\"pax_tok_0123456789abcdef01234567\",\"exp\":1764600300}",
+      "uri": "pax://pair?d=eyJ2IjoxLCJicmlkZ2VfaWQiOiJicmdfMjFmZTMxZGZhMTU0YTI2MSIsIm5hbWUiOiJ3b3Jrc3RhdGlvbi0xIiwidXJsIjoiaHR0cHM6Ly9icmlkZ2UuZXhhbXBsZS5pbnZhbGlkOjg3NjUiLCJwdWJrZXkiOiIxMXFZQVlLeENyZlZTXzdUeVdRSE9nN2hjdlBhcGlNbHJ3SWFhUGNIVVJvIiwidG9rZW4iOiJwYXhfdG9rXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImV4cCI6MTc2NDYwMDMwMH0"
+    },
+    "optional_initial_bootstrap": {
+      "payload": {
+        "v": 1,
+        "bridge_id": "brg_21fe31dfa154a261",
+        "name": "workstation-1",
+        "url": "https://bridge.example.invalid:8765",
+        "pubkey": "11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo",
+        "token": "pax_tok_0123456789abcdef01234567",
+        "exp": 1764600300,
+        "bootstrap": {
+          "gemini_api_key": "example-optional-bootstrap-key"
+        }
+      },
+      "compact_json": "{\"v\":1,\"bridge_id\":\"brg_21fe31dfa154a261\",\"name\":\"workstation-1\",\"url\":\"https://bridge.example.invalid:8765\",\"pubkey\":\"11qYAYKxCrfVS_7TyWQHOg7hcvPapiMlrwIaaPcHURo\",\"token\":\"pax_tok_0123456789abcdef01234567\",\"exp\":1764600300,\"bootstrap\":{\"gemini_api_key\":\"example-optional-bootstrap-key\"}}",
+      "uri": "pax://pair?d=eyJ2IjoxLCJicmlkZ2VfaWQiOiJicmdfMjFmZTMxZGZhMTU0YTI2MSIsIm5hbWUiOiJ3b3Jrc3RhdGlvbi0xIiwidXJsIjoiaHR0cHM6Ly9icmlkZ2UuZXhhbXBsZS5pbnZhbGlkOjg3NjUiLCJwdWJrZXkiOiIxMXFZQVlLeENyZlZTXzdUeVdRSE9nN2hjdlBhcGlNbHJ3SWFhUGNIVVJvIiwidG9rZW4iOiJwYXhfdG9rXzAxMjM0NTY3ODlhYmNkZWYwMTIzNDU2NyIsImV4cCI6MTc2NDYwMDMwMCwiYm9vdHN0cmFwIjp7ImdlbWluaV9hcGlfa2V5IjoiZXhhbXBsZS1vcHRpb25hbC1ib290c3RyYXAta2V5In19"
+    }
+  },
+  "pair_complete_handshake": {
+    "request": {
+      "v": 1,
+      "device_id": "dev_39f713d0a644253f",
+      "device_name": "Pixel Test Device",
+      "pubkey": "PUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw",
+      "token": "pax_tok_0123456789abcdef01234567",
+      "timestamp": 1764600000,
+      "nonce": "bm9uY2VfMDEyMzQ1Njc4OQ",
+      "client_type": "android",
+      "canonical_string": "pax-pair-request-v1\ndev_39f713d0a644253f\nPixel Test Device\nPUAXw-hDiVqStwqnTRt-vJyYLM8uxJaMwM1V8Sr0Zgw\npax_tok_0123456789abcdef01234567\n1764600000\nbm9uY2VfMDEyMzQ1Njc4OQ",
+      "signature_b64url": "B9RPJDVIPUOdhMUyMNfsLKlzgVzj1CO2w4ZEFYMA68YK7r-f8th9JLQXGGYFYLlsBsFLyH_n03ytUPAXQHbEDQ"
+    },
+    "response": {
+      "v": 1,
+      "bridge_id": "brg_21fe31dfa154a261",
+      "device_id": "dev_39f713d0a644253f",
+      "paired_at": 1764600001,
+      "bridge_name": "workstation-1",
+      "bridge_version": "0.1.0",
+      "runtimes": [
+        "hermes",
+        "agy"
+      ],
+      "canonical_runtimes_csv": "agy,hermes",
+      "canonical_string": "pax-pair-response-v1\nbrg_21fe31dfa154a261\ndev_39f713d0a644253f\n1764600001\nworkstation-1\n0.1.0\nagy,hermes",
+      "signature_b64url": "g6l43oZ03jaW-MblZtySSJmDm8LchGXe2gxamN15RDkQbfnS63iy71r_5jtl0C6e42nfY5_qW9jF4KfO5-rABQ"
+    }
+  },
+  "http_requests": [
+    {
+      "id": "mcp_sse_get",
+      "description": "MCP SSE stream open (GET with empty body)",
+      "method": "GET",
+      "path": "/sse",
+      "query": "",
+      "normalized_path_and_query": "/sse",
+      "headers": {
+        "X-Pax-Device-Id": "dev_39f713d0a644253f",
+        "X-Pax-Timestamp": "1764600010",
+        "X-Pax-Nonce": "c3NlX25vbmNlXzAwMDAwMQ",
+        "X-Pax-Signature": "JB0qzjWo-61lEVSajfOWolzSFGzWlEJLnKUeTZW_vpi0-1HnZmf5QzctZxRJuocaohNMlmBxpKMtCb2BIfhVAQ"
+      },
+      "body_utf8": "",
+      "body_sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical_string": "pax-http-v1\nGET\n/sse\ndev_39f713d0a644253f\n1764600010\nc3NlX25vbmNlXzAwMDAwMQ\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature_b64url": "JB0qzjWo-61lEVSajfOWolzSFGzWlEJLnKUeTZW_vpi0-1HnZmf5QzctZxRJuocaohNMlmBxpKMtCb2BIfhVAQ"
+    },
+    {
+      "id": "mcp_jsonrpc_post",
+      "description": "MCP JSON-RPC POST with trailing slash and query string",
+      "method": "POST",
+      "path": "/messages/",
+      "query": "session_id=sess-42",
+      "normalized_path_and_query": "/messages/?session_id=sess-42",
+      "headers": {
+        "X-Pax-Device-Id": "dev_39f713d0a644253f",
+        "X-Pax-Timestamp": "1764600011",
+        "X-Pax-Nonce": "bXNnX25vbmNlXzAwMDAwMg",
+        "X-Pax-Signature": "HibxaptvPg-JhgaBuCBLhroeMxRh5PWKsl48NEAmctSPzikxTf_FB2iYuEg_AIHEa3wRiO8wqZem3reE1sReDg"
+      },
+      "body_utf8": "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{}}",
+      "body_sha256_hex": "17b0e4fe8898d0f7b668dd1437d3078266e8d170bc490ebbb012e2bbbcd7b913",
+      "canonical_string": "pax-http-v1\nPOST\n/messages/?session_id=sess-42\ndev_39f713d0a644253f\n1764600011\nbXNnX25vbmNlXzAwMDAwMg\n17b0e4fe8898d0f7b668dd1437d3078266e8d170bc490ebbb012e2bbbcd7b913",
+      "signature_b64url": "HibxaptvPg-JhgaBuCBLhroeMxRh5PWKsl48NEAmctSPzikxTf_FB2iYuEg_AIHEa3wRiO8wqZem3reE1sReDg"
+    },
+    {
+      "id": "rest_status_get_query",
+      "description": "REST GET with multiple query parameters and empty body",
+      "method": "GET",
+      "path": "/api/fleet/status",
+      "query": "include_profiles=true&limit=10",
+      "normalized_path_and_query": "/api/fleet/status?include_profiles=true&limit=10",
+      "headers": {
+        "X-Pax-Device-Id": "dev_39f713d0a644253f",
+        "X-Pax-Timestamp": "1764600012",
+        "X-Pax-Nonce": "c3RhdHVzX25vbmNlXzAwMDM",
+        "X-Pax-Signature": "dt_SbAekwo40jW56IDaCRFkHh2R8HzB50Em-YwvaTN-ZzW_dx-LNvNemYUdvoZQflAeh0AgnACB5bWnPUbrlBA"
+      },
+      "body_utf8": "",
+      "body_sha256_hex": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "canonical_string": "pax-http-v1\nGET\n/api/fleet/status?include_profiles=true&limit=10\ndev_39f713d0a644253f\n1764600012\nc3RhdHVzX25vbmNlXzAwMDM\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "signature_b64url": "dt_SbAekwo40jW56IDaCRFkHh2R8HzB50Em-YwvaTN-ZzW_dx-LNvNemYUdvoZQflAeh0AgnACB5bWnPUbrlBA"
+    },
+    {
+      "id": "rest_dispatch_post_utf8",
+      "description": "REST POST with UTF-8 JSON body",
+      "method": "POST",
+      "path": "/api/fleet/dispatch",
+      "query": "",
+      "normalized_path_and_query": "/api/fleet/dispatch",
+      "headers": {
+        "X-Pax-Device-Id": "dev_39f713d0a644253f",
+        "X-Pax-Timestamp": "1764600013",
+        "X-Pax-Nonce": "ZGlzcGF0Y2hfbm9uY2VfMDQ",
+        "X-Pax-Signature": "PIuHjGixTHFbukvkgIF_9bmTalf1_dleZQXFB61mf94zLlQPGXJZvcLmmef0wW_ndVz8tDZEOkGEz_kySr_JAA"
+      },
+      "body_utf8": "{\"target\":\"agy\",\"prompt\":\"Run tests — check café status\"}",
+      "body_sha256_hex": "46260ee8db43e77d0890e8541fdc7bf2a6501d757f8afec9274da355b6f79092",
+      "canonical_string": "pax-http-v1\nPOST\n/api/fleet/dispatch\ndev_39f713d0a644253f\n1764600013\nZGlzcGF0Y2hfbm9uY2VfMDQ\n46260ee8db43e77d0890e8541fdc7bf2a6501d757f8afec9274da355b6f79092",
+      "signature_b64url": "PIuHjGixTHFbukvkgIF_9bmTalf1_dleZQXFB61mf94zLlQPGXJZvcLmmef0wW_ndVz8tDZEOkGEz_kySr_JAA"
+    }
+  ]
+}

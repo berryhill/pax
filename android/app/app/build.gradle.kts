@@ -87,6 +87,7 @@ dependencies {
 
     // AndroidX Security
     implementation("androidx.security:security-crypto:1.1.0-alpha06")
+    implementation("com.google.crypto.tink:tink-android:1.8.0")
 
     // AndroidX Browser (for Custom Tabs in OAuth flow)
     implementation("androidx.browser:browser:1.7.0")
