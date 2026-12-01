@@ -10,20 +10,28 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uk.co.mrsheep.halive.core.AppLogger
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.control.PaxSheet
 import uk.co.mrsheep.halive.core.control.PaxTab
 import uk.co.mrsheep.halive.core.control.UiCommand
 import uk.co.mrsheep.halive.core.control.UiCommandBus
+import uk.co.mrsheep.halive.services.AppToolExecutor
+import uk.co.mrsheep.halive.services.ToolExecutor
 import uk.co.mrsheep.halive.services.bridge.BridgeHealthResult
 import uk.co.mrsheep.halive.services.bridge.BridgeMemoryItem
 import uk.co.mrsheep.halive.services.bridge.BridgeMemoryStatus
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillDetail
 import uk.co.mrsheep.halive.services.bridge.BridgeSkillSummary
 import uk.co.mrsheep.halive.services.control.AppControlRuntime
+import uk.co.mrsheep.halive.services.control.LocalDatabaseBackupResult
 import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.control.RedactedSettingsSnapshot
+import uk.co.mrsheep.halive.services.mcp.McpTool
+import uk.co.mrsheep.halive.services.mcp.ToolCallResult
+import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptBackupExporter
+import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 
 class LocalUiControlToolsTest {
 
@@ -36,6 +44,8 @@ class LocalUiControlToolsTest {
         var bargeInCalled = false
         var quickMessagesSent = mutableListOf<String>()
         var archivedCount = 0
+        var lastBackupShareRequested: Boolean? = null
+        var backupResultOverride: Result<LocalDatabaseBackupResult>? = null
         var memoryEnabled = true
         val memoryItems = mutableListOf(
             BridgeMemoryItem("mem_1", "s1", "fact", "Likes dark mode token=$fakeBearer", 1764590000.0)
@@ -54,6 +64,22 @@ class LocalUiControlToolsTest {
         override fun triggerBargeIn(): Boolean { bargeInCalled = true; return true }
         override fun sendQuickMessage(text: String): Boolean { quickMessagesSent.add(text); return true }
         override fun archiveTranscript(): Boolean { archivedCount++; return true }
+
+        override suspend fun backupLocalDatabase(share: Boolean): Result<LocalDatabaseBackupResult> {
+            lastBackupShareRequested = share
+            return backupResultOverride ?: Result.success(
+                LocalDatabaseBackupResult(
+                    fileName = "pax-transcripts-20261201-163000.db",
+                    exportLocation = "Downloads/Pax/pax-transcripts-20261201-163000.db",
+                    sizeBytes = 65536L,
+                    snapshotMethod = "vacuum_into",
+                    integrityCheck = "ok",
+                    sessionCount = 4,
+                    turnCount = 38,
+                    shareSheetOpened = share
+                )
+            )
+        }
 
         override suspend fun getMemoryStatus() = Result.success(BridgeMemoryStatus(memoryEnabled, memoryItems.size))
         override suspend fun setBridgeMemoryEnabled(enabled: Boolean): Result<BridgeMemoryStatus> {
@@ -146,7 +172,7 @@ class LocalUiControlToolsTest {
             "toggle_camera", "flip_camera", "select_video_source", "trigger_barge_in",
             "archive_transcript", "clear_transcript", "send_quick_message", "restart_session",
             // 3. History & Memory
-            "open_history_transcript", "star_transcript", "get_memory_status",
+            "open_history_transcript", "star_transcript", "backup_local_database", "get_memory_status",
             "toggle_bridge_memory", "list_memory_items", "forget_memory_item",
             // 4. Fleet & Rooms
             "inspect_fleet_job", "open_fleet_room", "interrupt_fleet_room",
@@ -258,5 +284,93 @@ class LocalUiControlToolsTest {
         val memText = tools["list_memory_items"]!!.execute("list_memory_items", emptyMap()).content.first().text!!
         assertFalse(memText.contains(runtime.fakeBearer))
         assertTrue(memText.contains("[REDACTED]"))
+    }
+
+    @Test
+    fun backupLocalDatabaseExportsHeadlesslyByDefaultAndSupportsShareSheet() = runBlocking {
+        val runtime = FakeAppControlRuntime()
+        val tools = LocalUiControlToolProvider.buildAll(runtime)
+        val tool = tools["backup_local_database"]!!
+
+        val headless = tool.execute("backup_local_database", emptyMap())
+        assertFalse(headless.isError == true)
+        assertEquals(false, runtime.lastBackupShareRequested)
+        val headlessText = headless.content.first().text!!
+        assertTrue(headlessText.contains("\"ok\":true"))
+        assertTrue(headlessText.contains("\"file_name\":\"pax-transcripts-20261201-163000.db\""))
+        assertTrue(headlessText.contains("\"export_location\":\"Downloads/Pax/pax-transcripts-20261201-163000.db\""))
+        assertTrue(headlessText.contains("\"size_bytes\":65536"))
+        assertTrue(headlessText.contains("\"snapshot_method\":\"vacuum_into\""))
+        assertTrue(headlessText.contains("\"integrity_check\":\"ok\""))
+        assertTrue(headlessText.contains("\"session_count\":4"))
+        assertTrue(headlessText.contains("\"turn_count\":38"))
+        assertTrue(headlessText.contains("\"share_sheet_opened\":false"))
+
+        val withShare = tool.execute("backup_local_database", mapOf("share" to JsonPrimitive(true)))
+        assertFalse(withShare.isError == true)
+        assertEquals(true, runtime.lastBackupShareRequested)
+        assertTrue(withShare.content.first().text!!.contains("\"share_sheet_opened\":true"))
+
+        runtime.backupResultOverride = Result.failure(IllegalStateException("SQLite integrity check failed"))
+        val failed = tool.execute("backup_local_database", emptyMap())
+        assertTrue(failed.isError == true)
+        assertTrue(failed.content.first().text!!.contains("integrity check failed"))
+    }
+
+    @Test
+    fun snapshotMethodSelectsVacuumIntoOnApi30PlusAndWalFallbackBelow() {
+        assertEquals(PhoneTranscriptStore.SNAPSHOT_METHOD_VACUUM_INTO, PhoneTranscriptStore.snapshotMethodForSdk(30))
+        assertEquals(PhoneTranscriptStore.SNAPSHOT_METHOD_VACUUM_INTO, PhoneTranscriptStore.snapshotMethodForSdk(35))
+        assertEquals(PhoneTranscriptStore.SNAPSHOT_METHOD_WAL_CHECKPOINT_COPY, PhoneTranscriptStore.snapshotMethodForSdk(29))
+        assertEquals(PhoneTranscriptStore.SNAPSHOT_METHOD_WAL_CHECKPOINT_COPY, PhoneTranscriptStore.snapshotMethodForSdk(26))
+
+        val fileName = PhoneTranscriptBackupExporter.formatBackupFileName(1764604200000L)
+        assertTrue("Unexpected backup filename format: $fileName", Regex("^pax-transcripts-\\d{8}-\\d{6}\\.db$").matches(fileName))
+    }
+
+    @Test
+    fun appToolExecutorFlushesPendingVoiceTurnBeforeRunningBackupLocalDatabase() = runBlocking {
+        val events = mutableListOf<String>()
+        val runtime = object : AppControlRuntime by FakeAppControlRuntime() {
+            override suspend fun backupLocalDatabase(share: Boolean): Result<LocalDatabaseBackupResult> {
+                events.add("backup:$share")
+                return Result.success(
+                    LocalDatabaseBackupResult(
+                        fileName = "pax-transcripts-20261201-163000.db",
+                        exportLocation = "Downloads/Pax/pax-transcripts-20261201-163000.db",
+                        sizeBytes = 4096L,
+                        snapshotMethod = "vacuum_into",
+                        integrityCheck = "ok",
+                        sessionCount = 1,
+                        turnCount = 2,
+                        shareSheetOpened = share
+                    )
+                )
+            }
+        }
+        val logger = object : AppLogger {
+            override fun addLogEntry(log: LogEntry) {}
+            override fun addModelTranscription(chunk: String, isThought: Boolean) {}
+            override fun addUserTranscription(chunk: String) {}
+            override fun addToolCallToTranscript(toolName: String, targetName: String?, parameters: String, success: Boolean, result: String) {}
+            override suspend fun flushPendingVoiceTurnAndSync(syncToBridge: Boolean, timeoutMs: Long) {
+                events.add("flush:syncToBridge=$syncToBridge")
+            }
+        }
+        val dummyRemote = object : ToolExecutor {
+            override suspend fun callTool(name: String, arguments: Map<String, kotlinx.serialization.json.JsonElement>): ToolCallResult =
+                error("Should not invoke remote executor for local tool")
+            override suspend fun getTools(): List<McpTool> = emptyList()
+        }
+        val executor = AppToolExecutor(
+            toolExecutor = dummyRemote,
+            logger = logger,
+            setUIState = {},
+            localTools = LocalUiControlToolProvider.buildAll(runtime)
+        )
+
+        val result = executor.callTool("backup_local_database", emptyMap())
+        assertFalse(result.isError == true)
+        assertEquals(listOf("flush:syncToBridge=false", "backup:false"), events)
     }
 }
