@@ -196,6 +196,17 @@ class RoomManager:
         self._rooms: dict[str, Room] = {}
         self._active_room_by_session: dict[str, str] = {}
 
+    def update_timers(
+        self,
+        *,
+        disconnect_grace_sec: float | None = None,
+        idle_ttl_sec: float | None = None,
+    ) -> None:
+        if disconnect_grace_sec is not None:
+            self._disconnect_grace_sec = max(0.0, float(disconnect_grace_sec))
+        if idle_ttl_sec is not None:
+            self._idle_ttl_sec = max(0.0, float(idle_ttl_sec))
+
     def _cancel_disconnect_timer(self, room: Room) -> None:
         timer = room._disconnect_timer
         room._disconnect_timer = None

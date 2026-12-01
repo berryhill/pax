@@ -37,6 +37,7 @@ from .pairing import (
 )
 from .protocol import ErrorCode, ProtocolError
 from .rooms import RoomManager
+from .runtime_config import ConfigValidationError, RuntimeConfigStore
 from .skills import SkillRegistry
 from .voices import (
     DEFAULT_VOICE,
@@ -315,6 +316,97 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
             },
             "required": ["message"],
+        },
+    },
+    {
+        "name": "get_bridge_config",
+        "description": (
+            "Inspect the bridge's current effective operational configuration (timeouts, effort, "
+            "room TTLs, feature flags, remote agents), active runtime overrides vs startup defaults, "
+            "and allowed bounds. Protected Tier-0 secrets and bootstrap paths are never exposed."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of specific setting keys to inspect (e.g. ['agy_timeout_sec', 'hermes_run_budget_sec']).",
+                },
+            },
+        },
+    },
+    {
+        "name": "update_bridge_config",
+        "description": (
+            "Hot-apply one or more bounded bridge runtime settings (such as agy_timeout_sec, "
+            "hermes_run_budget_sec, agy_effort, heartbeat_interval_sec, max_job_history, "
+            "room_disconnect_grace_sec, room_idle_ttl_sec, memory_chars, enable_agy, enable_doer) "
+            "without restarting the bridge. Changes persist atomically across restarts. "
+            "Privileged Tier-2 settings (agy_skip_permissions, remote_agy_skip_permissions, "
+            "remote_ssh_host) require confirmed=true after explicit user confirmation."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "updates": {
+                    "type": "object",
+                    "description": "Map of setting keys to new values (e.g. {'agy_timeout_sec': 1800}).",
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Must be true after explicit user confirmation when modifying Tier-2 settings.",
+                },
+            },
+            "required": ["updates"],
+        },
+    },
+    {
+        "name": "reset_bridge_config",
+        "description": (
+            "Revert one or more bridge runtime config overrides (or all overrides if keys is omitted) "
+            "back to startup .env defaults and hot-apply immediately."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "keys": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Optional list of setting keys to reset. Omit to reset all runtime overrides.",
+                },
+            },
+        },
+    },
+    {
+        "name": "manage_fleet_agents",
+        "description": (
+            "List, update, enable, disable, add, or remove remote SSH fleet agent profiles. "
+            "Operational updates (timeout_sec, description, aliases, requires_approval, enable/disable) "
+            "hot-apply immediately. Adding/removing agents or changing ssh_host requires confirmed=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["list", "update", "enable", "disable", "add", "remove"],
+                    "description": "Action to perform on remote fleet agent profiles.",
+                },
+                "name": {
+                    "type": "string",
+                    "description": "Target remote agent name (required for all actions except 'list').",
+                },
+                "updates": {
+                    "type": "object",
+                    "description": "Fields for 'update' or 'add' (timeout_sec, description, aliases, requires_approval, ssh_host, profile, enabled).",
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Must be true after explicit user confirmation for 'add', 'remove', or changing 'ssh_host'.",
+                },
+            },
+            "required": ["action"],
         },
     },
 ]
@@ -608,6 +700,11 @@ def _audit_event(event_type: str, data: dict[str, Any]) -> None:
             "agent",
             "status",
             "room_id",
+            "caller",
+            "action",
+            "changes",
+            "reset_keys",
+            "confirmed",
         ):
             if k in data and data[k] is not None:
                 safe_fields[k] = data[k]
@@ -718,19 +815,37 @@ async def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> PairedDevic
     )
 
 
+def _format_caller_identity(
+    device: PairedDevice | None,
+    *,
+    transport: str,
+    session_id: str | None = None,
+) -> str:
+    if device is not None:
+        return f"device:{device.device_id}"
+    if session_id:
+        return f"{transport}:{session_id[:8]}"
+    return transport
+
+
 def create_app(config: BridgeConfig | None = None) -> FastAPI:
-    cfg = config or BridgeConfig.from_env()
-    namespace = cfg.context_namespace
+    base_cfg = config or BridgeConfig.from_env()
+    namespace = base_cfg.context_namespace
     raw_env_data_dir = os.getenv("FLEET_DATA_DIR", "").strip()
-    data_dir = cfg.data_dir or (
+    data_dir = base_cfg.data_dir or (
         Path(raw_env_data_dir).expanduser() if raw_env_data_dir else resolve_default_data_dir()
     )
+    config_store = RuntimeConfigStore(base_cfg, data_dir)
+
+    def current_cfg() -> BridgeConfig:
+        return config_store.effective_config
+
+    cfg = current_cfg()
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
     identity = load_or_create_bridge_identity(data_dir)
     device_registry = DeviceRegistry(data_dir)
-    auth_verifier = BridgeAuthVerifier(cfg=cfg, registry=device_registry)
-    bridge_display_name = resolve_bridge_name(cfg)
-    bridge_runtimes = resolve_enabled_runtimes(cfg)
+    auth_verifier = BridgeAuthVerifier(cfg=base_cfg, registry=device_registry)
+    bridge_display_name = resolve_bridge_name(base_cfg)
     session_incognito: dict[str, bool] = {}
     pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str], RoomManager]] = {}
     warm_sessions: dict[tuple[str, int], tuple[str, float]] = {}
@@ -759,7 +874,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         if pools:
             return next(iter(pools.values()))[0].list_agents()
         registry = build_default_registry(
-            cfg,
+            current_cfg(),
             skill_loader=skills.load,
             discovered_remote_agents=discovered_remote_agents,
         )
@@ -784,14 +899,15 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         return result
 
     def _get_pool(sid: str, private: bool) -> tuple[JobManager, dict[str, str], RoomManager, int]:
+        eff = current_cfg()
         enabled, epoch = memory.settings(namespace)
         ephemeral = private or not enabled
         key = (namespace, epoch, sid if ephemeral else None)
         if key not in pools:
             scoped = replace(
-                cfg,
-                hermes_session=None if ephemeral else f"{cfg.hermes_session}-e{epoch}",
-                hermes_doer_session=None if ephemeral else f"{cfg.hermes_doer_session}-e{epoch}",
+                eff,
+                hermes_session=None if ephemeral else f"{eff.hermes_session}-e{epoch}",
+                hermes_doer_session=None if ephemeral else f"{eff.hermes_doer_session}-e{epoch}",
             )
             origins: dict[str, str] = {}
 
@@ -888,7 +1004,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                     discovered_remote_agents=discovered_remote_agents,
                 ),
                 notify,
-                cfg.max_job_history,
+                eff.max_job_history,
                 memory=memory,
                 namespace=namespace,
                 ephemeral=ephemeral,
@@ -896,12 +1012,41 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             pool_rooms_inst = RoomManager(
                 pool_jobs_inst,
                 notify_room,
-                disconnect_grace_sec=cfg.room_disconnect_grace_sec,
-                idle_ttl_sec=cfg.room_idle_ttl_sec,
+                disconnect_grace_sec=eff.room_disconnect_grace_sec,
+                idle_ttl_sec=eff.room_idle_ttl_sec,
             )
             pools[key] = (pool_jobs_inst, origins, pool_rooms_inst)
         pool_jobs, pool_origins, pool_rooms = pools[key]
         return pool_jobs, pool_origins, pool_rooms, epoch
+
+    def _apply_live_config() -> BridgeConfig:
+        eff = current_cfg()
+        app.state.config = eff
+        memory.set_memory_chars(eff.memory_chars)
+        voice_previews.update_settings(
+            model=eff.voice_preview_model,
+            default_text=eff.voice_preview_text,
+        )
+        for (_pool_ns, pool_epoch, pool_sid), (pool_jobs, _, pool_rooms) in list(pools.items()):
+            ephemeral = pool_sid is not None
+            scoped = replace(
+                eff,
+                hermes_session=None if ephemeral else f"{eff.hermes_session}-e{pool_epoch}",
+                hermes_doer_session=None if ephemeral else f"{eff.hermes_doer_session}-e{pool_epoch}",
+            )
+            pool_jobs.refresh_adapters(
+                build_default_registry(
+                    scoped,
+                    skill_loader=skills.load,
+                    discovered_remote_agents=discovered_remote_agents,
+                )
+            )
+            pool_jobs.set_max_history(eff.max_job_history)
+            pool_rooms.update_timers(
+                disconnect_grace_sec=eff.room_disconnect_grace_sec,
+                idle_ttl_sec=eff.room_idle_ttl_sec,
+            )
+        return eff
 
     def manager(sid: str, private: bool) -> tuple[JobManager, dict[str, str], int]:
         pool_jobs, pool_origins, _, epoch = _get_pool(sid, private)
@@ -959,7 +1104,9 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             status_code=error_status_for_code(exc.code),
         )
 
-    app.state.config = cfg
+    app.state.config = current_cfg()
+    app.state.runtime_config = config_store
+    app.state.apply_live_config = _apply_live_config
     app.state.identity = identity
     app.state.device_registry = device_registry
     app.state.auth_verifier = auth_verifier
@@ -1029,6 +1176,82 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         except VoiceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         return JSONResponse({"cleared": cleared})
+
+    @app.get("/api/v1/config")
+    async def get_runtime_config(
+        request: Request,
+        keys: str | None = Query(default=None, description="Optional comma-separated config keys"),
+    ) -> JSONResponse:
+        await verify_bridge_auth(request, current_cfg())
+        key_list: list[str] | None = None
+        if keys is not None and keys.strip():
+            key_list = [k.strip() for k in keys.split(",") if k.strip()]
+        try:
+            return JSONResponse(config_store.snapshot(key_list))
+        except ConfigValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    @app.patch("/api/v1/config")
+    async def patch_runtime_config(request: Request) -> JSONResponse:
+        device = await verify_bridge_auth(request, current_cfg())
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+        updates = body.get("updates")
+        if not isinstance(updates, dict) or not updates:
+            raise HTTPException(status_code=422, detail="'updates' must be a non-empty object")
+        confirmed = bool(body.get("confirmed", False))
+        try:
+            result = config_store.apply_updates(updates, confirmed=confirmed)
+        except ConfigValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        if result.get("applied"):
+            _apply_live_config()
+            _audit_event(
+                "config_change",
+                {
+                    "caller": _format_caller_identity(device, transport="rest"),
+                    "action": "update",
+                    "changes": result.get("changes", {}),
+                    "confirmed": confirmed,
+                },
+            )
+        return JSONResponse(result)
+
+    @app.post("/api/v1/config/reset")
+    async def reset_runtime_config(request: Request) -> JSONResponse:
+        device = await verify_bridge_auth(request, current_cfg())
+        raw_body = await request.body()
+        keys: list[str] | None = None
+        if raw_body.strip():
+            try:
+                body = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+            if not isinstance(body, dict):
+                raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+            if "keys" in body and body["keys"] is not None:
+                if not isinstance(body["keys"], list):
+                    raise HTTPException(status_code=422, detail="'keys' must be a list of strings")
+                keys = [str(k) for k in body["keys"]]
+        try:
+            result = config_store.reset(keys)
+        except ConfigValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        _apply_live_config()
+        _audit_event(
+            "config_change",
+            {
+                "caller": _format_caller_identity(device, transport="rest"),
+                "action": "reset",
+                "reset_keys": result.get("reset_keys", []),
+                "changes": result.get("changes", {}),
+            },
+        )
+        return JSONResponse(result)
 
     @app.get("/api/v1/memory/settings")
     async def settings(request: Request):
@@ -1464,7 +1687,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 registry=device_registry,
                 bridge_name=bridge_display_name,
                 bridge_version=SERVER_INFO["version"],
-                runtimes=bridge_runtimes,
+                runtimes=resolve_enabled_runtimes(current_cfg()),
             )
         except ProtocolError as exc:
             return JSONResponse(
@@ -1564,7 +1787,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         break
                     try:
                         payload = await asyncio.wait_for(
-                            queue.get(), timeout=cfg.heartbeat_interval_sec
+                            queue.get(), timeout=current_cfg().heartbeat_interval_sec
                         )
                         encoded = json.dumps(payload, separators=(",", ":"))
                         yield f"event: message\ndata: {encoded}\n\n"
@@ -1582,7 +1805,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                             "Detached room(s) %s after SSE session %s closed (grace=%.0fs)",
                             ", ".join(detached),
                             session_id[:8],
-                            cfg.room_disconnect_grace_sec,
+                            current_cfg().room_disconnect_grace_sec,
                         )
 
         return StreamingResponse(
@@ -1600,7 +1823,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         session_id: str = Query(..., description="SSE session_id from endpoint event"),
     ) -> Response:
-        await verify_bridge_auth(request, cfg)
+        device = await verify_bridge_auth(request, current_cfg())
         if session_id not in session_incognito:
             raise HTTPException(404, "Unknown or expired MCP SSE session")
         queue = sessions.get(session_id)
@@ -1640,10 +1863,13 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             epoch,
             warm_sessions,
             rooms=scoped_rooms,
-            agy_bin=cfg.agy_bin,
+            agy_bin=current_cfg().agy_bin,
             browser_hub=browser_hub,
             bridge_id=identity.bridge_id,
             bridge_name=bridge_display_name,
+            config_store=config_store,
+            on_config_change=_apply_live_config,
+            caller=_format_caller_identity(device, transport="mcp", session_id=session_id),
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -1670,6 +1896,9 @@ async def _handle_rpc_request(
     browser_hub: BrowserHub | None = None,
     bridge_id: str = "",
     bridge_name: str = "",
+    config_store: RuntimeConfigStore | None = None,
+    on_config_change: Any | None = None,
+    caller: str = "",
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
@@ -1858,6 +2087,20 @@ async def _handle_rpc_request(
             )
         elif tool_name in ("browser_status", "browser_inspect", "browser_command"):
             result_obj, is_error = await _execute_browser_tool(tool_name, arguments, browser_hub)
+        elif tool_name in (
+            "get_bridge_config",
+            "update_bridge_config",
+            "reset_bridge_config",
+            "manage_fleet_agents",
+        ):
+            result_obj, is_error = _execute_config_tool(
+                tool_name,
+                arguments,
+                config_store=config_store,
+                on_config_change=on_config_change,
+                caller=caller or f"mcp:{session_id[:8]}",
+                session_id=session_id,
+            )
         else:
             original = str(arguments.get("prompt", ""))
             effective_agent: str | None = None
@@ -1965,6 +2208,103 @@ async def _handle_rpc_request(
             "message": f"Method not found: {method}",
         },
     }
+
+
+def _execute_config_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    config_store: RuntimeConfigStore | None,
+    on_config_change: Any | None,
+    caller: str,
+    session_id: str,
+) -> tuple[dict[str, Any], bool]:
+    if config_store is None:
+        return {"error": "Runtime config store is unavailable"}, True
+
+    try:
+        if tool_name == "get_bridge_config":
+            raw_keys = arguments.get("keys")
+            keys: list[str] | None = None
+            if raw_keys is not None:
+                if not isinstance(raw_keys, list):
+                    return {"error": "'keys' must be a list of setting names."}, True
+                keys = [str(k) for k in raw_keys]
+            return config_store.snapshot(keys), False
+
+        if tool_name == "update_bridge_config":
+            updates = arguments.get("updates")
+            confirmed = bool(arguments.get("confirmed", False))
+            result = config_store.apply_updates(updates, confirmed=confirmed)
+            if result.get("applied"):
+                if on_config_change is not None:
+                    on_config_change()
+                _audit_event(
+                    "config_change",
+                    {
+                        "session_id": session_id,
+                        "caller": caller,
+                        "action": "update",
+                        "changes": result.get("changes", {}),
+                        "confirmed": confirmed,
+                    },
+                )
+            return result, False
+
+        if tool_name == "reset_bridge_config":
+            raw_keys = arguments.get("keys")
+            keys = None
+            if raw_keys is not None:
+                if not isinstance(raw_keys, list):
+                    return {"error": "'keys' must be a list of setting names."}, True
+                keys = [str(k) for k in raw_keys]
+            result = config_store.reset(keys)
+            if on_config_change is not None:
+                on_config_change()
+            _audit_event(
+                "config_change",
+                {
+                    "session_id": session_id,
+                    "caller": caller,
+                    "action": "reset",
+                    "reset_keys": result.get("reset_keys", []),
+                    "changes": result.get("changes", {}),
+                },
+            )
+            return result, False
+
+        if tool_name == "manage_fleet_agents":
+            action = str(arguments.get("action") or "").strip().lower()
+            name = arguments.get("name")
+            updates = arguments.get("updates")
+            if updates is not None and not isinstance(updates, dict):
+                return {"error": "'updates' must be an object."}, True
+            confirmed = bool(arguments.get("confirmed", False))
+            result = config_store.manage_remote_agent(
+                action,
+                name=str(name) if name is not None else None,
+                updates=updates,
+                confirmed=confirmed,
+            )
+            if result.get("applied"):
+                if on_config_change is not None:
+                    on_config_change()
+                _audit_event(
+                    "config_change",
+                    {
+                        "session_id": session_id,
+                        "caller": caller,
+                        "action": f"fleet_agent_{action}",
+                        "agent": result.get("agent"),
+                        "changes": result.get("changes", {}),
+                        "confirmed": confirmed,
+                    },
+                )
+            return result, False
+
+        return {"error": f"Unknown config tool: {tool_name}"}, True
+    except ConfigValidationError as exc:
+        return {"error": str(exc)}, True
 
 
 async def _execute_browser_tool(

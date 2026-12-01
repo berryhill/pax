@@ -146,6 +146,19 @@ class VoicePreviewService:
         self._synthesizer = synthesizer
         self._locks: dict[str, asyncio.Lock] = {}
 
+    def update_settings(
+        self,
+        *,
+        model: str | None = None,
+        default_text: str | None = None,
+    ) -> None:
+        if model is not None:
+            cleaned_model = model.strip()
+            if cleaned_model:
+                self.model = cleaned_model
+        if default_text is not None:
+            self.default_text = default_text.strip()
+
     def is_configured(self, request_api_key: str = "") -> bool:
         return bool((request_api_key or self.api_key).strip() or self._synthesizer is not None)
 
