@@ -14,6 +14,7 @@ EXPECTED_BUNDLED_SKILLS = {
     "web-search-ddg",
     "termux-host",
     "fleet-triage",
+    "spotify-control",
 }
 
 
@@ -58,3 +59,52 @@ def test_manifest_and_bundled_skills_parse_and_load():
     search_res = registry.search("duckduckgo web search")
     matched_names = [r["name"] for r in search_res["results"]]
     assert "web-search-ddg" in matched_names
+
+
+def test_spotify_control_skill_and_helper_script():
+    import json
+    import subprocess
+    import sys
+
+    registry = SkillRegistry([("voice", SKILLS_ROOT)])
+
+    search_res = registry.search("spotify play music android")
+    matched_names = [r["name"] for r in search_res["results"]]
+    assert "spotify-control" in matched_names
+
+    loaded = registry.load("spotify-control")
+    assert loaded["found"] is True
+    assert loaded["truncated"] is False
+    assert "scripts/: spotify_ctl.py" in loaded.get("bundled_files", [])
+
+    script_path = SKILLS_ROOT / "spotify-control" / "scripts" / "spotify_ctl.py"
+    assert script_path.is_file()
+
+    proc = subprocess.run(
+        [sys.executable, str(script_path), "--backend", "intent", "--dry-run", "play-query", "Daft Punk"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload = json.loads(proc.stdout)
+    assert payload["ok"] is True
+    assert payload["dry_run"] is True
+    assert payload["command"][:4] == ["am", "start", "-a", "android.media.action.MEDIA_PLAY_FROM_SEARCH"]
+    assert "Daft Punk" in payload["command"]
+
+    proc_next = subprocess.run(
+        [sys.executable, str(script_path), "--backend", "intent", "--dry-run", "next"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    payload_next = json.loads(proc_next.stdout)
+    assert payload_next["ok"] is True
+    assert payload_next["command"] == [
+        "am",
+        "broadcast",
+        "-a",
+        "com.spotify.mobile.android.ui.widget.NEXT",
+        "-p",
+        "com.spotify.music",
+    ]

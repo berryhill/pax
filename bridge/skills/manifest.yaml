@@ -37,3 +37,10 @@ skills:
     platforms:
       - termux
       - linux
+  - name: spotify-control
+    version: "1.0.0"
+    path: spotify-control/SKILL.md
+    required_mcp: []
+    platforms:
+      - termux
+      - linux
