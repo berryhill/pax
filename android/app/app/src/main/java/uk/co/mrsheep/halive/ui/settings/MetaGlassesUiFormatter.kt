@@ -108,6 +108,31 @@ object MetaGlassesUiFormatter {
         val lower = message?.lowercase().orEmpty()
         return lower.contains("unregistered") ||
             lower.contains("not registered") ||
+            lower.contains("not_registered") ||
             lower.contains("registration")
+    }
+
+    fun recoveryInstructionForCaptureError(message: String?): String {
+        val lower = message?.lowercase().orEmpty()
+        return when {
+            isUnregisteredErrorMessage(message) ->
+                "No photo was taken. Your Meta glasses are not registered yet. Open Pax Settings and tap 'Register Meta Glasses' to link them in the Meta AI app, then try again."
+            lower.contains("permission") || lower.contains("capability_denied") || lower.contains("unauthorized") ->
+                "No photo was taken. Meta glasses camera permission is not granted. Open Pax Settings and tap 'Grant Camera Permission' in the Meta Glasses section, then try again."
+            lower.contains("hinge_closed") || lower.contains("hinge") ->
+                "No photo was taken. Your Meta glasses appear folded or closed. Open and put on your glasses, then try again."
+            lower.contains("update_required") || lower.contains("insufficient_sdk_version") || lower.contains("out_of_stu_range") ->
+                "No photo was taken. Your Meta AI app or glasses firmware needs an update before Pax can connect."
+            lower.contains("battery_critical") || lower.contains("battery_low") ->
+                "No photo was taken. Your Meta glasses battery is too low to capture a photo."
+            lower.contains("thermal") || lower.contains("peak_power") ->
+                "No photo was taken. Your Meta glasses are too warm or power-limited right now. Let them cool down and try again."
+            lower.contains("session_already_exists") ->
+                "No photo was taken. A previous Meta glasses session was still closing. Wait a moment and try again."
+            lower.contains("no_eligible_device") || lower.contains("device_disconnected") || lower.contains("dwa_unavailable") ->
+                "No photo was taken. Your Meta glasses are not currently reachable via the Meta AI app. Check that they are powered on, unfolded, and connected in Meta AI, then try again."
+            else ->
+                "No photo was taken. Check your Meta glasses connection and try again."
+        }
     }
 }
