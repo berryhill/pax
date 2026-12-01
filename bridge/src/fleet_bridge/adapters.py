@@ -689,7 +689,7 @@ def build_default_registry(
         hermes_bin=config.hermes_bin,
         profile=None,
         session_prefix=config.hermes_session,
-        rotate_daily=True,
+        rotate_daily=config.hermes_rotate_daily,
         workdir=config.workdir,
         run_budget_sec=config.hermes_run_budget_sec,
     )
@@ -719,7 +719,7 @@ def build_default_registry(
             hermes_bin=config.hermes_bin,
             profile="doer",
             session_prefix=config.hermes_doer_session,
-            rotate_daily=True,
+            rotate_daily=config.hermes_rotate_daily,
             workdir=config.workdir,
             run_budget_sec=config.hermes_run_budget_sec,
         )

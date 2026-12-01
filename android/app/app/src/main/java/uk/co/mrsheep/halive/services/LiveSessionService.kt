@@ -30,6 +30,7 @@ import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.AppLogger
 import uk.co.mrsheep.halive.services.CameraEntity
 import uk.co.mrsheep.halive.core.DummyToolsConfig
+import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.TranscriptItem
@@ -45,6 +46,8 @@ import uk.co.mrsheep.halive.services.mcp.McpProperty
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import uk.co.mrsheep.halive.services.mcp.ToolCallResult
 import uk.co.mrsheep.halive.services.mcp.ToolContent
+import uk.co.mrsheep.halive.services.mcp.VoiceContextTurn
+import uk.co.mrsheep.halive.services.mcp.postFleetContextTurns
 import uk.co.mrsheep.halive.ui.MainActivity
 import uk.co.mrsheep.halive.ui.UiState
 
@@ -69,6 +72,7 @@ class LiveSessionService : Service(), AppLogger {
 
     // Service scope for coroutines
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private val contextSyncScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // Session components
     private var conversationService: ConversationService? = null
@@ -76,6 +80,17 @@ class LiveSessionService : Service(), AppLogger {
     private var toolExecutor: ToolExecutor? = null
     private var currentProfile: Profile? = null
     private var allowedModelCameras: Set<String> = emptySet()
+
+    // Buffered spoken turn state for syncing finalized turns to /api/v1/context/turns
+    private val turnBufferLock = Any()
+    private var pendingTurnSpeaker: TranscriptionSpeaker? = null
+    private var pendingTurnText = StringBuilder()
+    private var pendingTurnId: String = ""
+    private var pendingTurnTs: Double = 0.0
+    @Volatile
+    private var activeFleetSessionId: String = java.util.UUID.randomUUID().toString()
+    @Volatile
+    private var activeFleetIncognito: Boolean = false
 
     // State flows
     private val _transcriptionLogs = MutableStateFlow<List<TranscriptItem>>(emptyList())
@@ -243,10 +258,13 @@ class LiveSessionService : Service(), AppLogger {
                 // Create fresh MCP connection to the Fleet MCP SSE bridge
                 val fleetUrl = app.fleetBaseUrl
                     ?: throw IllegalStateException("Fleet MCP URL not configured")
+                val incognitoMode = FleetConfig.incognito(this@LiveSessionService)
+                activeFleetIncognito = incognitoMode
+                resetPendingVoiceTurn()
                 val mcp = McpClientManager(
                     baseUrl = fleetUrl,
                     bearerToken = app.fleetBearerToken,
-                    incognito = uk.co.mrsheep.halive.core.FleetConfig.incognito(this@LiveSessionService),
+                    incognito = incognitoMode,
                     sharedHttpClient = app.sharedHttpClient,
                     onServerNotification = { summary ->
                         serviceScope.launch {
@@ -281,6 +299,7 @@ class LiveSessionService : Service(), AppLogger {
                 )
                 mcp.connect()
                 mcpClient = mcp
+                activeFleetSessionId = mcp.currentSessionId
 
                 val localTools = getLocalTools()
 
@@ -416,6 +435,9 @@ class LiveSessionService : Service(), AppLogger {
             _connectionState.value = UiState.Error("Failed to stop session: ${e.message}")
         }
 
+        // Flush any remaining finalized voice turn before tearing down MCP
+        flushPendingVoiceTurn()
+
         // Clean up MCP connection
         toolExecutor = null
         mcpClient?.shutdown()
@@ -540,11 +562,83 @@ class LiveSessionService : Service(), AppLogger {
         _toolLogs.value += log
     }
 
+    private fun resetPendingVoiceTurn() {
+        synchronized(turnBufferLock) {
+            pendingTurnSpeaker = null
+            pendingTurnText.clear()
+            pendingTurnId = ""
+            pendingTurnTs = 0.0
+        }
+    }
+
+    private fun bufferSpeechChunk(speaker: TranscriptionSpeaker, chunk: String) {
+        if (chunk.isEmpty()) return
+        val completed: VoiceContextTurn? = synchronized(turnBufferLock) {
+            var flushed: VoiceContextTurn? = null
+            if (pendingTurnSpeaker != null && pendingTurnSpeaker != speaker) {
+                flushed = takePendingTurnLocked()
+            }
+            if (pendingTurnSpeaker == null) {
+                pendingTurnSpeaker = speaker
+                pendingTurnId = java.util.UUID.randomUUID().toString()
+                pendingTurnTs = System.currentTimeMillis() / 1000.0
+            }
+            pendingTurnText.append(chunk)
+            flushed
+        }
+        if (completed != null) {
+            dispatchContextTurnAsync(completed)
+        }
+    }
+
+    private fun flushPendingVoiceTurn() {
+        val completed = synchronized(turnBufferLock) { takePendingTurnLocked() }
+        if (completed != null) {
+            dispatchContextTurnAsync(completed)
+        }
+    }
+
+    private fun takePendingTurnLocked(): VoiceContextTurn? {
+        val speaker = pendingTurnSpeaker ?: return null
+        val text = pendingTurnText.toString().trim()
+        val id = pendingTurnId
+        val ts = pendingTurnTs
+        pendingTurnSpeaker = null
+        pendingTurnText.clear()
+        pendingTurnId = ""
+        pendingTurnTs = 0.0
+        if (text.isEmpty()) return null
+        val role = if (speaker == TranscriptionSpeaker.USER) "user" else "assistant"
+        return VoiceContextTurn(id = id, role = role, text = text, ts = ts)
+    }
+
+    private fun dispatchContextTurnAsync(turn: VoiceContextTurn) {
+        val app = application as? HAGeminiApp ?: return
+        val fleetUrl = app.fleetBaseUrl ?: return
+        val incognito = activeFleetIncognito || FleetConfig.incognito(this)
+        if (incognito) return
+        val token = app.fleetBearerToken
+        val sessionId = activeFleetSessionId
+        contextSyncScope.launch {
+            postFleetContextTurns(
+                sharedHttpClient = app.sharedHttpClient,
+                baseUrl = fleetUrl,
+                bearerToken = token,
+                incognito = incognito,
+                sessionId = sessionId,
+                turns = listOf(turn)
+            )
+        }
+    }
+
     override fun addModelTranscription(chunk: String, isThought: Boolean) {
         _transcriptionLogs.value += TranscriptItem.Speech(
             speaker = if (isThought) TranscriptionSpeaker.MODELTHOUGHT else TranscriptionSpeaker.MODEL,
             chunk = chunk,
         )
+        if (!isThought) {
+            bufferSpeechChunk(TranscriptionSpeaker.MODEL, chunk)
+        }
     }
 
     override fun addUserTranscription(chunk: String) {
@@ -552,9 +646,11 @@ class LiveSessionService : Service(), AppLogger {
             speaker = TranscriptionSpeaker.USER,
             chunk = chunk,
         )
+        bufferSpeechChunk(TranscriptionSpeaker.USER, chunk)
     }
 
     override fun addToolCallToTranscript(toolName: String, targetName: String?, parameters: String, success: Boolean, result: String) {
+        flushPendingVoiceTurn()
         _transcriptionLogs.value += TranscriptItem.ToolCall(
             toolName = toolName,
             targetName = targetName,
@@ -567,6 +663,7 @@ class LiveSessionService : Service(), AppLogger {
 
     override fun onDestroy() {
         super.onDestroy()
+        flushPendingVoiceTurn()
         // Clean up conversation service
         conversationService?.cleanup()
         conversationService = null

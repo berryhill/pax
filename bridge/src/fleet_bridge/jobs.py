@@ -116,6 +116,17 @@ class JobManager:
         available = ", ".join(self._adapters.keys())
         raise KeyError(f"Unknown agent '{agent_name}'. Available agents: {available}")
 
+    def resolve_effective_session(self, agent_name: str) -> tuple[str, str | None]:
+        """Return (effective_agent_name, persistent_session_key_or_none) prior to dispatch."""
+        adapter = self.resolve_agent(agent_name)
+        if adapter.info.name == "hermes" and adapter.is_busy:
+            worker = self._adapters.get("hermes_worker")
+            if worker and worker.info.available:
+                return worker.info.name, None
+        session_fn = getattr(adapter, "_effective_session_name", None)
+        session_key = session_fn() if callable(session_fn) else None
+        return adapter.info.name, session_key
+
     def dispatch(
         self,
         agent_name: str,

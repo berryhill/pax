@@ -1,8 +1,10 @@
 package uk.co.mrsheep.halive.ui
 
 import android.content.Intent
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.MediaType.Companion.toMediaType
+import uk.co.mrsheep.halive.services.mcp.verifiedFleetRequest
 import android.net.Uri
 import android.os.Bundle
 import android.view.View
@@ -75,19 +77,20 @@ class SettingsActivity : AppCompatActivity() {
                 try {
                     val state = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
                         val url = app.fleetBaseUrl ?: error("Configure Fleet first")
-                        val token = app.fleetBearerToken?.takeIf { it.isNotBlank() } ?: error("Fleet credentials required")
-                        val request = okhttp3.Request.Builder().url(url.trimEnd('/') + "/api/v1/memory" + if (method == "DELETE") "" else "/settings")
-                            .header("Authorization", "Bearer $token")
-                        if (method == "PATCH") request.patch("{\"memory_enabled\":$enabled}".toRequestBody("application/json".toMediaType()))
-                        if (method == "DELETE") request.delete()
-                        app.sharedHttpClient.newBuilder().followRedirects(false).build().newCall(request.build()).execute().use {
+                        val origin = url.trim().trimEnd('/').toHttpUrl()
+                        val rawRequest = okhttp3.Request.Builder()
+                            .url(url.trim().trimEnd('/') + "/api/v1/memory" + if (method == "DELETE") "" else "/settings")
+                        if (method == "PATCH") rawRequest.patch("{\"memory_enabled\":$enabled}".toRequestBody("application/json".toMediaType()))
+                        if (method == "DELETE") rawRequest.delete()
+                        val request = verifiedFleetRequest(rawRequest.build(), origin, app.fleetBearerToken, privateMode)
+                        app.sharedHttpClient.newBuilder().followRedirects(false).build().newCall(request).execute().use {
                             check(it.isSuccessful) { "Fleet returned HTTP ${it.code}" }
                             org.json.JSONObject(it.body?.string() ?: "{}").optBoolean("memory_enabled")
                         }
                     }
                     if (method == "GET") {
                         AlertDialog.Builder(this@SettingsActivity).setTitle("Voice memory")
-                            .setItems(arrayOf(if(state) "Pause memory" else "Enable memory", if(privateMode) "Turn off incognito" else "Use incognito for new sessions", "Forget all saved memory")) { _, which ->
+                            .setItems(arrayOf(if(state) "Pause memory" else "Resume memory", if(privateMode) "Turn off incognito" else "Use incognito for new sessions", "Forget all saved memory")) { _, which ->
                                 when(which) {
                                     0 -> change("PATCH", !state)
                                     1 -> config.setIncognito(this@SettingsActivity, !privateMode)
