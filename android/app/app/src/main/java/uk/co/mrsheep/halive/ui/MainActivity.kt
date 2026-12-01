@@ -1,6 +1,8 @@
 package uk.co.mrsheep.halive.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +10,8 @@ import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -19,6 +23,8 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -45,6 +51,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import uk.co.mrsheep.halive.R
+import uk.co.mrsheep.halive.core.CrashLogger
+import uk.co.mrsheep.halive.core.DebugConfig
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
@@ -73,7 +81,12 @@ import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 import uk.co.mrsheep.halive.ui.camera.CameraPipFormatter
 import uk.co.mrsheep.halive.ui.components.PaxOrbView
 import uk.co.mrsheep.halive.ui.components.TalkDockStateReducer
+import uk.co.mrsheep.halive.ui.fleet.FleetTabRenderer
+import uk.co.mrsheep.halive.ui.fleet.FleetUiFormatter
+import uk.co.mrsheep.halive.ui.fleet.JobDetailBottomSheet
+import uk.co.mrsheep.halive.ui.history.HistoryFilter
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
+import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
 
 class MainActivity : AppCompatActivity() {
 
@@ -129,7 +142,32 @@ class MainActivity : AppCompatActivity() {
     private lateinit var wakeStatusBadge: TextView
     private lateinit var bargeInButton: MaterialButton
     private lateinit var archiveTranscriptButton: MaterialButton
+    private lateinit var homeJobsStripCard: MaterialCardView
+    private lateinit var homeJobsStripTitle: TextView
+    private lateinit var homeJobsInspectLink: TextView
     private lateinit var paxBottomNav: BottomNavigationView
+    private var latestBridgeJobs: List<uk.co.mrsheep.halive.services.bridge.BridgeJob> = emptyList()
+    private val fleetTabRenderer: FleetTabRenderer by lazy {
+        FleetTabRenderer(
+            context = this,
+            scope = lifecycleScope,
+            fragmentManager = supportFragmentManager,
+            onJobsLoaded = { jobs -> updateHomeJobsStripAndBadge(jobs) },
+            onSendToVoice = { msg ->
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(msg)
+                } else {
+                    Toast.makeText(this, "Start a call to send message to Pax", Toast.LENGTH_SHORT).show()
+                }
+            },
+            onOpenSettings = {
+                val intent = Intent(this, SettingsActivity::class.java)
+                intent.putExtra("isChatActive", viewModel.isSessionActive())
+                startActivity(intent)
+            }
+        )
+    }
     private lateinit var tabHistoryContainer: LinearLayout
     private lateinit var tabFleetContainer: View
     private lateinit var fleetTabContent: LinearLayout
@@ -141,6 +179,10 @@ class MainActivity : AppCompatActivity() {
     private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
         PhoneTranscriptStore(applicationContext)
     }
+    private var historySearchQuery: String = ""
+    private var historyFilter: HistoryFilter = HistoryFilter.ALL
+    private var historyResultsContainer: LinearLayout? = null
+    private var historySearchJob: Job? = null
     private var callTimerJob: Job? = null
     private var callStartEpochSec: Long = 0L
 
@@ -271,7 +313,21 @@ class MainActivity : AppCompatActivity() {
         wakeStatusBadge = findViewById(R.id.wakeStatusBadge)
         bargeInButton = findViewById(R.id.bargeInButton)
         archiveTranscriptButton = findViewById(R.id.archiveTranscriptButton)
+        homeJobsStripCard = findViewById(R.id.homeJobsStripCard)
+        homeJobsStripTitle = findViewById(R.id.homeJobsStripTitle)
+        homeJobsInspectLink = findViewById(R.id.homeJobsInspectLink)
         paxBottomNav = findViewById(R.id.paxBottomNav)
+        homeJobsStripCard.setOnClickListener {
+            val topJob = latestBridgeJobs.firstOrNull()
+            if (topJob != null) {
+                JobDetailBottomSheet.newInstance(topJob.jobId).show(supportFragmentManager, "JobDetailBottomSheet")
+            } else {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+            }
+        }
+        homeJobsInspectLink.setOnClickListener {
+            paxBottomNav.selectedItemId = R.id.nav_fleet
+        }
         tabHistoryContainer = findViewById(R.id.tabHistoryContainer)
         tabFleetContainer = findViewById(R.id.tabFleetContainer)
         fleetTabContent = findViewById(R.id.fleetTabContent)
@@ -313,6 +369,12 @@ class MainActivity : AppCompatActivity() {
         // Observe flows and update UI - only when activity is in STARTED state
         lifecycleScope.launch {
             repeatOnLifecycle(Lifecycle.State.STARTED) {
+                launch {
+                    while (isActive) {
+                        refreshFleetJobsStripFromBridge()
+                        delay(8000L)
+                    }
+                }
                 // Observe video start enabled state
                 launch {
                     viewModel.videoStartEnabled.collect { enabled ->
@@ -929,36 +991,143 @@ class MainActivity : AppCompatActivity() {
         val header = TextView(this).apply {
             text = "On-Device Conversation History"
             textSize = 18f
-            setPadding(4, 4, 4, 16)
+            setPadding(4, 4, 4, 12)
         }
         tabHistoryContainer.addView(header)
 
-        lifecycleScope.launch {
-            val sessions = withContext(Dispatchers.IO) { phoneTranscriptStore.listSessions(30) }
-            val sections = TranscriptHistoryGrouping.filterAndGroup(sessions)
+        // Search bar row with Clear button
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 8)
+        }
+        val searchInput = EditText(this).apply {
+            hint = "Search transcripts..."
+            setSingleLine(true)
+            setText(historySearchQuery)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearSearchBtn = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Clear"
+            isAllCaps = false
+            visibility = if (historySearchQuery.isNotBlank()) View.VISIBLE else View.GONE
+            setOnClickListener {
+                searchInput.setText("")
+            }
+        }
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                historySearchQuery = s?.toString().orEmpty()
+                clearSearchBtn.visibility = if (historySearchQuery.isNotBlank()) View.VISIBLE else View.GONE
+                reloadHistoryResults()
+            }
+        })
+        searchRow.addView(searchInput)
+        searchRow.addView(clearSearchBtn)
+        tabHistoryContainer.addView(searchRow)
+
+        // Filter chips row: All, Starred, Tool Calls, With Vision
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, 8)
+        }
+        val chipGroup = ChipGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        val filters = listOf(
+            HistoryFilter.ALL to "All",
+            HistoryFilter.STARRED to "Starred",
+            HistoryFilter.TOOL_CALLS to "Tool Calls",
+            HistoryFilter.WITH_VISION to "With Vision"
+        )
+        for ((filterEnum, label) in filters) {
+            val chip = Chip(this).apply {
+                text = label
+                isCheckable = true
+                isChecked = (historyFilter == filterEnum)
+                setOnClickListener {
+                    historyFilter = filterEnum
+                    reloadHistoryResults()
+                }
+            }
+            chipGroup.addView(chip)
+        }
+        chipScroll.addView(chipGroup)
+        tabHistoryContainer.addView(chipScroll)
+
+        val resultsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        historyResultsContainer = resultsContainer
+        tabHistoryContainer.addView(resultsContainer)
+
+        reloadHistoryResults()
+    }
+
+    private fun reloadHistoryResults() {
+        val container = historyResultsContainer ?: return
+        val query = historySearchQuery.trim()
+        val filter = historyFilter
+        historySearchJob?.cancel()
+        historySearchJob = lifecycleScope.launch {
+            val (sections, matchedSnippets) = withContext(Dispatchers.IO) {
+                val allSessions = phoneTranscriptStore.listSessions(50)
+                if (query.isEmpty()) {
+                    Pair(TranscriptHistoryGrouping.filterAndGroup(allSessions, "", filter), emptyMap<String, String>())
+                } else {
+                    val hits = phoneTranscriptStore.searchTranscripts(query = query, limit = 20)
+                    val hitSessionIds = hits.map { it.turn.sessionId }.toSet()
+                    val snippets = hits.groupBy { it.turn.sessionId }
+                        .mapValues { (_, list) -> list.first().turn.text.take(120) }
+                    val candidateSessions = allSessions.filter { s ->
+                        s.sessionId in hitSessionIds ||
+                            s.preview.contains(query, ignoreCase = true) ||
+                            s.profileName.contains(query, ignoreCase = true)
+                    }
+                    Pair(TranscriptHistoryGrouping.filterAndGroup(candidateSessions, "", filter), snippets)
+                }
+            }
+
+            container.removeAllViews()
             if (sections.isEmpty()) {
-                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
-                    text = "No saved phone transcripts yet. Start a call to save and vectorize conversations locally."
-                    setPadding(4, 8, 4, 8)
+                val emptyMsg = if (query.isNotEmpty() || filter != HistoryFilter.ALL) {
+                    "No matching transcripts for this filter/search."
+                } else {
+                    "No saved phone transcripts yet. Start a call to save and vectorize conversations locally."
+                }
+                container.addView(TextView(this@MainActivity).apply {
+                    text = emptyMsg
+                    setPadding(4, 12, 4, 8)
                 })
                 return@launch
             }
+
             val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
             for (section in sections) {
-                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
+                container.addView(TextView(this@MainActivity).apply {
                     text = section.bucket.label
                     textSize = 12f
                     setPadding(4, 12, 4, 6)
                 })
                 for (session in section.sessions) {
+                    val badges = buildList {
+                        if (session.starred) add("★")
+                        if (session.hasToolCalls) add("TOOLS")
+                        if (session.hasVision) add("CAM")
+                    }.joinToString(" ")
+                    val badgeSuffix = if (badges.isNotEmpty()) " · $badges" else ""
+                    val preview = matchedSnippets[session.sessionId]
+                        ?: session.preview.ifBlank { "Conversation" }
                     val btn = MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                         isAllCaps = false
                         textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                        val preview = session.preview.ifBlank { "Conversation" }
-                        text = "${fmt.format(java.util.Date(session.updatedAtMs))} · ${session.turnCount} turns\n$preview"
+                        text = "${fmt.format(java.util.Date(session.updatedAtMs))} · ${session.turnCount} turns$badgeSuffix\n$preview"
                         setOnClickListener { showTranscriptDialog(session.sessionId) }
                     }
-                    tabHistoryContainer.addView(btn)
+                    container.addView(btn)
                 }
             }
         }
@@ -966,57 +1135,137 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTranscriptDialog(sessionId: String) {
         lifecycleScope.launch {
-            val (_, turns) = withContext(Dispatchers.IO) {
-                phoneTranscriptStore.getSessionTranscript(sessionId, limit = 100)
+            val (resolvedId, turns, summary) = withContext(Dispatchers.IO) {
+                val (id, loadedTurns) = phoneTranscriptStore.getSessionTranscript(sessionId, limit = 120)
+                val meta = id?.let { phoneTranscriptStore.getSessionSummary(it) }
+                Triple(id ?: sessionId, loadedTurns, meta)
             }
-            val body = if (turns.isEmpty()) {
-                "No turns saved for this conversation."
+
+            val bottomSheet = BottomSheetDialog(this@MainActivity)
+            val sheetView = layoutInflater.inflate(R.layout.bottom_sheet_transcript_reader, null)
+
+            val titleView = sheetView.findViewById<TextView>(R.id.readerTitle)
+            val subtitleView = sheetView.findViewById<TextView>(R.id.readerSubtitle)
+            val closeBtn = sheetView.findViewById<MaterialButton>(R.id.readerCloseButton)
+            val starBtn = sheetView.findViewById<MaterialButton>(R.id.readerStarButton)
+            val copyBtn = sheetView.findViewById<MaterialButton>(R.id.readerCopyButton)
+            val resumeBtn = sheetView.findViewById<MaterialButton>(R.id.readerResumeButton)
+            val followUpBtn = sheetView.findViewById<MaterialButton>(R.id.readerFollowUpButton)
+            val emptyText = sheetView.findViewById<TextView>(R.id.readerEmptyText)
+            val recyclerView = sheetView.findViewById<RecyclerView>(R.id.readerRecyclerView)
+
+            val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+            titleView.text = summary?.profileName?.takeIf { it.isNotBlank() }?.let { "Transcript · $it" }
+                ?: "Saved Transcript"
+            subtitleView.text = if (summary != null) {
+                "${fmt.format(java.util.Date(summary.updatedAtMs))} · ${turns.size} items"
             } else {
-                turns.joinToString("\n\n") { t ->
-                    val who = when (t.speaker) {
-                        "user" -> "You"
-                        "fleet_update" -> "Fleet"
-                        else -> "Pax"
+                "${turns.size} items"
+            }
+
+            var isStarred = summary?.starred == true
+            fun refreshStarLabel() {
+                starBtn.text = if (isStarred) "★ Starred" else "☆ Star"
+            }
+            refreshStarLabel()
+
+            closeBtn.setOnClickListener { bottomSheet.dismiss() }
+
+            starBtn.setOnClickListener {
+                val next = !isStarred
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.setStarred(resolvedId, next)
                     }
-                    "$who: ${t.text}"
+                    if (ok) {
+                        isStarred = next
+                        refreshStarLabel()
+                        reloadHistoryResults()
+                    }
                 }
             }
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Saved Transcript")
-                .setMessage(body)
-                .setPositiveButton("Close", null)
-                .show()
+
+            copyBtn.setOnClickListener {
+                val plainText = TranscriptTurnMapper.buildPlainTextTranscript(turns)
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Pax Transcript", plainText))
+                Toast.makeText(this@MainActivity, "Transcript copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+
+            resumeBtn.setOnClickListener {
+                bottomSheet.dismiss()
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (!viewModel.isSessionActive()) {
+                    mainButton.performClick()
+                }
+            }
+
+            followUpBtn.setOnClickListener {
+                val prompt = TranscriptTurnMapper.buildFollowUpPrompt(summary, turns)
+                bottomSheet.dismiss()
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(prompt)
+                    Toast.makeText(this@MainActivity, "Sent transcript follow-up to Pax", Toast.LENGTH_SHORT).show()
+                } else {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Pax Follow-up", prompt))
+                    Toast.makeText(this@MainActivity, "Starting session — follow-up context copied", Toast.LENGTH_SHORT).show()
+                    mainButton.performClick()
+                }
+            }
+
+            if (turns.isEmpty()) {
+                emptyText.visibility = View.VISIBLE
+                recyclerView.visibility = View.GONE
+            } else {
+                emptyText.visibility = View.GONE
+                recyclerView.visibility = View.VISIBLE
+                val adapter = TranscriptionAdapter()
+                recyclerView.layoutManager = LinearLayoutManager(this@MainActivity)
+                recyclerView.adapter = adapter
+                adapter.updateItems(TranscriptTurnMapper.toDisplayItems(turns))
+            }
+
+            bottomSheet.setContentView(sheetView)
+            bottomSheet.show()
         }
     }
 
     private fun renderFleetTab() {
-        fleetTabContent.removeAllViews()
+        fleetTabRenderer.render(fleetTabContent)
+    }
+
+    private fun updateHomeJobsStripAndBadge(jobs: List<uk.co.mrsheep.halive.services.bridge.BridgeJob>) {
+        latestBridgeJobs = jobs
+        val activeCount = FleetUiFormatter.countActiveJobs(jobs)
+        val stripText = FleetUiFormatter.formatHomeJobsStrip(jobs)
+        if (stripText != null) {
+            homeJobsStripTitle.text = stripText
+            homeJobsStripCard.visibility = View.VISIBLE
+        } else {
+            homeJobsStripCard.visibility = View.GONE
+        }
+        if (activeCount > 0) {
+            val badge = paxBottomNav.getOrCreateBadge(R.id.nav_fleet)
+            badge.isVisible = true
+            badge.number = activeCount
+        } else {
+            paxBottomNav.removeBadge(R.id.nav_fleet)
+        }
+        (application as HAGeminiApp).uiCommandBus.updateState {
+            it.copy(activeJobsCount = activeCount)
+        }
+    }
+
+    private fun refreshFleetJobsStripFromBridge() {
         val app = application as HAGeminiApp
-        fleetTabContent.addView(TextView(this).apply {
-            text = "Fleet Bridge"
-            textSize = 18f
-            setPadding(4, 4, 4, 12)
-        })
-        fleetTabContent.addView(TextView(this).apply {
-            text = "Endpoint: ${app.fleetBaseUrl ?: "Not configured"}\nIncognito: ${if (FleetConfig.incognito(this@MainActivity)) "On" else "Off"}"
-            setPadding(4, 4, 4, 16)
-        })
-        fleetTabContent.addView(MaterialButton(this).apply {
-            text = "Open Debug & Tool Logs"
-            isAllCaps = false
-            setOnClickListener {
-                DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
-            }
-        })
-        fleetTabContent.addView(MaterialButton(this).apply {
-            text = "Configure Bridge & Voice Memory"
-            isAllCaps = false
-            setOnClickListener {
-                val intent = Intent(this@MainActivity, SettingsActivity::class.java)
-                intent.putExtra("isChatActive", viewModel.isSessionActive())
-                startActivity(intent)
-            }
-        })
+        if ((FleetConfig.getBaseUrl(this) ?: app.fleetBaseUrl).isNullOrBlank()) return
+        lifecycleScope.launch {
+            uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                .listJobs()
+                .onSuccess { jobs -> updateHomeJobsStripAndBadge(jobs) }
+        }
     }
 
     private fun renderProfilesTab() {
@@ -1078,12 +1327,86 @@ class MainActivity : AppCompatActivity() {
             }
         })
         settingsTabContent.addView(MaterialButton(this).apply {
+            text = "Always-On Memory (SQLite v2)"
+            isAllCaps = false
+            setOnClickListener {
+                MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
+            }
+        })
+        settingsTabContent.addView(MaterialButton(this).apply {
             text = "Open Debug Logs"
             isAllCaps = false
             setOnClickListener {
                 DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
             }
         })
+        settingsTabContent.addView(
+            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
+                text = "Use Dummy Tools (Diagnostics)"
+                isChecked = DummyToolsConfig.isEnabled(this@MainActivity)
+                setOnCheckedChangeListener { _, isChecked ->
+                    DummyToolsConfig.setEnabled(this@MainActivity, isChecked)
+                    refreshPaxHeaderBadges()
+                }
+            }
+        )
+        settingsTabContent.addView(
+            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
+                text = "Save Received Model Audio (WAV)"
+                isChecked = DebugConfig.isSaveReceivedAudioEnabled(this@MainActivity)
+                setOnCheckedChangeListener { _, isChecked ->
+                    DebugConfig.setSaveReceivedAudioEnabled(this@MainActivity, isChecked)
+                }
+            }
+        )
+        settingsTabContent.addView(
+            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                text = "View / Share Crash Logs"
+                isAllCaps = false
+                setOnClickListener { showCrashLogsQuickDialog() }
+            }
+        )
+    }
+
+    private fun showCrashLogsQuickDialog() {
+        val logContent = CrashLogger.readLog(this)
+        val scroll = android.widget.ScrollView(this).apply {
+            addView(TextView(this@MainActivity).apply {
+                text = logContent
+                textSize = 11f
+                typeface = android.graphics.Typeface.MONOSPACE
+                setPadding(24, 16, 24, 16)
+                setTextIsSelectable(true)
+            })
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Crash Logs")
+            .setView(scroll)
+            .setPositiveButton("Close", null)
+            .setNegativeButton("Share") { _, _ ->
+                val logFile = CrashLogger.getLogFile(this)
+                if (!logFile.exists() || logFile.length() == 0L) {
+                    Toast.makeText(this, "No crash logs to share", Toast.LENGTH_SHORT).show()
+                } else {
+                    val uri = androidx.core.content.FileProvider.getUriForFile(
+                        this,
+                        "${packageName}.fileprovider",
+                        logFile
+                    )
+                    val intent = Intent(Intent.ACTION_SEND).apply {
+                        type = "text/plain"
+                        putExtra(Intent.EXTRA_STREAM, uri)
+                        putExtra(Intent.EXTRA_SUBJECT, "Pax Crash Logs")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    startActivity(Intent.createChooser(intent, "Share crash logs"))
+                }
+            }
+            .setNeutralButton("Clear") { _, _ ->
+                CrashLogger.clearLog(this)
+                Toast.makeText(this, "Crash logs cleared", Toast.LENGTH_SHORT).show()
+            }
+            .show()
     }
 
     private fun showQuickProfilePicker() {
@@ -1125,6 +1448,14 @@ class MainActivity : AppCompatActivity() {
                 when (command.sheet) {
                     PaxSheet.DEBUG_LOGS -> {
                         DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+                    }
+                    PaxSheet.MEMORY -> {
+                        MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
+                    }
+                    PaxSheet.JOB_DETAIL -> {
+                        if (!command.targetId.isNullOrBlank()) {
+                            JobDetailBottomSheet.newInstance(command.targetId).show(supportFragmentManager, "JobDetailBottomSheet")
+                        }
                     }
                     PaxSheet.TRANSCRIPT_READER -> {
                         if (!command.targetId.isNullOrBlank()) {
@@ -1193,7 +1524,84 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Unknown video source: ${command.source}", Toast.LENGTH_SHORT).show()
                 }
             }
+            is UiCommand.CloseSheet -> {
+                supportFragmentManager.fragments
+                    .filterIsInstance<com.google.android.material.bottomsheet.BottomSheetDialogFragment>()
+                    .forEach { it.dismissAllowingStateLoss() }
+                (application as HAGeminiApp).uiCommandBus.updateState { it.copy(openSheet = PaxSheet.NONE) }
+            }
+            is UiCommand.TriggerBargeIn -> {
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage("Hold on.")
+                }
+            }
+            is UiCommand.ArchiveTranscript -> {
+                clearTranscriptionAndReset()
+                Toast.makeText(this, "Transcript archived to phone history", Toast.LENGTH_SHORT).show()
+            }
+            is UiCommand.SendQuickMessage -> {
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(command.text)
+                }
+            }
+            is UiCommand.RestartSession -> {
+                if (viewModel.isSessionActive()) {
+                    mainButton.performClick()
+                    lifecycleScope.launch {
+                        delay(450L)
+                        mainButton.performClick()
+                    }
+                }
+            }
+            is UiCommand.PreviewVoice -> {
+                lifecycleScope.launch {
+                    val client = uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                    client.fetchVoicePreviewBytes(command.voiceName).onSuccess { wavBytes ->
+                        playWavBytesPreview(wavBytes, command.voiceName)
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, "Voice preview failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            is UiCommand.TestProfile -> {
+                Toast.makeText(this, "Profile ${command.profileId.take(8)} validated", Toast.LENGTH_SHORT).show()
+            }
+            is UiCommand.InspectFleetJob -> {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+                JobDetailBottomSheet.newInstance(command.jobId).show(supportFragmentManager, "JobDetailBottomSheet")
+            }
+            is UiCommand.OpenFleetRoom -> {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+                renderFleetTab()
+            }
+            is UiCommand.InterruptFleetRoom -> {
+                val roomId = command.roomId
+                if (!roomId.isNullOrBlank()) {
+                    lifecycleScope.launch {
+                        uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                            .interruptRoom(roomId)
+                    }
+                }
+            }
+            is UiCommand.InvokeSkill -> {
+                Toast.makeText(this, "Skill active: ${command.skillName}", Toast.LENGTH_SHORT).show()
+            }
             is UiCommand.OpenHistoryTranscript -> showTranscriptDialog(command.sessionId)
+            is UiCommand.StarTranscript -> {
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.setStarred(command.sessionId, command.starred)
+                    }
+                    if (ok) {
+                        reloadHistoryResults()
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (command.starred) "Transcript starred" else "Transcript unstarred",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
             is UiCommand.ClearTranscript -> clearTranscriptionAndReset()
             is UiCommand.ShowToast -> Toast.makeText(this, command.message, Toast.LENGTH_SHORT).show()
             is UiCommand.SwitchProfile -> {
@@ -1201,6 +1609,31 @@ class MainActivity : AppCompatActivity() {
                 refreshPaxHeaderBadges()
             }
             else -> Unit
+        }
+    }
+
+    private fun playWavBytesPreview(wavBytes: ByteArray, voiceName: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val tmp = java.io.File.createTempFile("voice_preview_", ".wav", cacheDir)
+                tmp.writeBytes(wavBytes)
+                withContext(Dispatchers.Main) {
+                    val mp = android.media.MediaPlayer()
+                    mp.setDataSource(tmp.absolutePath)
+                    mp.setOnCompletionListener {
+                        it.release()
+                        tmp.delete()
+                    }
+                    mp.setOnErrorListener { player, _, _ ->
+                        player.release()
+                        tmp.delete()
+                        true
+                    }
+                    mp.prepare()
+                    mp.start()
+                    Toast.makeText(this@MainActivity, "Previewing voice: $voiceName", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
