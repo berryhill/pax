@@ -50,6 +50,8 @@ import uk.co.mrsheep.halive.services.audio.MediaVolumeController
 import uk.co.mrsheep.halive.services.audio.MicrophoneHelper
 import uk.co.mrsheep.halive.services.camera.CameraFacing
 import uk.co.mrsheep.halive.services.camera.VideoSource
+import uk.co.mrsheep.halive.services.control.AndroidAppControlRuntime
+import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.conversation.ConversationService
 import uk.co.mrsheep.halive.services.conversation.ConversationServiceFactory
 import uk.co.mrsheep.halive.services.mcp.McpClientManager
@@ -1066,7 +1068,24 @@ class LiveSessionService : Service(), AppLogger {
     private fun getLocalTools(): Map<String, LocalTool> {
         fun formatTime(ms: Long): String =
             java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(ms))
-        return mapOf(
+        val controlRuntime = AndroidAppControlRuntime(
+            context = applicationContext,
+            logsProvider = { _toolLogs.value },
+            sendTextAction = { msg -> sendText(msg) },
+            archiveAction = {
+                flushPendingVoiceTurn()
+                val sid = activeFleetSessionId
+                if (!sid.isNullOrBlank()) {
+                    serviceScope.launch(Dispatchers.IO) {
+                        phoneTranscriptStore.markSessionFlags(sid, archived = true)
+                    }
+                    true
+                } else {
+                    false
+                }
+            }
+        )
+        val coreTools = mapOf(
             "search_phone_transcripts" to LocalTool(
                 definition = McpTool(
                     name = "search_phone_transcripts",
@@ -1384,5 +1403,6 @@ class LiveSessionService : Service(), AppLogger {
                 }
             )
         )
+        return LocalUiControlToolProvider.buildAll(controlRuntime) + coreTools
     }
 }
