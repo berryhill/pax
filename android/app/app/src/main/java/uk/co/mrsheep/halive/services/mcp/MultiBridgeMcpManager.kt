@@ -72,6 +72,8 @@ class MultiBridgeMcpManager(
     private val handleOwners = ConcurrentHashMap<String, MutableSet<String>>() // raw short handle (e.g. "s1") -> set of bridgeIds
     private val roomOwners = ConcurrentHashMap<String, String>() // room_id -> bridgeId
     private val toolOwners = ConcurrentHashMap<String, MutableSet<String>>() // toolName -> set of bridgeIds
+    private val browserClientOwners = ConcurrentHashMap<String, String>() // clientId -> bridgeId
+    private val bridgesWithBrowsers = ConcurrentHashMap.newKeySet<String>() // bridgeIds with >=1 connected browser extension
 
     private val _connectionStates = MutableStateFlow<List<BridgeConnectionInfo>>(emptyList())
     val connectionStates: StateFlow<List<BridgeConnectionInfo>> = _connectionStates.asStateFlow()
@@ -156,6 +158,8 @@ class MultiBridgeMcpManager(
         toolOwners.values.forEach { it.remove(bridgeId) }
         sessionOwners.entries.removeIf { it.value == bridgeId }
         roomOwners.entries.removeIf { it.value == bridgeId }
+        browserClientOwners.entries.removeIf { it.value == bridgeId }
+        bridgesWithBrowsers.remove(bridgeId)
         refreshConnectionStates()
     }
 
@@ -201,7 +205,7 @@ class MultiBridgeMcpManager(
         sb.append("You are connected directly to multiple machines at once: ")
         sb.append(connected.joinToString(", ") { "${it.displayName()} (bridge_id=${it.bridge.bridgeId})" })
         sb.append(".\n")
-        sb.append("- Tools like `list_agents`, `list_sessions`, `check_status`, and `manage_skills(list|search)` automatically fan out across all connected bridges.\n")
+        sb.append("- Tools like `list_agents`, `list_sessions`, `check_status`, `browser_status`, and `manage_skills(list|search)` automatically fan out across all connected bridges.\n")
         sb.append("- When dispatching a task or targeting an agent/browser on a specific machine (or if the same agent name exists on multiple machines), pass the optional `bridge` parameter (machine name or bridge_id).\n\n")
         for (slot in connected) {
             val inst = slot.endpoint.serverInstructions?.trim().orEmpty()
@@ -293,6 +297,8 @@ class MultiBridgeMcpManager(
             "send_room_turn", "interrupt_room", "end_room", "get_room_turns" -> {
                 routeByRoomId(connected, name, forwardedArgs)
             }
+            "browser_status" -> fanOutBrowserStatus(connected, forwardedArgs)
+            "browser_inspect", "browser_command" -> routeBrowserTool(connected, name, forwardedArgs)
             else -> routeGenericTool(connected, name, forwardedArgs)
         }
     }
@@ -307,6 +313,8 @@ class MultiBridgeMcpManager(
         handleOwners.clear()
         roomOwners.clear()
         toolOwners.clear()
+        browserClientOwners.clear()
+        bridgesWithBrowsers.clear()
         _connectionStates.value = emptyList()
     }
 
@@ -555,6 +563,201 @@ class MultiBridgeMcpManager(
             }
         }
         executeOnSlot(connected.first(), "manage_skills", args)
+    }
+
+    // ==================== Browser Extension Fan-Out & Routing ====================
+
+    private suspend fun fanOutBrowserStatus(
+        connected: List<BridgeSlot>,
+        args: Map<String, JsonElement>
+    ): ToolCallResult = coroutineScope {
+        if (connected.size == 1) {
+            val slot = connected.first()
+            val res = executeOnSlot(slot, "browser_status", args)
+            recordBrowserStatusFromResult(slot, res)
+            return@coroutineScope res
+        }
+
+        val requestedClientId = args.str("client_id") ?: args.str("clientId")
+        if (requestedClientId != null) {
+            val ownerId = browserClientOwners[requestedClientId]
+            val target = connected.firstOrNull { it.bridge.bridgeId == ownerId }
+            if (target != null) {
+                val res = executeOnSlot(target, "browser_status", args)
+                recordBrowserStatusFromResult(target, res)
+                return@coroutineScope res
+            }
+        }
+
+        val perBridge = connected.map { slot ->
+            async { slot to runCatching { slot.endpoint.callTool("browser_status", args) } }
+        }.awaitAll()
+
+        val mergedClients = mutableListOf<JsonObject>()
+        val mergedTabs = mutableListOf<JsonObject>()
+        var hasTabs = false
+        val errors = mutableListOf<String>()
+
+        for ((slot, res) in perBridge) {
+            val toolRes = res.getOrNull()
+            if (toolRes == null || toolRes.isError == true) {
+                errors.add("${slot.displayName()}: ${res.exceptionOrNull()?.message ?: extractText(toolRes)}")
+                continue
+            }
+            val parsed = parseFirstJsonObject(toolRes) ?: continue
+            val clientsArr = parsed["clients"] as? JsonArray
+            val foundClientIds = mutableListOf<String>()
+            if (clientsArr != null) {
+                for (elem in clientsArr) {
+                    val obj = elem as? JsonObject ?: continue
+                    val cid = obj.str("clientId") ?: obj.str("client_id")
+                    if (!cid.isNullOrBlank()) {
+                        browserClientOwners[cid] = slot.bridge.bridgeId
+                        foundClientIds.add(cid)
+                    }
+                    mergedClients.add(attachBridgeAttribution(obj, slot))
+                }
+            }
+            val isConnectedOnBridge = (parsed["connected"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+                ?: foundClientIds.isNotEmpty()
+            if (isConnectedOnBridge || foundClientIds.isNotEmpty()) {
+                bridgesWithBrowsers.add(slot.bridge.bridgeId)
+            } else {
+                bridgesWithBrowsers.remove(slot.bridge.bridgeId)
+                browserClientOwners.entries.removeIf { it.value == slot.bridge.bridgeId }
+            }
+
+            val tabsElem = parsed["tabs"]
+            val tabItems: JsonArray? = when (tabsElem) {
+                is JsonArray -> tabsElem
+                is JsonObject -> tabsElem["tabs"] as? JsonArray
+                else -> null
+            }
+            if (tabItems != null) {
+                hasTabs = true
+                for (elem in tabItems) {
+                    val tabObj = elem as? JsonObject ?: continue
+                    mergedTabs.add(attachBridgeAttribution(tabObj, slot))
+                }
+            }
+        }
+
+        val payload = buildJsonObject {
+            put("connected", mergedClients.isNotEmpty())
+            put("bridge_count", connected.size)
+            put("clients", JsonArray(mergedClients))
+            if (hasTabs) {
+                put("tabs", JsonArray(mergedTabs))
+            }
+            if (errors.isNotEmpty()) {
+                put("bridge_errors", buildJsonArray { errors.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        okResult(payload.toString())
+    }
+
+    private suspend fun discoverBrowserOwners(connected: List<BridgeSlot>) = coroutineScope {
+        val probeArgs = mapOf("include_tabs" to JsonPrimitive(false))
+        val perBridge = connected.map { slot ->
+            async { slot to runCatching { slot.endpoint.callTool("browser_status", probeArgs) } }
+        }.awaitAll()
+
+        for ((slot, res) in perBridge) {
+            val toolRes = res.getOrNull() ?: continue
+            if (toolRes.isError == true) continue
+            recordBrowserStatusFromResult(slot, toolRes)
+        }
+    }
+
+    private fun recordBrowserStatusFromResult(slot: BridgeSlot, result: ToolCallResult) {
+        if (result.isError == true) return
+        val parsed = parseFirstJsonObject(result) ?: return
+        val clientsArr = parsed["clients"] as? JsonArray
+        val foundIds = mutableListOf<String>()
+        if (clientsArr != null) {
+            for (elem in clientsArr) {
+                val obj = elem as? JsonObject ?: continue
+                val cid = obj.str("clientId") ?: obj.str("client_id")
+                if (!cid.isNullOrBlank()) {
+                    browserClientOwners[cid] = slot.bridge.bridgeId
+                    foundIds.add(cid)
+                }
+            }
+        }
+        val isConnectedOnBridge = (parsed["connected"] as? JsonPrimitive)?.contentOrNull?.toBooleanStrictOrNull()
+            ?: foundIds.isNotEmpty()
+        if (isConnectedOnBridge || foundIds.isNotEmpty()) {
+            bridgesWithBrowsers.add(slot.bridge.bridgeId)
+        } else {
+            bridgesWithBrowsers.remove(slot.bridge.bridgeId)
+            browserClientOwners.entries.removeIf { it.value == slot.bridge.bridgeId }
+        }
+    }
+
+    private suspend fun routeBrowserTool(
+        connected: List<BridgeSlot>,
+        name: String,
+        args: Map<String, JsonElement>
+    ): ToolCallResult {
+        if (connected.size == 1) {
+            return executeOnSlot(connected.first(), name, args)
+        }
+
+        val requestedClientId = args.str("client_id") ?: args.str("clientId")
+        if (requestedClientId != null) {
+            val ownerId = browserClientOwners[requestedClientId]
+            val target = connected.firstOrNull { it.bridge.bridgeId == ownerId }
+            if (target != null) {
+                return executeOnSlot(target, name, args)
+            }
+        }
+
+        var activeBrowserSlots = connected.filter { it.bridge.bridgeId in bridgesWithBrowsers }
+        var discoveredNow = false
+        if (activeBrowserSlots.isEmpty()) {
+            discoverBrowserOwners(connected)
+            discoveredNow = true
+            if (requestedClientId != null) {
+                val ownerId = browserClientOwners[requestedClientId]
+                val target = connected.firstOrNull { it.bridge.bridgeId == ownerId }
+                if (target != null) {
+                    return executeOnSlot(target, name, args)
+                }
+            }
+            activeBrowserSlots = connected.filter { it.bridge.bridgeId in bridgesWithBrowsers }
+        }
+
+        if (activeBrowserSlots.size == 1) {
+            val target = activeBrowserSlots.first()
+            val res = executeOnSlot(target, name, args)
+            if (res.isError == true && !discoveredNow && isNoBrowserExtensionError(res)) {
+                bridgesWithBrowsers.remove(target.bridge.bridgeId)
+                discoverBrowserOwners(connected)
+                val refreshed = connected.filter { it.bridge.bridgeId in bridgesWithBrowsers }
+                if (refreshed.size == 1 && refreshed.first().bridge.bridgeId != target.bridge.bridgeId) {
+                    return executeOnSlot(refreshed.first(), name, args)
+                }
+            }
+            return res
+        }
+
+        if (activeBrowserSlots.size > 1) {
+            val names = activeBrowserSlots.joinToString(", ") { it.displayName() }
+            return errResult(
+                "Multiple connected bridges have active browser extensions ($names). " +
+                    "Re-call $name with the 'bridge' parameter set to the target machine name."
+            )
+        }
+
+        val checked = connected.joinToString(", ") { it.displayName() }
+        return errResult("No browser extension is currently connected on any connected bridge ($checked).")
+    }
+
+    private fun isNoBrowserExtensionError(result: ToolCallResult): Boolean {
+        val text = extractText(result).lowercase()
+        return text.contains("no_extension") ||
+            text.contains("no browser extension") ||
+            text.contains("extension is not connected")
     }
 
     // ==================== Targeted Routing ====================
@@ -869,6 +1072,7 @@ class MultiBridgeMcpManager(
             "interrupt_room",
             "end_room",
             "browser_command",
+            "browser_inspect",
             "browser_status"
         )
     }
