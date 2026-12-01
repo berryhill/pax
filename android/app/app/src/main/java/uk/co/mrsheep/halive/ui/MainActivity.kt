@@ -520,6 +520,7 @@ class MainActivity : AppCompatActivity() {
 
         // Handle widget auto-start intent
         handleWidgetAutoStartIntent(intent)
+        handleMetaWearablesCallbackIntent(intent)
     }
 
     override fun onNewIntent(intent: Intent) {
@@ -528,6 +529,18 @@ class MainActivity : AppCompatActivity() {
         setIntent(intent)
         // Handle widget auto-start intent
         handleWidgetAutoStartIntent(intent)
+        handleMetaWearablesCallbackIntent(intent)
+    }
+
+    private fun handleMetaWearablesCallbackIntent(intent: Intent?) {
+        if (intent?.action != Intent.ACTION_VIEW || intent.data?.scheme != "pax") return
+        runCatching {
+            com.meta.wearable.dat.core.Wearables.handleIntent(intent) { request ->
+                Log.d("MainActivity", "Handled Meta Wearables registration callback: $request")
+            }
+        }.onFailure { e ->
+            Log.w("MainActivity", "Meta Wearables callback handling failed: ${e.message}")
+        }
     }
 
     override fun onCreateOptionsMenu(menu: Menu): Boolean {
