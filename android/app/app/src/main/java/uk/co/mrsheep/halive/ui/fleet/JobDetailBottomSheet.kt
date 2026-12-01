@@ -43,14 +43,20 @@ class JobDetailBottomSheet : BottomSheetDialogFragment() {
     private lateinit var cancelButton: MaterialButton
 
     private var jobId: String = ""
+    private var bridgeId: String? = null
+    private var resolvedBridgeId: String? = null
     private var latestJob: BridgeJob? = null
     private var pollJob: Job? = null
 
     companion object {
         private const val ARG_JOB_ID = "arg_job_id"
+        private const val ARG_BRIDGE_ID = "arg_bridge_id"
 
-        fun newInstance(jobId: String): JobDetailBottomSheet = JobDetailBottomSheet().apply {
-            arguments = Bundle().apply { putString(ARG_JOB_ID, jobId) }
+        fun newInstance(jobId: String, bridgeId: String? = null): JobDetailBottomSheet = JobDetailBottomSheet().apply {
+            arguments = Bundle().apply {
+                putString(ARG_JOB_ID, jobId)
+                if (!bridgeId.isNullOrBlank()) putString(ARG_BRIDGE_ID, bridgeId)
+            }
         }
     }
 
@@ -63,6 +69,8 @@ class JobDetailBottomSheet : BottomSheetDialogFragment() {
     override fun onViewCreated(view: View, savedInstanceState: Bundle?) {
         super.onViewCreated(view, savedInstanceState)
         jobId = arguments?.getString(ARG_JOB_ID).orEmpty()
+        bridgeId = arguments?.getString(ARG_BRIDGE_ID)
+        resolvedBridgeId = bridgeId
 
         titleView = view.findViewById(R.id.jobDetailTitle)
         metaView = view.findViewById(R.id.jobDetailMeta)
@@ -105,7 +113,10 @@ class JobDetailBottomSheet : BottomSheetDialogFragment() {
         }
 
         cancelButton.setOnClickListener {
-            val client = FleetBridgeClient.fromContext(requireContext())
+            val ctx = requireContext()
+            val appRef = ctx.applicationContext as HAGeminiApp
+            val client = resolvedBridgeId?.let { appRef.getBridgeClientById(it) }
+                ?: FleetBridgeClient.fromContext(ctx)
             viewLifecycleOwner.lifecycleScope.launch {
                 client.cancelJob(jobId).onSuccess {
                     Toast.makeText(requireContext(), "Job cancel requested", Toast.LENGTH_SHORT).show()
@@ -147,13 +158,26 @@ class JobDetailBottomSheet : BottomSheetDialogFragment() {
 
     private suspend fun refreshSuspend(): Boolean {
         val ctx = context ?: return false
-        val client = FleetBridgeClient.fromContext(ctx)
-        val secrets = listOfNotNull(
-            GeminiConfig.getApiKey(ctx)?.takeIf { it.isNotBlank() },
-            FleetConfig.getBearerToken(ctx)?.takeIf { it.isNotBlank() }
-        )
-        return client.getJob(jobId).fold(
-            onSuccess = { job ->
+        val appRef = ctx.applicationContext as HAGeminiApp
+        val secrets = buildList {
+            GeminiConfig.getApiKey(ctx)?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(FleetConfig.getAllBearerTokens(ctx))
+        }
+        val candidateClients = buildList {
+            resolvedBridgeId?.let { id -> appRef.getBridgeClientById(id)?.let { add(it) } }
+            if (isEmpty()) {
+                addAll(appRef.getEnabledBridgeClients().map { it.second })
+            }
+            if (isEmpty()) {
+                add(FleetBridgeClient.fromContext(ctx))
+            }
+        }
+        var lastErr: Throwable? = null
+        for (client in candidateClients) {
+            val res = client.getJob(jobId)
+            if (res.isSuccess) {
+                val job = res.getOrThrow()
+                if (job.bridgeId.isNotBlank()) resolvedBridgeId = job.bridgeId
                 latestJob = job
                 titleView.text = "${job.agent} · ${job.jobId.take(12)}"
                 metaView.text = FleetUiFormatter.formatJobStatusBadge(job)
@@ -168,13 +192,12 @@ class JobDetailBottomSheet : BottomSheetDialogFragment() {
                 cancelButton.isEnabled = isRunning
                 logText.text = FleetUiFormatter.formatJobLogOutput(job, secrets)
                 logScroll.post { logScroll.fullScroll(View.FOCUS_DOWN) }
-                isRunning
-            },
-            onFailure = { err ->
-                metaView.text = "Unable to load job: ${err.message}"
-                progressBar.isIndeterminate = false
-                false
+                return isRunning
             }
-        )
+            lastErr = res.exceptionOrNull()
+        }
+        metaView.text = "Unable to load job: ${lastErr?.message ?: "not found"}"
+        progressBar.isIndeterminate = false
+        return false
     }
 }

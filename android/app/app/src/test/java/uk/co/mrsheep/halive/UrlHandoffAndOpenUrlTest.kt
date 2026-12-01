@@ -56,7 +56,7 @@ class UrlHandoffAndOpenUrlTest {
         override suspend fun deleteProfile(profileId: String) = false
         override suspend fun toggleProfileSkill(profile: Profile, skillName: String, mode: String) = profile
         override fun getSettingsSnapshot() = RedactedSettingsSnapshot(
-            themeMode = "dark", bridgeProfile = "tailscale", bridgeUrl = "https://bridge.example",
+            themeMode = "dark", pairedBridgesCount = 1, enabledBridgesCount = 1, enabledBridgeNames = listOf("ws1"),
             bridgeAuthConfigured = true, geminiKeyConfigured = true, haConfigured = false,
             wakeWordEnabled = false, wakeWordMode = "off", cameraResolution = "720p",
             cameraFrameRate = "1", dummyToolsEnabled = false, saveReceivedAudio = false,
@@ -65,7 +65,6 @@ class UrlHandoffAndOpenUrlTest {
         override fun updateWakeWordSettings(enabled: Boolean?, mode: String?) = "ok"
         override fun updateCameraSettings(resolution: String?, frameRate: String?) = "ok"
         override fun manageQuickMessages(action: String, label: String?, message: String?, id: String?) = Result.success("ok")
-        override fun switchBridgeEndpoint(profile: String) = Result.success("ok")
         override suspend fun testBridgeConnection() = Result.success(BridgeHealthResult(true, "ok", 1L))
         override fun toggleDebugOption(option: String, enabled: Boolean) = Result.success("ok")
     }

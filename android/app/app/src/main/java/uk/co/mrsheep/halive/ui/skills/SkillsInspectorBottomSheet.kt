@@ -21,6 +21,8 @@ import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.chip.Chip
 import com.google.android.material.chip.ChipGroup
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.launch
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.Profile
@@ -139,22 +141,27 @@ class SkillsInspectorBottomSheet : BottomSheetDialogFragment() {
 
     private fun loadSkills() {
         val app = requireContext().applicationContext as HAGeminiApp
-        val client = FleetBridgeClient.fromContext(requireContext())
+        val enabledPairs = app.getEnabledBridgeClients()
         viewLifecycleOwner.lifecycleScope.launch {
             activeProfile = app.profileService.getActiveProfile()
-            client.listSkills().onSuccess { skills ->
-                allSkills = skills
-                val readyCount = skills.count { it.ready }
-                summaryText.text = "${skills.size} skills indexed · $readyCount ready · Active profile: ${activeProfile?.name ?: "Default"}"
-                renderSkillsList()
-            }.onFailure { err ->
-                summaryText.text = "Bridge unavailable: ${err.message}"
+            val clients = enabledPairs.map { it.second }.ifEmpty { listOf(FleetBridgeClient.fromContext(requireContext())) }
+            val results = clients.map { c -> async { c.listSkills() } }.awaitAll()
+            val merged = results.flatMap { it.getOrDefault(emptyList()) }
+            if (merged.isEmpty() && results.all { it.isFailure }) {
+                val err = results.first().exceptionOrNull()
+                summaryText.text = "Bridges unavailable: ${err?.message ?: "check settings"}"
                 listContainer.removeAllViews()
                 listContainer.addView(TextView(requireContext()).apply {
-                    text = "Could not load /api/v1/skills from Fleet bridge."
+                    text = "Could not load /api/v1/skills from any enabled Fleet bridge."
                     setPadding(8, 16, 8, 16)
                 })
+                return@launch
             }
+            allSkills = merged
+            val readyCount = merged.count { it.ready }
+            val bridgeCountLabel = if (clients.size > 1) " across ${clients.size} bridges" else ""
+            summaryText.text = "${merged.size} skills indexed$bridgeCountLabel · $readyCount ready · Active profile: ${activeProfile?.name ?: "Default"}"
+            renderSkillsList()
         }
     }
 
@@ -185,8 +192,9 @@ class SkillsInspectorBottomSheet : BottomSheetDialogFragment() {
                 ).apply { bottomMargin = (8 * resources.displayMetrics.density).toInt() }
             }
             val col = LinearLayout(ctx).apply { orientation = LinearLayout.VERTICAL }
+            val hostBadge = skill.bridgeName.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
             col.addView(TextView(ctx).apply {
-                text = "${skill.name}  [$locBadge · $stateLabel]"
+                text = "${skill.name}  [$locBadge · $stateLabel$hostBadge]"
                 textSize = 14f
             })
             col.addView(TextView(ctx).apply {
@@ -201,7 +209,7 @@ class SkillsInspectorBottomSheet : BottomSheetDialogFragment() {
                 })
             }
             val btnRow = LinearLayout(ctx).apply { orientation = LinearLayout.HORIZONTAL }
-            btnRow.addView(smallBtn("Inspect") { showSkillDetail(skill.name) })
+            btnRow.addView(smallBtn("Inspect") { showSkillDetail(skill.name, skill.bridgeId) })
             if (activeProfile != null) {
                 val isPinned = skill.name in activeProfile!!.pinnedSkills
                 val isDisabled = skill.name in activeProfile!!.disabledSkills
@@ -235,8 +243,10 @@ class SkillsInspectorBottomSheet : BottomSheetDialogFragment() {
         }
     }
 
-    private fun showSkillDetail(skillName: String) {
-        val client = FleetBridgeClient.fromContext(requireContext())
+    private fun showSkillDetail(skillName: String, bridgeId: String = "") {
+        val app = requireContext().applicationContext as HAGeminiApp
+        val client = bridgeId.takeIf { it.isNotBlank() }?.let { app.getBridgeClientById(it) }
+            ?: FleetBridgeClient.fromContext(requireContext())
         viewLifecycleOwner.lifecycleScope.launch {
             client.getSkill(skillName).onSuccess { detail ->
                 val scroll = ScrollView(requireContext()).apply {

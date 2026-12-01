@@ -246,11 +246,10 @@ class GlassesCaptureCoordinatorTest {
             override suspend fun duplicateProfile(profileId: String, newName: String) = Profile(id = "2", name = newName)
             override suspend fun deleteProfile(profileId: String) = false
             override suspend fun toggleProfileSkill(profile: Profile, skillName: String, mode: String) = profile
-            override fun getSettingsSnapshot() = RedactedSettingsSnapshot("dark", "remote_host", "", false, true, false, false, "balanced", "high", "normal", false, false, false, 0)
+            override fun getSettingsSnapshot() = RedactedSettingsSnapshot("dark", 1, 1, listOf("ws1"), false, true, false, false, "balanced", "high", "normal", false, false, false, 0)
             override fun updateWakeWordSettings(enabled: Boolean?, mode: String?) = ""
             override fun updateCameraSettings(resolution: String?, frameRate: String?) = ""
             override fun manageQuickMessages(action: String, label: String?, message: String?, id: String?) = Result.success("")
-            override fun switchBridgeEndpoint(profile: String) = Result.success("")
             override suspend fun testBridgeConnection() = Result.failure<BridgeHealthResult>(IllegalStateException("offline"))
             override fun toggleDebugOption(option: String, enabled: Boolean) = Result.success("")
         }

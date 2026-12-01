@@ -43,7 +43,9 @@ data class BridgeSkillSummary(
     val requiredMcp: List<String> = emptyList(),
     val ready: Boolean = true,
     val missingMcp: List<String> = emptyList(),
-    val missingLocalTools: List<String> = emptyList()
+    val missingLocalTools: List<String> = emptyList(),
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeSkillDetail(
@@ -60,7 +62,9 @@ data class BridgeSkillDetail(
     val requiredMcp: List<String> = emptyList(),
     val ready: Boolean = true,
     val missingMcp: List<String> = emptyList(),
-    val missingLocalTools: List<String> = emptyList()
+    val missingLocalTools: List<String> = emptyList(),
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeJob(
@@ -74,7 +78,9 @@ data class BridgeJob(
     val summary: String? = null,
     val rawOutput: String? = null,
     val error: String? = null,
-    val skills: List<String> = emptyList()
+    val skills: List<String> = emptyList(),
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeAgent(
@@ -86,7 +92,9 @@ data class BridgeAgent(
     val aliases: List<String> = emptyList(),
     val profile: String? = null,
     val requiresApproval: Boolean = false,
-    val gatewayOnly: Boolean = false
+    val gatewayOnly: Boolean = false,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeRoom(
@@ -95,7 +103,9 @@ data class BridgeRoom(
     val status: String = "active",
     val participants: List<String> = emptyList(),
     val turnCount: Int = 0,
-    val createdAt: Double = 0.0
+    val createdAt: Double = 0.0,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeRoomTurn(
@@ -107,12 +117,16 @@ data class BridgeRoomTurn(
     val addressee: String? = null,
     val replyTo: Int? = null,
     val ts: Double = 0.0,
-    val latencyMs: Double? = null
+    val latencyMs: Double? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeMemoryStatus(
     val enabled: Boolean,
-    val recordCount: Int? = null
+    val recordCount: Int? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeMemoryItem(
@@ -120,7 +134,9 @@ data class BridgeMemoryItem(
     val sessionId: String = "",
     val kind: String = "",
     val text: String = "",
-    val createdAt: Double = 0.0
+    val createdAt: Double = 0.0,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 data class BridgeHealthResult(
@@ -134,12 +150,14 @@ data class BridgeHealthResult(
     val activeJobs: Int = 0,
     val activeRooms: Int = 0,
     val agentsCount: Int = 0,
-    val error: String? = null
+    val error: String? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 )
 
 /**
  * Non-blocking suspend REST client for the Fleet Bridge API.
- * Uses HAGeminiApp.sharedHttpClient and enforces fail-closed Bearer authentication
+ * Uses HAGeminiApp.sharedHttpClient and enforces fail-closed Ed25519 / Bearer authentication
  * and same-origin pinning via [verifiedFleetRequest].
  */
 class FleetBridgeClient(
@@ -148,7 +166,9 @@ class FleetBridgeClient(
     private val bearerTokenProvider: () -> String?,
     private val incognitoProvider: () -> Boolean = { false },
     private val geminiApiKeyProvider: () -> String? = { null },
-    private val requestSignerProvider: () -> PaxRequestSigner? = { null }
+    private val requestSignerProvider: () -> PaxRequestSigner? = { null },
+    val bridgeId: String = "",
+    val bridgeName: String = ""
 ) {
     private val client: OkHttpClient = sharedHttpClient.newBuilder()
         .followRedirects(false)
@@ -167,14 +187,30 @@ class FleetBridgeClient(
     companion object {
         fun fromContext(context: Context): FleetBridgeClient {
             val app = context.applicationContext as HAGeminiApp
-            return FleetBridgeClient(
-                sharedHttpClient = app.sharedHttpClient,
-                baseUrlProvider = { FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl },
-                bearerTokenProvider = { FleetConfig.getBearerToken(app) ?: app.fleetBearerToken },
-                incognitoProvider = { FleetConfig.incognito(app) },
-                geminiApiKeyProvider = { GeminiConfig.getApiKey(app) },
-                requestSignerProvider = { app.getFleetRequestSigner(FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl) }
-            )
+            val primary = FleetConfig.getEnabledBridges(app).firstOrNull()
+                ?: FleetConfig.getPairedBridges(app).firstOrNull()
+            return if (primary != null) {
+                app.createBridgeClient(primary)
+            } else {
+                FleetBridgeClient(
+                    sharedHttpClient = app.sharedHttpClient,
+                    baseUrlProvider = { FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl },
+                    bearerTokenProvider = { FleetConfig.getBearerToken(app) ?: app.fleetBearerToken },
+                    incognitoProvider = { FleetConfig.incognito(app) },
+                    geminiApiKeyProvider = { GeminiConfig.getApiKey(app) },
+                    requestSignerProvider = { app.getFleetRequestSigner(FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl) }
+                )
+            }
+        }
+
+        fun forBridge(context: Context, bridge: FleetConfig.PairedBridge): FleetBridgeClient {
+            val app = context.applicationContext as HAGeminiApp
+            return app.createBridgeClient(bridge)
+        }
+
+        fun allEnabledFromContext(context: Context): List<FleetBridgeClient> {
+            val app = context.applicationContext as HAGeminiApp
+            return app.getEnabledBridgeClients().map { it.second }
         }
     }
 
@@ -295,7 +331,9 @@ class FleetBridgeClient(
                     skillsIndexed = obj.int("skills_indexed") ?: 0,
                     activeJobs = obj.int("active_jobs") ?: 0,
                     activeRooms = obj.int("active_rooms") ?: 0,
-                    agentsCount = agentsCount
+                    agentsCount = agentsCount,
+                    bridgeId = obj.str("bridge_id") ?: bridgeId,
+                    bridgeName = obj.str("bridge_name") ?: bridgeName
                 )
             }
         }
@@ -333,7 +371,9 @@ class FleetBridgeClient(
                 requiredMcp = item.strList("required_mcp"),
                 ready = item.bool("ready") ?: true,
                 missingMcp = item.strList("missing_mcp"),
-                missingLocalTools = item.strList("missing_local_tools")
+                missingLocalTools = item.strList("missing_local_tools"),
+                bridgeId = bridgeId,
+                bridgeName = bridgeName
             )
         }
     }
@@ -358,7 +398,9 @@ class FleetBridgeClient(
             requiredMcp = target.strList("required_mcp"),
             ready = target.bool("ready") ?: true,
             missingMcp = target.strList("missing_mcp"),
-            missingLocalTools = target.strList("missing_local_tools")
+            missingLocalTools = target.strList("missing_local_tools"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
         )
     }
 
@@ -433,7 +475,9 @@ class FleetBridgeClient(
                 aliases = item.strList("aliases"),
                 profile = item.str("profile"),
                 requiresApproval = item.bool("requires_approval") ?: false,
-                gatewayOnly = item.bool("gateway_only") ?: false
+                gatewayOnly = item.bool("gateway_only") ?: false,
+                bridgeId = bridgeId,
+                bridgeName = bridgeName
             )
         }
     }
@@ -460,7 +504,9 @@ class FleetBridgeClient(
                 status = item.str("status") ?: "active",
                 participants = participants,
                 turnCount = item.int("turn_count") ?: item.int("turns_count") ?: 0,
-                createdAt = item.dbl("created_at") ?: 0.0
+                createdAt = item.dbl("created_at") ?: 0.0,
+                bridgeId = bridgeId,
+                bridgeName = bridgeName
             )
         }
     }
@@ -489,7 +535,9 @@ class FleetBridgeClient(
                 addressee = item.str("addressee"),
                 replyTo = item.int("reply_to"),
                 ts = item.dbl("ts") ?: 0.0,
-                latencyMs = item.dbl("latency_ms")
+                latencyMs = item.dbl("latency_ms"),
+                bridgeId = bridgeId,
+                bridgeName = bridgeName
             )
         }
     }
@@ -526,7 +574,9 @@ class FleetBridgeClient(
         val obj = executeJson(pathSegments = listOf("api", "v1", "memory", "settings"))
         BridgeMemoryStatus(
             enabled = obj.bool("memory_enabled") ?: false,
-            recordCount = obj.int("record_count")
+            recordCount = obj.int("record_count"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
         )
     }
 
@@ -539,7 +589,9 @@ class FleetBridgeClient(
         )
         BridgeMemoryStatus(
             enabled = obj.bool("memory_enabled") ?: enabled,
-            recordCount = obj.int("record_count")
+            recordCount = obj.int("record_count"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
         )
     }
 
@@ -561,7 +613,9 @@ class FleetBridgeClient(
                 sessionId = item.str("session_id").orEmpty(),
                 kind = item.str("kind") ?: item.str("type").orEmpty(),
                 text = item.str("text") ?: item.str("content").orEmpty(),
-                createdAt = item.dbl("created_at") ?: item.dbl("ts") ?: 0.0
+                createdAt = item.dbl("created_at") ?: item.dbl("ts") ?: 0.0,
+                bridgeId = bridgeId,
+                bridgeName = bridgeName
             )
         }
     }
@@ -638,7 +692,9 @@ class FleetBridgeClient(
             summary = str("summary") ?: str("spoken_summary"),
             rawOutput = str("raw_output"),
             error = str("error"),
-            skills = strList("skills")
+            skills = strList("skills"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
         )
     }
 

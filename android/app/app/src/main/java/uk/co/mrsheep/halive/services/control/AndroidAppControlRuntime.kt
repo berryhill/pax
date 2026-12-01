@@ -1,6 +1,9 @@
 package uk.co.mrsheep.halive.services.control
 
 import android.content.Context
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.CameraConfig
 import uk.co.mrsheep.halive.core.CameraFrameRate
@@ -52,14 +55,13 @@ class AndroidAppControlRuntime(
 
     override fun getKnownSecrets(): List<String> {
         val oauth = runCatching { SecureTokenStorage(context).getTokens() }.getOrNull()
-        return listOfNotNull(
-            GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() },
-            FleetConfig.getBearerToken(context)?.takeIf { it.isNotBlank() },
-            app.fleetBearerToken?.takeIf { it.isNotBlank() },
-            GlassesSshConfig.getPrivateKeyForRedaction(context),
-            oauth?.accessToken?.takeIf { it.isNotBlank() },
-            oauth?.refreshToken?.takeIf { it.isNotBlank() }
-        )
+        return buildList {
+            GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() }?.let { add(it) }
+            addAll(FleetConfig.getAllBearerTokens(context))
+            GlassesSshConfig.getPrivateKeyForRedaction(context)?.let { add(it) }
+            oauth?.accessToken?.takeIf { it.isNotBlank() }?.let { add(it) }
+            oauth?.refreshToken?.takeIf { it.isNotBlank() }?.let { add(it) }
+        }
     }
 
     override fun getLogs(): List<LogEntry> = logsProvider()
@@ -96,11 +98,34 @@ class AndroidAppControlRuntime(
     override suspend fun forgetMemoryItem(itemId: String): Result<Boolean> =
         bridgeClient.forgetMemoryItem(itemId)
 
-    override suspend fun listSkills(query: String?, locality: String?): Result<List<BridgeSkillSummary>> =
-        bridgeClient.listSkills(query = query)
+    override suspend fun listSkills(query: String?, locality: String?): Result<List<BridgeSkillSummary>> = runCatching {
+        val clients = app.getEnabledBridgeClients().map { it.second }
+        if (clients.isEmpty()) {
+            return@runCatching bridgeClient.listSkills(query = query, locality = locality).getOrThrow()
+        }
+        val results = coroutineScope {
+            clients.map { c -> async { c.listSkills(query = query, locality = locality) } }.awaitAll()
+        }
+        val merged = results.flatMap { it.getOrDefault(emptyList()) }
+        if (merged.isEmpty() && results.all { it.isFailure }) {
+            throw results.first().exceptionOrNull() ?: IllegalStateException("All bridges failed listing skills")
+        }
+        merged
+    }
 
-    override suspend fun inspectSkill(skillName: String): Result<BridgeSkillDetail> =
-        bridgeClient.getSkill(skillName)
+    override suspend fun inspectSkill(skillName: String): Result<BridgeSkillDetail> = runCatching {
+        val clients = app.getEnabledBridgeClients().map { it.second }
+        if (clients.isEmpty()) {
+            return@runCatching bridgeClient.getSkill(skillName).getOrThrow()
+        }
+        var lastError: Throwable? = null
+        for (client in clients) {
+            val res = client.getSkill(skillName)
+            if (res.isSuccess) return@runCatching res.getOrThrow()
+            lastError = res.exceptionOrNull()
+        }
+        throw lastError ?: IllegalStateException("Skill '$skillName' not found on any enabled bridge")
+    }
 
     override fun listProfiles(): List<Profile> = app.profileService.getAllProfiles()
 
@@ -177,11 +202,14 @@ class AndroidAppControlRuntime(
             wake.threshold <= 0.47f -> "performance"
             else -> "balanced"
         }
+        val paired = FleetConfig.getPairedBridges(context)
+        val enabled = paired.filter { it.enabled }
         return RedactedSettingsSnapshot(
             themeMode = ThemeConfig.getThemeMode(context).name.lowercase(),
-            bridgeProfile = FleetConfig.getActiveProfile(context).name.lowercase(),
-            bridgeUrl = FleetConfig.getBaseUrl(context) ?: app.fleetBaseUrl.orEmpty(),
-            bridgeAuthConfigured = FleetConfig.hasBearerToken(context) || !app.fleetBearerToken.isNullOrBlank(),
+            pairedBridgesCount = paired.size,
+            enabledBridgesCount = enabled.size,
+            enabledBridgeNames = enabled.map { it.name.ifBlank { it.bridgeId } },
+            bridgeAuthConfigured = paired.any { it.bridgePubkey.isNotBlank() || it.bearerToken.isNotBlank() },
             geminiKeyConfigured = GeminiConfig.isConfigured(context),
             haConfigured = HAConfig.isConfigured(context),
             wakeWordEnabled = wake.enabled,
@@ -263,24 +291,54 @@ class AndroidAppControlRuntime(
         }
     }
 
-    override fun switchBridgeEndpoint(profile: String): Result<String> = runCatching {
-        val target = when (profile.lowercase()) {
-            "local_termux" -> FleetConfig.EndpointProfile.LOCAL_TERMUX
-            "remote_host" -> FleetConfig.EndpointProfile.REMOTE_HOST
-            else -> throw IllegalArgumentException("Unknown bridge profile: $profile")
+    override fun listBridges(): List<BridgeStatusSummary> {
+        return FleetConfig.getPairedBridges(context).map { b ->
+            BridgeStatusSummary(
+                bridgeId = b.bridgeId,
+                name = b.name.ifBlank { b.bridgeId },
+                url = b.url,
+                enabled = b.enabled,
+                authType = if (b.bridgePubkey.isNotBlank()) "ed25519" else if (b.bearerToken.isNotBlank()) "bearer" else "loopback",
+                runtimes = b.enabledRuntimes.ifEmpty { b.runtimes }
+            )
         }
-        val saved = FleetConfig.getProfileEndpoint(context, target)
-        if (saved.url.isBlank()) {
-            throw IllegalStateException("No URL configured yet for ${target.name}; configure it in Settings first.")
-        }
-        FleetConfig.saveProfileConfig(context, target, saved.url, saved.bearerToken)
+    }
+
+    override fun setBridgeEnabled(bridgeQuery: String, enabled: Boolean): Result<BridgeStatusSummary> = runCatching {
+        val target = FleetConfig.findBridgeByIdOrName(context, bridgeQuery)
+            ?: throw IllegalArgumentException("Paired bridge '$bridgeQuery' not found.")
+        val updated = FleetConfig.setBridgeEnabled(context, target.bridgeId, enabled)
+            ?: throw IllegalStateException("Could not update bridge '${target.name}'.")
         app.reloadFleetConfig()
-        uiCommandBus.updateState { it.copy(bridgeMode = target.name) }
-        "Switched bridge profile to ${target.name} (${saved.url})"
+        BridgeStatusSummary(
+            bridgeId = updated.bridgeId,
+            name = updated.name.ifBlank { updated.bridgeId },
+            url = updated.url,
+            enabled = updated.enabled,
+            authType = if (updated.bridgePubkey.isNotBlank()) "ed25519" else if (updated.bearerToken.isNotBlank()) "bearer" else "loopback",
+            runtimes = updated.enabledRuntimes.ifEmpty { updated.runtimes }
+        )
     }
 
     override suspend fun testBridgeConnection(): Result<BridgeHealthResult> =
         bridgeClient.testHealth()
+
+    override suspend fun testAllBridges(): List<Pair<BridgeStatusSummary, Result<BridgeHealthResult>>> = coroutineScope {
+        val pairs = app.getEnabledBridgeClients()
+        pairs.map { (bridge, client) ->
+            async {
+                val summary = BridgeStatusSummary(
+                    bridgeId = bridge.bridgeId,
+                    name = bridge.name.ifBlank { bridge.bridgeId },
+                    url = bridge.url,
+                    enabled = bridge.enabled,
+                    authType = if (bridge.bridgePubkey.isNotBlank()) "ed25519" else if (bridge.bearerToken.isNotBlank()) "bearer" else "loopback",
+                    runtimes = bridge.enabledRuntimes.ifEmpty { bridge.runtimes }
+                )
+                summary to client.testHealth()
+            }
+        }.awaitAll()
+    }
 
     override fun toggleDebugOption(option: String, enabled: Boolean): Result<String> = runCatching {
         when (option.lowercase()) {

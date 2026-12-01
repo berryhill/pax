@@ -211,7 +211,6 @@ class BridgePairingClient(
     suspend fun pairWithPayload(
         context: Context,
         rawPayload: String,
-        setActive: Boolean = true,
         discoverProfiles: Boolean = true
     ): Result<PairingResult> {
         val appContext = context.applicationContext
@@ -219,10 +218,9 @@ class BridgePairingClient(
         return pair(
             rawPayload = rawPayload,
             identity = identity,
-            setActive = setActive,
             discoverProfiles = discoverProfiles,
-            saveBridge = { bridge, activate ->
-                val saved = FleetConfig.upsertPairedBridge(appContext, bridge, setActive = activate)
+            saveBridge = { bridge ->
+                val saved = FleetConfig.upsertPairedBridge(appContext, bridge.copy(enabled = true))
                 (appContext as? HAGeminiApp)?.reloadFleetConfig()
                 saved
             },
@@ -234,7 +232,9 @@ class BridgePairingClient(
                     sharedHttpClient = client,
                     baseUrlProvider = { bridge.url },
                     bearerTokenProvider = { null },
-                    requestSignerProvider = { signer }
+                    requestSignerProvider = { signer },
+                    bridgeId = bridge.bridgeId,
+                    bridgeName = bridge.name
                 )
                 bridgeClient.listAgents().getOrDefault(emptyList())
             }
@@ -247,9 +247,8 @@ class BridgePairingClient(
     internal suspend fun pair(
         rawPayload: String,
         identity: DeviceIdentity,
-        setActive: Boolean = true,
         discoverProfiles: Boolean = true,
-        saveBridge: (FleetConfig.PairedBridge, Boolean) -> FleetConfig.PairedBridge,
+        saveBridge: (FleetConfig.PairedBridge) -> FleetConfig.PairedBridge,
         saveBootstrapGeminiKey: (String?) -> Boolean,
         discoverAgents: suspend (FleetConfig.PairedBridge, PaxRequestSigner) -> List<BridgeAgent> = { _, _ -> emptyList() }
     ): Result<PairingResult> = withContext(Dispatchers.IO) {
@@ -322,8 +321,7 @@ class BridgePairingClient(
                 .distinct()
 
             val finalBridge = saveBridge(
-                initialBridge.copy(discoveredProfiles = discoveredProfileNames),
-                setActive
+                initialBridge.copy(discoveredProfiles = discoveredProfileNames)
             )
 
             // 6. Optional initial-bootstrap Gemini API key (never overwrites an existing stored key)

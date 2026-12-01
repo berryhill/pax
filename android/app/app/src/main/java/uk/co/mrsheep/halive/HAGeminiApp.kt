@@ -2,6 +2,9 @@ package uk.co.mrsheep.halive
 
 import android.app.Application
 import android.util.Log
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 import uk.co.mrsheep.halive.core.CrashLogger
@@ -14,6 +17,7 @@ import uk.co.mrsheep.halive.core.LocalProfileRepository
 import uk.co.mrsheep.halive.core.ProfileService
 import uk.co.mrsheep.halive.core.control.UiCommandBus
 import uk.co.mrsheep.halive.services.SharedConfig
+import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import uk.co.mrsheep.halive.services.glasses.AndroidGlassesCaptureFeedback
 import uk.co.mrsheep.halive.services.glasses.AtomicGlassesSshUploader
@@ -40,12 +44,25 @@ class HAGeminiApp : Application() {
     }
 
     var lastAvailableTools: List<String>? = null
-    var fleetBaseUrl: String? = null
-        private set
-    var fleetBearerToken: String? = null
-        private set
     var deviceIdentity: DeviceIdentity? = null
         private set
+
+    private val _pairedBridges = MutableStateFlow<List<FleetConfig.PairedBridge>>(emptyList())
+    val pairedBridges: StateFlow<List<FleetConfig.PairedBridge>> = _pairedBridges.asStateFlow()
+
+    private val _enabledBridges = MutableStateFlow<List<FleetConfig.PairedBridge>>(emptyList())
+    val enabledBridges: StateFlow<List<FleetConfig.PairedBridge>> = _enabledBridges.asStateFlow()
+
+    /**
+     * Convenience properties returning the primary (first enabled) bridge's URL/token
+     * for single-endpoint fallbacks; prefer [enabledBridges] and [createBridgeClient].
+     */
+    val fleetBaseUrl: String?
+        get() = _enabledBridges.value.firstOrNull()?.url
+            ?: _pairedBridges.value.firstOrNull()?.url
+    val fleetBearerToken: String?
+        get() = _enabledBridges.value.firstOrNull()?.bearerToken?.takeIf { it.isNotBlank() }
+            ?: _pairedBridges.value.firstOrNull()?.bearerToken?.takeIf { it.isNotBlank() }
 
     // Compatibility alias for existing callers
     val haUrl: String?
@@ -92,7 +109,7 @@ class HAGeminiApp : Application() {
             // Generate or restore persistent Android Ed25519 identity on first startup
             deviceIdentity = DeviceIdentityStore.getOrCreate(this)
 
-            // Restore encrypted Fleet MCP bridge config & Gemini API key
+            // Restore encrypted Fleet MCP bridge registry & Gemini API key
             reloadFleetConfig()
             GeminiConfig.initialize(this)
 
@@ -119,6 +136,7 @@ class HAGeminiApp : Application() {
                 TAG,
                 "Startup complete: GeminiConfig.isConfigured=$geminiConfigured, " +
                     "FleetConfig.isConfigured=$fleetConfigured, " +
+                    "enabledBridges=${_enabledBridges.value.size}, " +
                     "profiles=${profileService.getAllProfiles().size}"
             )
         } catch (e: Exception) {
@@ -132,8 +150,17 @@ class HAGeminiApp : Application() {
     }
 
     fun reloadFleetConfig() {
-        fleetBaseUrl = FleetConfig.getBaseUrl(this)
-        fleetBearerToken = FleetConfig.getBearerToken(this)
+        val paired = FleetConfig.getPairedBridges(this)
+        val enabled = paired.filter { it.enabled && it.url.isNotBlank() }
+        _pairedBridges.value = paired
+        _enabledBridges.value = enabled
+        val enabledNames = enabled.map { it.name.ifBlank { it.bridgeId } }
+        uiCommandBus.updateState { snap ->
+            snap.copy(
+                enabledBridgesCount = enabled.size,
+                enabledBridgeNames = enabledNames
+            )
+        }
     }
 
     fun updateFleetConfig(baseUrl: String, bearerToken: String?) {
@@ -144,6 +171,54 @@ class HAGeminiApp : Application() {
     fun isFleetConfigured(): Boolean = FleetConfig.isConfigured(this)
 
     fun isHomeAssistantConfigured(): Boolean = isFleetConfigured()
+
+    /**
+     * Creates a [FleetBridgeClient] bound specifically to [bridge] with per-bridge Ed25519/Bearer auth.
+     */
+    fun createBridgeClient(bridge: FleetConfig.PairedBridge): FleetBridgeClient {
+        val token = bridge.bearerToken.takeIf { it.isNotBlank() }
+        return FleetBridgeClient(
+            sharedHttpClient = sharedHttpClient,
+            baseUrlProvider = { bridge.url },
+            bearerTokenProvider = { token },
+            incognitoProvider = { FleetConfig.incognito(this) },
+            geminiApiKeyProvider = { GeminiConfig.getApiKey(this) },
+            requestSignerProvider = { getFleetRequestSigner(bridge) },
+            bridgeId = bridge.bridgeId,
+            bridgeName = bridge.name.ifBlank { bridge.bridgeId }
+        )
+    }
+
+    /**
+     * Returns `(PairedBridge, FleetBridgeClient)` pairs for all currently enabled bridges.
+     */
+    fun getEnabledBridgeClients(): List<Pair<FleetConfig.PairedBridge, FleetBridgeClient>> {
+        val enabled = FleetConfig.getEnabledBridges(this)
+        return enabled.map { bridge -> bridge to createBridgeClient(bridge) }
+    }
+
+    /**
+     * Returns a [FleetBridgeClient] for a specific [bridgeId], or null if not found.
+     */
+    fun getBridgeClientById(bridgeId: String): FleetBridgeClient? {
+        val bridge = FleetConfig.getPairedBridge(this, bridgeId) ?: return null
+        return createBridgeClient(bridge)
+    }
+
+    /**
+     * Returns an Ed25519 [PaxRequestSigner] for outgoing HTTP/MCP requests to [bridge].
+     */
+    fun getFleetRequestSigner(bridge: FleetConfig.PairedBridge): PaxRequestSigner? {
+        val shouldSign = bridge.bridgePubkey.isNotBlank() || bridge.bearerToken.isBlank()
+        if (!shouldSign) return null
+        val identity = deviceIdentity ?: DeviceIdentityStore.getOrCreate(this).also {
+            deviceIdentity = it
+        }
+        return PaxRequestSigner(
+            deviceId = identity.deviceId,
+            seedBytes = identity.seedBytes
+        )
+    }
 
     /**
      * Returns an Ed25519 [PaxRequestSigner] for outgoing bridge HTTP and MCP requests.
@@ -157,10 +232,10 @@ class HAGeminiApp : Application() {
         legacyBearerToken: String? = fleetBearerToken
     ): PaxRequestSigner? {
         val pairedBridge = FleetConfig.findBridgeByUrl(this, targetUrl)
-            ?: FleetConfig.getActiveBridge(this)?.takeIf {
-                targetUrl.isNullOrBlank() || it.url.trimEnd('/') == targetUrl.trim().trimEnd('/')
-            }
-        val shouldSign = pairedBridge != null || legacyBearerToken.isNullOrBlank()
+        if (pairedBridge != null) {
+            return getFleetRequestSigner(pairedBridge)
+        }
+        val shouldSign = legacyBearerToken.isNullOrBlank()
         if (!shouldSign) return null
         val identity = deviceIdentity ?: DeviceIdentityStore.getOrCreate(this).also {
             deviceIdentity = it

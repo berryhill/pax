@@ -23,6 +23,20 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 
+/**
+ * Minimal contract for a single bridge MCP endpoint so [MultiBridgeMcpManager] can
+ * manage live [McpClientManager] instances and be unit-tested on pure JVM with fakes.
+ */
+interface BridgeMcpEndpoint : ToolExecutor {
+    val bridgeId: String
+    val bridgeName: String
+    val currentSessionId: String
+    val serverInstructions: String?
+    val isConnected: Boolean
+    suspend fun connect(): Boolean
+    fun shutdown()
+}
+
 class McpClientManager(
     baseUrl: String,
     private val bearerToken: String?,
@@ -31,8 +45,10 @@ class McpClientManager(
     private val onServerNotification: ((String) -> Unit)? = null,
     private val onFleetUpdate: ((FleetUpdateNotification) -> Unit)? = null,
     private val onRoomTurn: ((RoomTurnNotification) -> Unit)? = null,
-    private val requestSigner: PaxRequestSigner? = null
-) : ToolExecutor {
+    private val requestSigner: PaxRequestSigner? = null,
+    override val bridgeId: String = "",
+    override val bridgeName: String = ""
+) : BridgeMcpEndpoint {
 
     private val baseUrl: String = baseUrl.trim().trimEnd('/')
 
@@ -66,10 +82,19 @@ class McpClientManager(
     @Volatile
     private var isInitialized = false
     @Volatile
-    var serverInstructions: String? = null
+    override var serverInstructions: String? = null
+        private set
+    @Volatile
+    var serverBridgeId: String? = null
+        private set
+    @Volatile
+    var serverBridgeName: String? = null
         private set
 
-    val currentSessionId: String
+    override val isConnected: Boolean
+        get() = isInitialized && isConnectionAlive
+
+    override val currentSessionId: String
         get() {
             val ep = endpoint ?: return fallbackSessionId
             val targetUrl = if (ep.startsWith("http://") || ep.startsWith("https://")) ep else "$baseUrl$ep"
@@ -96,7 +121,7 @@ class McpClientManager(
      * Phase 1: Initialize the MCP connection.
      * Opens SSE connection and performs the handshake.
      */
-    suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
+    override suspend fun connect(): Boolean = withContext(Dispatchers.IO) {
         reconnectionMutex.withLock {
             try {
                 connectInternal()
@@ -156,6 +181,8 @@ class McpClientManager(
         )
         if (incognito && !initResult.privateSession) throw McpException("Bridge did not confirm incognito mode")
         serverInstructions = initResult.instructions
+        serverBridgeId = initResult.serverInfo.bridge_id
+        serverBridgeName = initResult.serverInfo.bridge_name
 
         Log.d(
             TAG,
@@ -325,7 +352,7 @@ class McpClientManager(
         Log.d(TAG, "MCP connection reset for reconnection")
     }
 
-    fun shutdown() {
+    override fun shutdown() {
         isInitialized = false
         isConnectionAlive = false
         eventSource?.cancel()
@@ -437,6 +464,12 @@ class McpClientManager(
                         ?: params?.toString()
                         ?: return
                     val parsedLinks = parseFleetLinks(params?.get("links"))
+                    val notifBridgeId = params?.get("bridge_id")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: serverBridgeId?.takeIf { it.isNotBlank() }
+                        ?: bridgeId.takeIf { it.isNotBlank() }
+                    val notifBridgeName = params?.get("bridge_name")?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: bridgeName.takeIf { it.isNotBlank() }
+                        ?: serverBridgeName?.takeIf { it.isNotBlank() }
                     val notification = FleetUpdateNotification(
                         jobId = params?.get("job_id")?.jsonPrimitive?.content,
                         handle = params?.get("handle")?.jsonPrimitive?.content,
@@ -446,7 +479,9 @@ class McpClientManager(
                         branch = params?.get("branch")?.jsonPrimitive?.content,
                         conversationId = params?.get("conversation_id")?.jsonPrimitive?.content,
                         summary = summary,
-                        links = parsedLinks
+                        links = parsedLinks,
+                        bridgeId = notifBridgeId,
+                        bridgeName = notifBridgeName
                     )
                     Log.i(
                         TAG,
@@ -473,13 +508,21 @@ class McpClientManager(
                     val text = params["text"]?.jsonPrimitive?.content ?: ""
                     val spokenPrompt = params["spoken_prompt"]?.jsonPrimitive?.content
                         ?: "[Room turn #$seq | $speaker]: $text"
+                    val notifBridgeId = params["bridge_id"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: serverBridgeId?.takeIf { it.isNotBlank() }
+                        ?: bridgeId.takeIf { it.isNotBlank() }
+                    val notifBridgeName = params["bridge_name"]?.jsonPrimitive?.content?.takeIf { it.isNotBlank() }
+                        ?: bridgeName.takeIf { it.isNotBlank() }
+                        ?: serverBridgeName?.takeIf { it.isNotBlank() }
                     val notification = RoomTurnNotification(
                         roomId = roomId,
                         seq = seq,
                         speaker = speaker,
                         addressee = addressee,
                         text = text,
-                        spokenPrompt = spokenPrompt
+                        spokenPrompt = spokenPrompt,
+                        bridgeId = notifBridgeId,
+                        bridgeName = notifBridgeName
                     )
                     Log.i(TAG, "Room turn notification: $roomId #$seq from $speaker")
                     if (onRoomTurn != null) {
@@ -553,13 +596,16 @@ data class FleetUpdateNotification(
     val branch: String?,
     val conversationId: String?,
     val summary: String,
-    val links: List<FleetLink> = emptyList()
+    val links: List<FleetLink> = emptyList(),
+    val bridgeId: String? = null,
+    val bridgeName: String? = null
 ) {
     fun displaySummary(): String =
         summary.replace(Regex("""\s*\[Links for tools[^\]]*\]"""), "").trim()
 
     fun formatForVoice(): String {
         val headerParts = listOfNotNull(
+            bridgeName?.takeIf { it.isNotBlank() },
             handle?.takeIf { it.isNotBlank() },
             agent?.takeIf { it.isNotBlank() },
             status?.takeIf { it.isNotBlank() }
@@ -586,7 +632,9 @@ data class RoomTurnNotification(
     val speaker: String,
     val addressee: String?,
     val text: String,
-    val spokenPrompt: String
+    val spokenPrompt: String,
+    val bridgeId: String? = null,
+    val bridgeName: String? = null
 )
 
 data class VoiceContextTurn(

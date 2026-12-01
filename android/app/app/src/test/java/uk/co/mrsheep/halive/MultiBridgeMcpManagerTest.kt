@@ -1,0 +1,308 @@
+package uk.co.mrsheep.halive
+
+import android.content.Context
+import android.content.SharedPreferences
+import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import org.junit.After
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.mockito.Mockito.mock
+import uk.co.mrsheep.halive.core.FleetConfig
+import uk.co.mrsheep.halive.services.mcp.BridgeConnectionState
+import uk.co.mrsheep.halive.services.mcp.BridgeMcpEndpoint
+import uk.co.mrsheep.halive.services.mcp.FleetUpdateNotification
+import uk.co.mrsheep.halive.services.mcp.McpInputSchema
+import uk.co.mrsheep.halive.services.mcp.McpProperty
+import uk.co.mrsheep.halive.services.mcp.McpTool
+import uk.co.mrsheep.halive.services.mcp.MultiBridgeMcpManager
+import uk.co.mrsheep.halive.services.mcp.ToolCallResult
+import uk.co.mrsheep.halive.services.mcp.ToolContent
+
+/**
+ * Unit tests for Issue #60 simultaneous multi-bridge support:
+ * - Legacy single-bridge config migration
+ * - MultiBridgeMcpManager parallel connect & partial-offline resilience
+ * - Tool deduplication & bridge parameter injection
+ * - Parallel fan-out (list_agents, list_sessions, check_status) & deterministic routing
+ * - Dynamic hot-attach/detach & merged serverInstructions
+ */
+class MultiBridgeMcpManagerTest {
+
+    private val json = Json { ignoreUnknownKeys = true }
+
+    @After
+    fun tearDown() {
+        FleetConfig.setPrefsForTesting(null)
+    }
+
+    private class FakeEndpoint(
+        override val bridgeId: String,
+        override val bridgeName: String,
+        override val currentSessionId: String,
+        override val serverInstructions: String? = null,
+        private val shouldFailConnect: Boolean = false,
+        private val tools: List<McpTool> = defaultTools(),
+        private val handler: (String, Map<String, JsonElement>) -> ToolCallResult
+    ) : BridgeMcpEndpoint {
+        override var isConnected: Boolean = false
+            private set
+        var shutdownCalled = false
+        val receivedCalls = mutableListOf<Pair<String, Map<String, JsonElement>>>()
+
+        override suspend fun connect(): Boolean {
+            if (shouldFailConnect) throw IllegalStateException("Connection refused")
+            isConnected = true
+            return true
+        }
+
+        override fun shutdown() {
+            isConnected = false
+            shutdownCalled = true
+        }
+
+        override suspend fun getTools(): List<McpTool> = tools
+
+        override suspend fun callTool(name: String, arguments: Map<String, JsonElement>): ToolCallResult {
+            receivedCalls.add(name to arguments)
+            return handler(name, arguments)
+        }
+    }
+
+    private fun bridge(id: String, name: String, url: String) = FleetConfig.PairedBridge(
+        bridgeId = id,
+        name = name,
+        url = url,
+        bridgePubkey = "pubkey_$id",
+        pairedAt = 1700000000L,
+        enabled = true
+    )
+
+    @Test
+    fun legacySingleBridgeConfigMigratesCleanlyIntoMultiBridgeRegistry() {
+        val ctx = mock(Context::class.java)
+        val prefs = InMemorySharedPreferences()
+        prefs.edit()
+            .putString(FleetConfig.KEY_BASE_URL, "https://legacy-host.example.ts.net:8765")
+            .putString(FleetConfig.KEY_BEARER_TOKEN, "legacy-secret-tok")
+            .putString(FleetConfig.KEY_LOCAL_URL, FleetConfig.LOCAL_TERMUX_URL)
+            .apply()
+        FleetConfig.setPrefsForTesting(prefs)
+
+        val migrated = FleetConfig.getPairedBridges(ctx)
+        assertEquals(2, migrated.size)
+        assertTrue(migrated.all { it.enabled })
+        assertTrue(migrated.any { it.url == "https://legacy-host.example.ts.net:8765" && it.bearerToken == "legacy-secret-tok" })
+        assertTrue(migrated.any { it.bridgeId == FleetConfig.LOCAL_TERMUX_BRIDGE_ID && it.url == FleetConfig.LOCAL_TERMUX_URL })
+    }
+
+    @Test
+    fun connectAllSucceedsWithPartialOfflineAndDeduplicatesTools() = runBlocking {
+        val b1 = bridge("brg_mac", "Studio Mac", "https://mac.example")
+        val b2 = bridge("brg_linux", "Linux Box", "https://linux.example")
+        val b3 = bridge("brg_offline", "Offline Box", "https://off.example")
+
+        val endpoints = mapOf(
+            "brg_mac" to FakeEndpoint("brg_mac", "Studio Mac", "sess_mac", "Mac instructions") { name, _ ->
+                if (name == "list_agents") ok("""{"agents":[{"name":"mac-coder","aliases":["mac"]}]}""")
+                else ok("""{"ok":true}""")
+            },
+            "brg_linux" to FakeEndpoint("brg_linux", "Linux Box", "sess_linux", "Linux instructions") { name, _ ->
+                if (name == "list_agents") ok("""{"agents":[{"name":"linux-ops","aliases":["ops"]}]}""")
+                else ok("""{"ok":true}""")
+            },
+            "brg_offline" to FakeEndpoint("brg_offline", "Offline Box", "sess_off", shouldFailConnect = true) { _, _ ->
+                ok("""{}""")
+            }
+        )
+
+        val manager = MultiBridgeMcpManager { endpoints.getValue(it.bridgeId) }
+        val states = manager.connectAll(listOf(b1, b2, b3))
+
+        assertEquals(2, states.count { it.state == BridgeConnectionState.CONNECTED })
+        assertEquals(1, states.count { it.state == BridgeConnectionState.OFFLINE })
+        assertEquals(2, manager.connectedSessionTargets().size)
+
+        val tools = manager.getTools()
+        assertEquals(tools.size, tools.map { it.name }.distinct().size)
+        val dispatchTool = tools.first { it.name == "dispatch_task" }
+        assertTrue(dispatchTool.inputSchema.properties?.containsKey("bridge") == true)
+
+        val mergedInstructions = manager.mergedServerInstructions().orEmpty()
+        assertTrue(mergedInstructions.contains("Studio Mac"))
+        assertTrue(mergedInstructions.contains("Linux Box"))
+        assertTrue(mergedInstructions.contains("Mac instructions"))
+        assertTrue(mergedInstructions.contains("Linux instructions"))
+    }
+
+    @Test
+    fun fanOutListAgentsAndDeterministicDispatchRouting() = runBlocking {
+        val b1 = bridge("brg_mac", "Studio Mac", "https://mac.example")
+        val b2 = bridge("brg_linux", "Linux Box", "https://linux.example")
+
+        val ep1 = FakeEndpoint("brg_mac", "Studio Mac", "sess_mac") { name, args ->
+            when (name) {
+                "list_agents" -> ok("""{"agents":[{"name":"agy","aliases":[]},{"name":"mac-only","aliases":["m"]}]}""")
+                "dispatch_task" -> ok("""{"job_id":"job_mac_1","handle":"S1","agent":"${args["agent"]?.jsonPrimitive?.content}"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val ep2 = FakeEndpoint("brg_linux", "Linux Box", "sess_linux") { name, args ->
+            when (name) {
+                "list_agents" -> ok("""{"agents":[{"name":"agy","aliases":[]},{"name":"linux-only","aliases":["l"]}]}""")
+                "dispatch_task" -> ok("""{"job_id":"job_lin_1","handle":"S1","agent":"${args["agent"]?.jsonPrimitive?.content}"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager { if (it.bridgeId == "brg_mac") ep1 else ep2 }
+        manager.connectAll(listOf(b1, b2))
+
+        // 1. list_agents fans out and attributes bridge_id & bridge_name
+        val agentsRes = manager.callTool("list_agents", emptyMap())
+        assertFalse(agentsRes.isError == true)
+        val agentsArr = json.parseToJsonElement(agentsRes.content.first().text!!).jsonObject["agents"]!!.jsonArray
+        assertEquals(4, agentsArr.size)
+        assertTrue(agentsArr.any { it.jsonObject["name"]?.jsonPrimitive?.content == "mac-only" && it.jsonObject["bridge_name"]?.jsonPrimitive?.content == "Studio Mac" })
+        assertTrue(agentsArr.any { it.jsonObject["name"]?.jsonPrimitive?.content == "linux-only" && it.jsonObject["bridge_name"]?.jsonPrimitive?.content == "Linux Box" })
+
+        // 2. Unique agent routes deterministically without needing 'bridge' param
+        val uniqueRes = manager.callTool("dispatch_task", mapOf("agent" to JsonPrimitive("linux-only"), "task" to JsonPrimitive("check logs")))
+        assertFalse(uniqueRes.isError == true)
+        assertEquals(1, ep2.receivedCalls.count { it.first == "dispatch_task" })
+        assertEquals(0, ep1.receivedCalls.count { it.first == "dispatch_task" })
+
+        // 3. Ambiguous agent ('agy' on both bridges) returns clear disambiguation error
+        val ambiguousRes = manager.callTool("dispatch_task", mapOf("agent" to JsonPrimitive("agy"), "task" to JsonPrimitive("build")))
+        assertTrue(ambiguousRes.isError == true)
+        assertTrue(ambiguousRes.content.first().text!!.contains("multiple connected bridges"))
+
+        // 4. Explicit 'bridge' param routes directly and strips 'bridge' before forwarding
+        val targetedRes = manager.callTool(
+            "dispatch_task",
+            mapOf("agent" to JsonPrimitive("agy"), "task" to JsonPrimitive("build"), "bridge" to JsonPrimitive("Studio Mac"))
+        )
+        assertFalse(targetedRes.isError == true)
+        val forwarded = ep1.receivedCalls.last { it.first == "dispatch_task" }
+        assertFalse(forwarded.second.containsKey("bridge"))
+    }
+
+    @Test
+    fun collidingShortHandlesDisambiguateAndSyncBridgesHotAttachesAndDetaches() = runBlocking {
+        val b1 = bridge("brg_mac", "Studio Mac", "https://mac.example")
+        val b2 = bridge("brg_linux", "Linux Box", "https://linux.example")
+
+        val ep1 = FakeEndpoint("brg_mac", "Studio Mac", "sess_mac") { name, _ ->
+            when (name) {
+                "list_sessions" -> ok("""{"sessions":[{"job_id":"j1","handle":"S1","status":"running"}]}""")
+                "check_status" -> ok("""{"job_id":"j1","handle":"S1","status":"running","owner":"mac"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val ep2 = FakeEndpoint("brg_linux", "Linux Box", "sess_linux") { name, _ ->
+            when (name) {
+                "list_sessions" -> ok("""{"sessions":[{"job_id":"j2","handle":"S1","status":"completed"}]}""")
+                "check_status" -> ok("""{"job_id":"j2","handle":"S1","status":"completed","owner":"linux"}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager { if (it.bridgeId == "brg_mac") ep1 else ep2 }
+        manager.connectAll(listOf(b1))
+        assertEquals(1, manager.connectedBridgeInfos().size)
+
+        // Hot-attach b2 mid-session
+        manager.syncBridges(listOf(b1, b2))
+        assertEquals(2, manager.connectedBridgeInfos().size)
+
+        // Colliding handle S1 produces qualified_handle on both entries
+        val sessionsRes = manager.callTool("list_sessions", emptyMap())
+        val sessionsArr = json.parseToJsonElement(sessionsRes.content.first().text!!).jsonObject["sessions"]!!.jsonArray
+        assertEquals(2, sessionsArr.size)
+        assertTrue(sessionsArr.any { it.jsonObject["qualified_handle"]?.jsonPrimitive?.content == "Studio Mac:S1" })
+        assertTrue(sessionsArr.any { it.jsonObject["qualified_handle"]?.jsonPrimitive?.content == "Linux Box:S1" })
+
+        // check_status with job_id routes directly to Linux Box
+        val statusRes = manager.callTool("check_status", mapOf("job_id" to JsonPrimitive("j2")))
+        assertTrue(statusRes.content.first().text!!.contains("\"owner\":\"linux\""))
+
+        // Hot-detach b1 mid-session
+        manager.syncBridges(listOf(b2))
+        assertTrue(ep1.shutdownCalled)
+        assertEquals(listOf("brg_linux"), manager.connectedBridgeInfos().map { it.bridgeId })
+
+        // FleetUpdateNotification includes bridgeName in voice formatting
+        val notif = FleetUpdateNotification(
+            jobId = "j2",
+            handle = "S1",
+            agent = "agy",
+            status = "completed",
+            title = "Build",
+            branch = "main",
+            conversationId = null,
+            summary = "Build green",
+            bridgeId = "brg_linux",
+            bridgeName = "Linux Box"
+        )
+        assertTrue(notif.formatForVoice().startsWith("[Fleet update | Linux Box | S1 | agy | completed]:"))
+    }
+
+    companion object {
+        private fun ok(text: String) = ToolCallResult(
+            isError = false,
+            content = listOf(ToolContent(type = "text", text = text))
+        )
+
+        private fun defaultTools(): List<McpTool> = listOf(
+            McpTool("list_agents", "List agents", McpInputSchema("object", emptyMap())),
+            McpTool("list_sessions", "List sessions", McpInputSchema("object", emptyMap())),
+            McpTool(
+                "dispatch_task",
+                "Dispatch task",
+                McpInputSchema("object", mapOf("agent" to McpProperty("string", "Agent"), "task" to McpProperty("string", "Task")))
+            ),
+            McpTool("check_status", "Check status", McpInputSchema("object", mapOf("job_id" to McpProperty("string", "Job"))))
+        )
+    }
+
+    private class InMemorySharedPreferences : SharedPreferences {
+        private val data = LinkedHashMap<String, Any?>()
+        override fun getAll(): MutableMap<String, *> = LinkedHashMap(data)
+        override fun getString(key: String?, defValue: String?): String? = (data[key] as? String) ?: defValue
+        @Suppress("UNCHECKED_CAST")
+        override fun getStringSet(key: String?, defValues: MutableSet<String>?): MutableSet<String>? =
+            (data[key] as? Set<String>)?.toMutableSet() ?: defValues
+        override fun getInt(key: String?, defValue: Int): Int = (data[key] as? Int) ?: defValue
+        override fun getLong(key: String?, defValue: Long): Long = (data[key] as? Long) ?: defValue
+        override fun getFloat(key: String?, defValue: Float): Float = (data[key] as? Float) ?: defValue
+        override fun getBoolean(key: String?, defValue: Boolean): Boolean = (data[key] as? Boolean) ?: defValue
+        override fun contains(key: String?): Boolean = data.containsKey(key)
+        override fun registerOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun unregisterOnSharedPreferenceChangeListener(listener: SharedPreferences.OnSharedPreferenceChangeListener?) {}
+        override fun edit(): SharedPreferences.Editor = object : SharedPreferences.Editor {
+            private val pending = LinkedHashMap<String, Any?>()
+            private var clearAll = false
+            override fun putString(key: String?, value: String?): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
+            override fun putStringSet(key: String?, values: MutableSet<String>?): SharedPreferences.Editor { if (key != null) pending[key] = values?.toSet(); return this }
+            override fun putInt(key: String?, value: Int): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
+            override fun putLong(key: String?, value: Long): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
+            override fun putFloat(key: String?, value: Float): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
+            override fun putBoolean(key: String?, value: Boolean): SharedPreferences.Editor { if (key != null) pending[key] = value; return this }
+            override fun remove(key: String?): SharedPreferences.Editor { if (key != null) pending[key] = null; return this }
+            override fun clear(): SharedPreferences.Editor { clearAll = true; return this }
+            override fun commit(): Boolean { apply(); return true }
+            override fun apply() {
+                if (clearAll) data.clear()
+                for ((k, v) in pending) { if (v == null) data.remove(k) else data[k] = v }
+            }
+        }
+    }
+}

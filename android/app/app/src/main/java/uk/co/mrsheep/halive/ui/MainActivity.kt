@@ -254,10 +254,9 @@ class MainActivity : AppCompatActivity() {
             val bridgeName = data?.getStringExtra(QrScannerActivity.RESULT_BRIDGE_NAME).orEmpty()
             val runtimes = data?.getStringArrayListExtra(QrScannerActivity.RESULT_RUNTIMES)
                 ?: ArrayList(FleetConfig.DEFAULT_RUNTIMES)
-            val activated = data?.getBooleanExtra(QrScannerActivity.RESULT_ACTIVATED, true) ?: true
             Toast.makeText(
                 this,
-                PairingUiFormatter.formatAddedMachineToast(bridgeName, runtimes, activated),
+                PairingUiFormatter.formatAddedMachineToast(bridgeName, runtimes),
                 Toast.LENGTH_SHORT
             ).show()
         }
@@ -999,14 +998,13 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPaxHeaderBadges() {
         val app = application as HAGeminiApp
-        val activeBridge = FleetConfig.getActiveBridge(this)
-        val url = app.fleetBaseUrl.orEmpty()
-        bridgeModeLabel.text = when {
-            activeBridge != null && activeBridge.name.isNotBlank() -> activeBridge.name
-            url.contains("127.0.0.1") || url.contains("localhost") -> "Termux Local"
-            url.isNotBlank() -> url.removePrefix("http://").removePrefix("https://").substringBefore("/")
-            else -> "Not configured"
-        }
+        val enabledBridges = FleetConfig.getEnabledBridges(this)
+        val snap = app.uiCommandBus.state.value
+        bridgeModeLabel.text = PairingUiFormatter.formatHeaderBridgeSummary(
+            enabledBridges = enabledBridges,
+            connectedNames = snap.connectedBridgeNames,
+            isSessionActive = viewModel.isSessionActive()
+        )
         dummyToolsBadge.visibility = if (DummyToolsConfig.isEnabled(this)) View.VISIBLE else View.GONE
         wakeStatusBadge.visibility = if (BuildConfig.HAS_WAKE_WORD && viewModel.wakeWordEnabled.value) View.VISIBLE else View.GONE
         lifecycleScope.launch {
@@ -1309,11 +1307,15 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshFleetJobsStripFromBridge() {
         val app = application as HAGeminiApp
-        if ((FleetConfig.getBaseUrl(this) ?: app.fleetBaseUrl).isNullOrBlank()) return
+        val clients = app.getEnabledBridgeClients().map { it.second }
+        if (clients.isEmpty()) return
         lifecycleScope.launch {
-            uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
-                .listJobs()
-                .onSuccess { jobs -> updateHomeJobsStripAndBadge(jobs) }
+            val allJobs = buildList {
+                for (client in clients) {
+                    client.listJobs().onSuccess { addAll(it) }
+                }
+            }
+            updateHomeJobsStripAndBadge(allJobs)
         }
     }
 
@@ -1344,13 +1346,11 @@ class MainActivity : AppCompatActivity() {
             onRefreshQuickMessages = { populateQuickMessageChips() },
             onShowCrashLogs = { showCrashLogsQuickDialog() },
             onAddMachine = { focusPaste ->
-                val setActive = PairingUiFormatter.shouldSetPairedMachineActive(viewModel.isSessionActive())
                 addMachineQrLauncher.launch(
                     QrScannerActivity.createIntent(
                         context = this,
                         title = "Add Machine — Scan QR Code",
-                        subtitle = "Run 'pax-bridge pair' on your workstation and scan the QR code. Your existing Gemini API key is reused automatically.",
-                        setActive = setActive,
+                        subtitle = "Run 'pax-bridge pair' on your workstation and scan the QR code. Newly paired machines connect automatically.",
                         focusPaste = focusPaste
                     )
                 )
