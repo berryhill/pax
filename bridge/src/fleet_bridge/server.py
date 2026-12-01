@@ -20,9 +20,10 @@ from .adapters import (
     discover_remote_hermes_profiles,
     list_local_agy_conversations,
 )
+from .auth import BridgeAuthVerifier, is_loopback_host
 from .browser_hub import BrowserHub, BrowserHubError
 from .config import BridgeConfig, resolve_default_data_dir
-from .device_registry import DeviceRegistry
+from .device_registry import DeviceRegistry, PairedDevice
 from .identity import load_or_create_bridge_identity
 from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
@@ -675,35 +676,41 @@ class SseSessionRegistry:
 
 
 def _is_loopback_host(host: str | None) -> bool:
-    if not host:
-        return False
-    normalized = host.strip().lower()
-    return normalized in ("127.0.0.1", "::1", "localhost")
+    return is_loopback_host(host)
 
 
-def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> None:
-    """Enforce bridge-level transport authentication.
+async def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> PairedDevice | None:
+    """Enforce bridge-level Ed25519 request authentication with replay protection.
 
-    - If FLEET_BEARER_TOKEN is configured: require matching `Authorization: Bearer <token>`.
-    - If FLEET_BEARER_TOKEN is unset: allow only when both bridge bind host and client peer
-      are loopback (local Termux / dev mode); fail closed with 401 otherwise.
+    - Always verifies X-Pax-* Ed25519 request signatures against the SQLite paired_devices
+      registry with ±60s timestamp skew enforcement and bounded TTL nonce replay protection.
+    - When no X-Pax-* headers are sent and legacy transition mode is enabled
+      (FLEET_ALLOW_LEGACY_BEARER=1 with FLEET_BEARER_TOKEN set), allows matching
+      `Authorization: Bearer <token>` with a deprecation warning.
+    - When FLEET_BEARER_TOKEN is unset and both bridge bind host and client peer are
+      loopback (local Termux / dev mode), allows loopback requests without headers.
     """
-    if cfg.bearer_token:
+    verifier: BridgeAuthVerifier | None = getattr(request.app.state, "auth_verifier", None)
+    if verifier is not None:
+        return await verifier.verify(request)
+
+    # Fallback if called outside create_app() without app.state.auth_verifier attached.
+    if cfg.allow_legacy_bearer and cfg.bearer_token:
         scheme, _, token = request.headers.get("authorization", "").partition(" ")
         if (
             scheme.lower() == "bearer"
             and token
             and hmac.compare_digest(token.encode(), cfg.bearer_token.encode())
         ):
-            return
-        raise HTTPException(status_code=401, detail="Unauthorized")
+            return None
+        raise ProtocolError(ErrorCode.AUTH_HEADERS_MISSING, "Missing X-Pax-* authentication headers.")
 
     peer_host = request.client.host if request.client else None
-    if _is_loopback_host(cfg.host) and _is_loopback_host(peer_host):
-        return
-    raise HTTPException(
-        status_code=401,
-        detail="Unauthorized: FLEET_BEARER_TOKEN required for non-loopback access",
+    if not cfg.bearer_token and _is_loopback_host(cfg.host) and _is_loopback_host(peer_host):
+        return None
+    raise ProtocolError(
+        ErrorCode.AUTH_HEADERS_MISSING,
+        "Missing X-Pax-* authentication headers.",
     )
 
 
@@ -717,6 +724,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
     identity = load_or_create_bridge_identity(data_dir)
     device_registry = DeviceRegistry(data_dir)
+    auth_verifier = BridgeAuthVerifier(cfg=cfg, registry=device_registry)
     bridge_display_name = resolve_bridge_name(cfg)
     bridge_runtimes = resolve_enabled_runtimes(cfg)
     session_incognito: dict[str, bool] = {}
@@ -924,13 +932,23 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 await pool.shutdown()
             await browser_hub.shutdown()
             await mcp_proxy.shutdown()
+            await auth_verifier.shutdown()
             device_registry.close()
             memory.db.close()
 
     app = FastAPI(title="Pax Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
+
+    @app.exception_handler(ProtocolError)
+    async def handle_protocol_error(_request: Request, exc: ProtocolError) -> JSONResponse:
+        return JSONResponse(
+            format_protocol_error(exc.code, exc.message),
+            status_code=error_status_for_code(exc.code),
+        )
+
     app.state.config = cfg
     app.state.identity = identity
     app.state.device_registry = device_registry
+    app.state.auth_verifier = auth_verifier
     app.state.sessions = sessions
     app.state.skills = skills
     app.state.mcp_proxy = mcp_proxy
@@ -942,7 +960,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/api/v1/voices")
     async def list_voices(request: Request) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         req_key = request.headers.get("x-gemini-api-key", "")
         return JSONResponse(
             {
@@ -960,7 +978,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         text: str | None = None,
         refresh: bool = False,
     ) -> Response:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         req_key = request.headers.get("x-gemini-api-key", "")
         try:
             voice, wav_bytes, cache_hit = await voice_previews.get_preview(
@@ -991,7 +1009,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         voice: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         try:
             cleared = voice_previews.clear_cache(voice)
         except VoiceNotFoundError as exc:
@@ -1000,12 +1018,12 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/api/v1/memory/settings")
     async def settings(request: Request):
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         return {"memory_enabled": memory.settings(namespace)[0]}
 
     @app.patch("/api/v1/memory/settings")
     async def change_settings(request: Request):
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         on = (await request.json()).get("memory_enabled")
         if type(on) is not bool:
             raise HTTPException(422, "Expected boolean memory_enabled")
@@ -1015,7 +1033,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     @app.get("/api/v1/memory")
     @app.get("/api/v1/memory/export")
     async def inspect(request: Request, q: str = ""):
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         return {"records": memory.rows(namespace, q, limit=-1)}
 
     @app.delete("/api/v1/memory")
@@ -1025,13 +1043,13 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         since: float | None = None,
         session_id: str | None = None,
     ):
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         memory.forget(namespace, id, since, session_id)
         return {"forgotten": True}
 
     @app.post("/api/v1/context/turns")
     async def ingest_context_turns(request: Request) -> Response:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         if request.headers.get("x-fleet-incognito") == "1" or not memory.settings(namespace)[0]:
             return Response(status_code=204)
 
@@ -1103,7 +1121,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/api/v1/rooms")
     async def api_list_rooms(request: Request, session_id: str | None = None) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         if private and not session_id:
             return JSONResponse({"rooms": []})
@@ -1117,7 +1135,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         after_seq: int = Query(0, ge=0),
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         pool_rooms = room_manager(session_id or "rest", private)
         try:
@@ -1139,7 +1157,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         room_id: str,
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         body = await request.json()
         text = str(body.get("text") or "").strip()
@@ -1171,7 +1189,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         room_id: str,
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         pool_rooms = room_manager(session_id or "rest", private)
         try:
@@ -1188,7 +1206,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/api/v1/agents")
     async def api_list_agents(request: Request, session_id: str | None = None) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         pool_jobs, _, _ = manager(session_id or "rest", private)
         agents_list = pool_jobs.list_agents()
@@ -1205,7 +1223,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         limit: int = Query(20, ge=1, le=50),
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         if private and not session_id:
             return JSONResponse({"sessions": [], "jobs": [], "active_count": 0, "undelivered_count": 0})
@@ -1233,7 +1251,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         body = await request.json()
         agent = str(body.get("agent") or "hermes").strip()
@@ -1266,7 +1284,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         ref: str,
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         pool_jobs, _, _ = manager(session_id or "rest", private)
         res = pool_jobs.check_status(session=ref)
@@ -1287,7 +1305,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         ref: str,
         session_id: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         private = request.headers.get("x-fleet-incognito") == "1"
         pool_jobs, _, _ = manager(session_id or "rest", private)
         return JSONResponse(pool_jobs.cancel(session=ref))
@@ -1301,7 +1319,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         category: str | None = None,
         local_tools: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         available_mcp = {
             name
             for name, info in mcp_proxy.health().items()
@@ -1340,7 +1358,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         skill_name: str,
         local_tools: str | None = None,
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         available_mcp = {
             name
             for name, info in mcp_proxy.health().items()
@@ -1362,17 +1380,17 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/api/v1/browser/clients")
     async def api_browser_clients(request: Request) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         return JSONResponse({"ok": True, "clients": browser_hub.list_clients()})
 
     @app.get("/api/v1/browser/events")
     async def api_browser_events(request: Request, limit: int = 50) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         return JSONResponse({"ok": True, "events": browser_hub.recent_events(limit=limit)})
 
     @app.post("/api/v1/browser/command")
     async def api_browser_command(request: Request) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         try:
             body = await request.json()
         except Exception as exc:
@@ -1446,7 +1464,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         include_revoked: bool = Query(default=True),
     ) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         devices = device_registry.list_devices(include_revoked=include_revoked)
         return JSONResponse(
             {
@@ -1458,7 +1476,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.patch("/api/v1/devices/{device_id}")
     async def rename_paired_device(request: Request, device_id: str) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         try:
             body = await request.json()
         except Exception:
@@ -1479,7 +1497,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     @app.post("/api/v1/devices/{device_id}/revoke")
     @app.delete("/api/v1/devices/{device_id}")
     async def revoke_paired_device(request: Request, device_id: str) -> JSONResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         revoked = device_registry.revoke_device(device_id)
         if revoked is None:
             raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
@@ -1487,15 +1505,20 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/health")
     async def health() -> JSONResponse:
+        paired_count = len(device_registry.list_devices(include_revoked=False))
         return JSONResponse(
             {
                 "status": "ok",
                 "server": SERVER_INFO,
                 "bridge_id": identity.bridge_id,
                 "bridge_name": bridge_display_name,
-                "paired_devices": len(device_registry.list_devices(include_revoked=False)),
+                "paired_devices": paired_count,
                 "termux_mode": cfg.termux_mode,
-                "auth_enabled": bool(cfg.bearer_token),
+                "auth_enabled": bool(
+                    cfg.bearer_token or not _is_loopback_host(cfg.host) or paired_count > 0
+                ),
+                "ed25519_auth_enabled": True,
+                "legacy_bearer_enabled": bool(cfg.allow_legacy_bearer and cfg.bearer_token),
                 "memory_enabled": memory.settings(namespace)[0],
                 "fleet_context_chars": len(_load_fleet_instructions()),
                 "skills_indexed": skills.count(),
@@ -1513,7 +1536,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
     @app.get("/mcp_server/sse")
     async def mcp_sse(request: Request) -> StreamingResponse:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         session_id, queue = sessions.create()
         session_incognito[session_id] = request.headers.get("x-fleet-incognito") == "1"
 
@@ -1563,7 +1586,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         session_id: str = Query(..., description="SSE session_id from endpoint event"),
     ) -> Response:
-        verify_bridge_auth(request, cfg)
+        await verify_bridge_auth(request, cfg)
         if session_id not in session_incognito:
             raise HTTPException(404, "Unknown or expired MCP SSE session")
         queue = sessions.get(session_id)

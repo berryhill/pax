@@ -244,6 +244,7 @@ class BridgeConfig:
     host: str = "0.0.0.0"
     port: int = 8765
     bearer_token: str = ""
+    allow_legacy_bearer: bool = True
     bridge_name: str = ""
     public_url: str = ""
     workdir: str = ""
@@ -367,10 +368,18 @@ class BridgeConfig:
             "FLEET_REMOTE_DISCOVER_PROFILES", "0"
         ).lower() in ("1", "true", "yes")
 
+        bearer_token = os.environ.get("FLEET_BEARER_TOKEN", "").strip()
+        raw_allow_legacy = os.environ.get("FLEET_ALLOW_LEGACY_BEARER", "").strip().lower()
+        if raw_allow_legacy:
+            allow_legacy_bearer = raw_allow_legacy in ("1", "true", "yes")
+        else:
+            allow_legacy_bearer = bool(bearer_token)
+
         return cls(
             host=os.environ.get("FLEET_BRIDGE_HOST", default_host),
             port=int(os.environ.get("FLEET_BRIDGE_PORT", "8765")),
-            bearer_token=os.environ.get("FLEET_BEARER_TOKEN", "").strip(),
+            bearer_token=bearer_token,
+            allow_legacy_bearer=allow_legacy_bearer,
             bridge_name=(
                 os.environ.get("FLEET_BRIDGE_NAME")
                 or os.environ.get("PAX_BRIDGE_NAME")
