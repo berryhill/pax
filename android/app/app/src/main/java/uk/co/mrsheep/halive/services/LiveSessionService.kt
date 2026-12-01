@@ -36,12 +36,14 @@ import kotlinx.serialization.json.put
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.AppLogger
+import uk.co.mrsheep.halive.core.CameraConfig
 import uk.co.mrsheep.halive.services.CameraEntity
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
+import uk.co.mrsheep.halive.core.SecretRedactor
 import uk.co.mrsheep.halive.core.TranscriptItem
 import uk.co.mrsheep.halive.core.TranscriptionSpeaker
 import uk.co.mrsheep.halive.services.audio.MediaVolumeController
@@ -62,6 +64,8 @@ import uk.co.mrsheep.halive.services.transcript.GeminiEmbeddingClient
 import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 import uk.co.mrsheep.halive.ui.MainActivity
 import uk.co.mrsheep.halive.ui.UiState
+import uk.co.mrsheep.halive.ui.camera.CameraPipFormatter
+import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
 
 /**
  * Foreground service that hosts the live conversation session.
@@ -644,6 +648,9 @@ class LiveSessionService : Service(), AppLogger {
      * @param onFrameSent Optional callback invoked when a frame is actually sent to the model.
      *                    Use this to update preview UI to show exactly what the model sees.
      */
+    @Volatile
+    private var lastVisionCardEmitMs: Long = 0L
+
     fun startVideoCapture(source: VideoSource, onFrameSent: ((ByteArray) -> Unit)? = null) {
         if (!_isSessionActive.value) {
             Log.w(TAG, "Cannot start video capture - no active session")
@@ -651,7 +658,54 @@ class LiveSessionService : Service(), AppLogger {
         }
 
         videoSource = source
-        conversationService?.startVideoCapture(source, onFrameSent)
+        lastVisionCardEmitMs = 0L
+        val settings = CameraConfig.getSettings(applicationContext)
+        val resLabel = CameraPipFormatter.shortResolutionLabel(settings.resolution)
+        val fpsLabel = CameraPipFormatter.shortFpsLabel(settings.frameRate)
+        val sourceLabel = source.displayName.ifBlank { source.sourceId }
+
+        val wrappedOnFrameSent: (ByteArray) -> Unit = { jpegBytes ->
+            onFrameSent?.invoke(jpegBytes)
+            val nowMs = System.currentTimeMillis()
+            if (lastVisionCardEmitMs == 0L || nowMs - lastVisionCardEmitMs >= 15_000L) {
+                lastVisionCardEmitMs = nowMs
+                val ts = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                    .format(java.util.Date(nowMs))
+                val kb = (jpegBytes.size / 1024).coerceAtLeast(1)
+                val caption = "Streaming live frame (${kb} KB) to Gemini Live"
+                _transcriptionLogs.value += TranscriptItem.VisionFrame(
+                    sourceLabel = sourceLabel,
+                    resolutionLabel = resLabel,
+                    fpsLabel = fpsLabel,
+                    caption = caption,
+                    timestamp = ts
+                )
+                val sessionId = activeFleetSessionId
+                if (!sessionId.isNullOrBlank()) {
+                    val profileName = currentProfile?.name ?: ""
+                    val encoded = TranscriptTurnMapper.encodeVisionTurn(
+                        sourceLabel = sourceLabel,
+                        resolutionLabel = resLabel,
+                        fpsLabel = fpsLabel,
+                        timestamp = ts,
+                        caption = caption
+                    )
+                    serviceScope.launch(Dispatchers.IO) {
+                        phoneTranscriptStore.markSessionFlags(sessionId, hasVision = true)
+                        phoneTranscriptStore.appendTurn(
+                            id = "vision_${nowMs}_${java.util.UUID.randomUUID().toString().take(6)}",
+                            sessionId = sessionId,
+                            speaker = TranscriptTurnMapper.SPEAKER_VISION,
+                            text = encoded,
+                            createdAtMs = nowMs,
+                            profileName = profileName
+                        )
+                    }
+                }
+            }
+        }
+
+        conversationService?.startVideoCapture(source, wrappedOnFrameSent)
         _isCameraEnabled.value = true
 
         Log.d(TAG, "Video capture started from source: ${source.sourceId}")
@@ -856,14 +910,39 @@ class LiveSessionService : Service(), AppLogger {
 
     override fun addToolCallToTranscript(toolName: String, targetName: String?, parameters: String, success: Boolean, result: String) {
         flushPendingVoiceTurn()
+        val safeParams = SecretRedactor.redact(parameters)
+        val safeResult = SecretRedactor.redact(result)
+        val nowMs = System.currentTimeMillis()
         _transcriptionLogs.value += TranscriptItem.ToolCall(
             toolName = toolName,
             targetName = targetName,
-            parameters = parameters,
+            parameters = safeParams,
             success = success,
-            result = result,
-            timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date())
+            result = safeResult,
+            timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(nowMs))
         )
+        val sessionId = activeFleetSessionId
+        if (!sessionId.isNullOrBlank()) {
+            val profileName = currentProfile?.name ?: ""
+            val encoded = TranscriptTurnMapper.encodeToolTurn(
+                toolName = toolName,
+                targetName = targetName,
+                success = success,
+                parameters = safeParams,
+                result = safeResult
+            )
+            serviceScope.launch(Dispatchers.IO) {
+                phoneTranscriptStore.markSessionFlags(sessionId, hasToolCalls = true)
+                phoneTranscriptStore.appendTurn(
+                    id = "tool_${nowMs}_${java.util.UUID.randomUUID().toString().take(6)}",
+                    sessionId = sessionId,
+                    speaker = TranscriptTurnMapper.SPEAKER_TOOL,
+                    text = encoded,
+                    createdAtMs = nowMs,
+                    profileName = profileName
+                )
+            }
+        }
     }
 
     override fun onDestroy() {
