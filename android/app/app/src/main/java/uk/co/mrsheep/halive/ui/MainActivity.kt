@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.ViewGroup
 import androidx.camera.view.PreviewView
 import com.google.android.material.bottomsheet.BottomSheetDialog
@@ -48,6 +49,7 @@ import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.HomeAssistantAuth
 import uk.co.mrsheep.halive.core.ThemeConfig
 import uk.co.mrsheep.halive.core.ThemeMode
 import uk.co.mrsheep.halive.core.control.OrbState
@@ -61,12 +63,14 @@ import uk.co.mrsheep.halive.core.TranscriptItem
 import uk.co.mrsheep.halive.core.TranscriptionSpeaker
 import uk.co.mrsheep.halive.core.CameraConfig
 import uk.co.mrsheep.halive.HAGeminiApp
+import uk.co.mrsheep.halive.services.HomeAssistantApiClient
 import uk.co.mrsheep.halive.services.camera.CameraFacing
 import uk.co.mrsheep.halive.services.camera.DeviceCameraSource
 import uk.co.mrsheep.halive.services.camera.HACameraSource
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.camera.VideoSourceType
 import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
+import uk.co.mrsheep.halive.ui.camera.CameraPipFormatter
 import uk.co.mrsheep.halive.ui.components.PaxOrbView
 import uk.co.mrsheep.halive.ui.components.TalkDockStateReducer
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
@@ -97,6 +101,7 @@ class MainActivity : AppCompatActivity() {
     // Camera views
     private lateinit var cameraPreviewCard: MaterialCardView
     private lateinit var cameraPreview: PreviewView
+    private lateinit var pipMetaLabel: TextView
     private lateinit var cameraToggleButton: MaterialButton
     private lateinit var cameraFlipButton: MaterialButton
 
@@ -292,8 +297,10 @@ class MainActivity : AppCompatActivity() {
         // Camera views
         cameraPreviewCard = findViewById(R.id.cameraPreviewCard)
         cameraPreview = findViewById(R.id.cameraPreview)
+        pipMetaLabel = findViewById(R.id.pipMetaLabel)
         cameraToggleButton = findViewById(R.id.cameraToggleButton)
         cameraFlipButton = findViewById(R.id.cameraFlipButton)
+        setupDraggableCameraPip()
 
         retryButton.setOnClickListener {
             viewModel.retryInitialization()
@@ -1115,10 +1122,75 @@ class MainActivity : AppCompatActivity() {
                 if (mode != null) ThemeConfig.setThemeMode(this, mode) else ThemeConfig.toggleDarkLight(this)
             }
             is UiCommand.OpenSheet -> {
-                if (command.sheet == PaxSheet.DEBUG_LOGS) {
-                    DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
-                } else if (command.sheet == PaxSheet.TRANSCRIPT_READER && !command.targetId.isNullOrBlank()) {
-                    showTranscriptDialog(command.targetId)
+                when (command.sheet) {
+                    PaxSheet.DEBUG_LOGS -> {
+                        DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+                    }
+                    PaxSheet.TRANSCRIPT_READER -> {
+                        if (!command.targetId.isNullOrBlank()) {
+                            showTranscriptDialog(command.targetId)
+                        }
+                    }
+                    PaxSheet.VIDEO_PICKER -> {
+                        if (viewModel.isSessionActive()) {
+                            showCameraSourceMenu(cameraToggleButton)
+                        } else {
+                            showPreChatCameraSourceMenu()
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+            is UiCommand.ToggleCamera -> {
+                val currentlyEnabled = currentSourceType !is VideoSourceType.None
+                val wantEnabled = command.enabled ?: !currentlyEnabled
+                if (!wantEnabled) {
+                    if (viewModel.isSessionActive()) {
+                        selectCameraSource(VideoSourceType.None)
+                    } else {
+                        viewModel.setPreChatVideoSource(VideoSourceType.None)
+                    }
+                } else {
+                    val last = CameraConfig.getLastVideoSource(this)
+                        ?.takeUnless { it is VideoSourceType.None }
+                        ?: VideoSourceType.DeviceCamera(CameraConfig.getFacing(this))
+                    if (viewModel.isSessionActive()) {
+                        selectCameraSource(last)
+                    } else {
+                        viewModel.setPreChatVideoSource(last)
+                    }
+                }
+            }
+            is UiCommand.FlipCamera -> {
+                if (currentVideoSource is DeviceCameraSource) {
+                    switchCamera()
+                } else {
+                    val nextFacing = if (CameraConfig.getFacing(this) == CameraFacing.FRONT) {
+                        CameraFacing.BACK
+                    } else {
+                        CameraFacing.FRONT
+                    }
+                    CameraConfig.saveFacing(this, nextFacing)
+                    if (viewModel.isSessionActive()) {
+                        selectCameraSource(VideoSourceType.DeviceCamera(nextFacing))
+                    } else {
+                        viewModel.setPreChatVideoSource(VideoSourceType.DeviceCamera(nextFacing))
+                    }
+                }
+            }
+            is UiCommand.SelectVideoSource -> {
+                val parsed = CameraPipFormatter.parseVideoSourceCommand(
+                    command.source,
+                    viewModel.availableHACameras.value
+                )
+                if (parsed != null) {
+                    if (viewModel.isSessionActive()) {
+                        selectCameraSource(parsed)
+                    } else {
+                        viewModel.setPreChatVideoSource(parsed)
+                    }
+                } else {
+                    Toast.makeText(this, "Unknown video source: ${command.source}", Toast.LENGTH_SHORT).show()
                 }
             }
             is UiCommand.OpenHistoryTranscript -> showTranscriptDialog(command.sessionId)
@@ -1136,6 +1208,120 @@ class MainActivity : AppCompatActivity() {
 
     // ==================== Camera Methods ====================
 
+    private fun refreshPipMetaLabel() {
+        if (!::pipMetaLabel.isInitialized) return
+        val settings = CameraConfig.getSettings(this)
+        pipMetaLabel.text = CameraPipFormatter.formatPipMeta(currentSourceType, settings)
+    }
+
+    private fun updateCameraBusState(sourceType: VideoSourceType) {
+        val enabled = sourceType !is VideoSourceType.None
+        val facing = when (sourceType) {
+            is VideoSourceType.DeviceCamera -> sourceType.facing.name
+            else -> CameraConfig.getFacing(this).name
+        }
+        val sourceLabel = when (sourceType) {
+            is VideoSourceType.None -> "NONE"
+            is VideoSourceType.DeviceCamera -> "DEVICE_${sourceType.facing.name}"
+            is VideoSourceType.HACamera -> "HA:${sourceType.entityId}"
+        }
+        (application as HAGeminiApp).uiCommandBus.updateState {
+            it.copy(
+                isCameraEnabled = enabled,
+                cameraFacing = facing,
+                activeVideoSource = sourceLabel
+            )
+        }
+    }
+
+    /**
+     * Makes the floating PiP camera card draggable within the Voice tab transcript area
+     * and smoothly docks it to the left or right edge on release without blocking talk dock
+     * controls or child button clicks.
+     */
+    @android.annotation.SuppressLint("ClickableViewAccessibility")
+    private fun setupDraggableCameraPip() {
+        var downRawX = 0f
+        var downRawY = 0f
+        var startTx = 0f
+        var startTy = 0f
+        var isDragging = false
+        val touchSlop = android.view.ViewConfiguration.get(this).scaledTouchSlop
+
+        cameraPreviewCard.setOnTouchListener { v, event ->
+            val parent = mainConstraintLayout
+            val transcriptArea = transcriptionRecyclerView
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startTx = v.translationX
+                    startTy = v.translationY
+                    isDragging = false
+                    true
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!isDragging && (kotlin.math.abs(dx) > touchSlop || kotlin.math.abs(dy) > touchSlop)) {
+                        isDragging = true
+                    }
+                    if (isDragging) {
+                        val minTx = (parent.paddingStart - v.left).toFloat()
+                        val maxTx = (parent.width - parent.paddingEnd - v.right).toFloat()
+                        val minTy = (transcriptArea.top - v.top).toFloat()
+                        val maxTy = (transcriptArea.bottom - v.bottom).toFloat()
+                        val (clampedX, clampedY) = CameraPipFormatter.clampPipTranslation(
+                            rawTx = startTx + dx,
+                            rawTy = startTy + dy,
+                            minTx = minTx,
+                            maxTx = maxTx,
+                            minTy = minTy,
+                            maxTy = maxTy
+                        )
+                        v.translationX = clampedX
+                        v.translationY = clampedY
+                    }
+                    true
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (isDragging) {
+                        val minTx = (parent.paddingStart - v.left).toFloat()
+                        val maxTx = (parent.width - parent.paddingEnd - v.right).toFloat()
+                        val snapTx = CameraPipFormatter.snapPipHorizontalEdge(
+                            viewLeft = v.left.toFloat(),
+                            currentTx = v.translationX,
+                            viewWidth = v.width.toFloat(),
+                            parentWidth = parent.width.toFloat(),
+                            minTx = minTx,
+                            maxTx = maxTx
+                        )
+                        v.animate()
+                            .translationX(snapTx)
+                            .setDuration(180L)
+                            .start()
+                    }
+                    isDragging = false
+                    true
+                }
+                else -> false
+            }
+        }
+    }
+
+    private fun bindCameraPickerHeader(sheetView: View, bottomSheet: BottomSheetDialog) {
+        val summaryView = sheetView.findViewById<TextView>(R.id.cameraSettingsSummary)
+        summaryView?.text = CameraPipFormatter.formatPickerSummary(CameraConfig.getSettings(this))
+
+        val settingsLink = sheetView.findViewById<MaterialButton>(R.id.cameraSettingsLink)
+        settingsLink?.setOnClickListener {
+            bottomSheet.dismiss()
+            val intent = Intent(this, SettingsActivity::class.java)
+            intent.putExtra("isChatActive", viewModel.isSessionActive())
+            startActivity(intent)
+        }
+    }
+
     /**
      * Show bottom sheet for camera source selection.
      */
@@ -1145,6 +1331,7 @@ class MainActivity : AppCompatActivity() {
 
         val bottomSheet = BottomSheetDialog(this)
         val sheetView = layoutInflater.inflate(R.layout.bottom_sheet_camera_source, null)
+        bindCameraPickerHeader(sheetView, bottomSheet)
 
         val recyclerView = sheetView.findViewById<RecyclerView>(R.id.sourceList)
         recyclerView.layoutManager = LinearLayoutManager(this)
@@ -1254,6 +1441,8 @@ class MainActivity : AppCompatActivity() {
                 CameraConfig.saveFacing(this@MainActivity, facing)
 
                 // Show preview card with live preview
+                refreshPipMetaLabel()
+                updateCameraBusState(currentSourceType)
                 cameraPreviewCard.visibility = View.VISIBLE
                 cameraPreview.visibility = View.VISIBLE
                 // Hide HA camera static image if it exists
@@ -1272,10 +1461,62 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Home Assistant cameras are disabled in Fleet mode (use Pixel phone cameras instead).
+     * Start a Home Assistant camera snapshot source when HA OAuth credentials are configured.
      */
     private fun startHACameraSource(sourceType: VideoSourceType.HACamera) {
-        Toast.makeText(this, "Home Assistant cameras are disabled in Fleet mode", Toast.LENGTH_SHORT).show()
+        val app = application as HAGeminiApp
+        val haUrl = app.haUrl
+        val tokenManager = HomeAssistantAuth(this, app.sharedHttpClient).getTokenManager()
+        if (haUrl.isNullOrBlank() || tokenManager == null) {
+            Toast.makeText(
+                this,
+                "Home Assistant camera auth is not configured (using device cameras in Fleet mode)",
+                Toast.LENGTH_SHORT
+            ).show()
+            updateCameraUI(false)
+            return
+        }
+
+        val settings = CameraConfig.getSettings(this)
+        val haClient = HomeAssistantApiClient(haUrl, tokenManager, app.sharedHttpClient)
+        val source = HACameraSource(
+            entityId = sourceType.entityId,
+            friendlyName = sourceType.friendlyName,
+            haApiClient = haClient,
+            maxDimension = settings.resolution.maxDimension,
+            frameIntervalMs = settings.frameRate.intervalMs
+        )
+        source.onError = { err ->
+            Log.w("MainActivity", "HA camera frame error (${sourceType.entityId}): ${err.message}")
+        }
+
+        currentVideoSource = source
+        currentSourceType = sourceType
+
+        lifecycleScope.launch {
+            try {
+                source.start()
+                viewModel.startVideoCapture(source) { jpegData ->
+                    runOnUiThread {
+                        updateHACameraPreview(jpegData)
+                    }
+                }
+
+                setupHACameraPreview()
+                refreshPipMetaLabel()
+                updateCameraBusState(sourceType)
+                cameraPreview.visibility = View.GONE
+                cameraFlipButton.visibility = View.GONE
+                cameraPreviewCard.visibility = View.VISIBLE
+
+                updateCameraUI(true)
+                Log.d("MainActivity", "HA camera started: ${sourceType.entityId}")
+            } catch (e: Exception) {
+                Log.e("MainActivity", "Failed to start HA camera", e)
+                Toast.makeText(this@MainActivity, "Failed to start HA camera: ${e.message}", Toast.LENGTH_SHORT).show()
+                stopCurrentVideoSource()
+            }
+        }
     }
 
     /**
@@ -1308,6 +1549,7 @@ class MainActivity : AppCompatActivity() {
         currentVideoSource?.stop()
         currentVideoSource = null
         currentSourceType = VideoSourceType.None
+        updateCameraBusState(VideoSourceType.None)
     }
 
     /**
@@ -1438,6 +1680,7 @@ class MainActivity : AppCompatActivity() {
 
             val bottomSheet = BottomSheetDialog(this@MainActivity)
             val sheetView = layoutInflater.inflate(R.layout.bottom_sheet_camera_source, null)
+            bindCameraPickerHeader(sheetView, bottomSheet)
 
             val recyclerView = sheetView.findViewById<RecyclerView>(R.id.sourceList)
             recyclerView.layoutManager = LinearLayoutManager(this@MainActivity)
