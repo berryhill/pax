@@ -1,6 +1,6 @@
 # Pax v3 (Epic #11) Implementation Status
 
-Audited against `main` (`b1deefd`) and GitHub Epic [#11](https://github.com/berryhill/pax/issues/11) (*Pax Mobile Design Revamp (v3 Foldy) & Full Voice-Driven UI Control*).
+Audited against `main` (`b1deefd`) and GitHub Epic [#11](https://github.com/berryhill/pax/issues/11) (*Pax Mobile Design Revamp (v3) & Full Voice-Driven UI Control*).
 
 ## Summary
 
