@@ -37,7 +37,11 @@ from .pairing import (
 )
 from .protocol import ErrorCode, ProtocolError
 from .rooms import RoomManager
-from .runtime_config import ConfigValidationError, RuntimeConfigStore
+from .runtime_config import (
+    ConfigValidationError,
+    RuntimeConfigStore,
+    build_update_bridge_config_properties,
+)
 from .skills import SkillRegistry
 from .voices import (
     DEFAULT_VOICE,
@@ -352,6 +356,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "updates": {
                     "type": "object",
                     "description": "Map of setting keys to new values (e.g. {'agy_timeout_sec': 1800}).",
+                    "properties": build_update_bridge_config_properties(),
                 },
                 "confirmed": {
                     "type": "boolean",
@@ -400,6 +405,47 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "updates": {
                     "type": "object",
                     "description": "Fields for 'update' or 'add' (timeout_sec, description, aliases, requires_approval, ssh_host, profile, enabled).",
+                    "properties": {
+                        "timeout_sec": {
+                            "type": "integer",
+                            "minimum": 30,
+                            "maximum": 7200,
+                            "description": "Execution timeout in seconds (30-7200).",
+                        },
+                        "description": {
+                            "type": "string",
+                            "description": "Human-readable agent description (max 500 chars).",
+                        },
+                        "aliases": {
+                            "type": "array",
+                            "items": {"type": "string"},
+                            "description": "Voice alias identifiers for this agent.",
+                        },
+                        "requires_approval": {
+                            "type": "boolean",
+                            "description": "Whether dispatching to this agent requires explicit user approval.",
+                        },
+                        "ssh_host": {
+                            "type": "string",
+                            "description": "SSH host alias (Tier 2: requires confirmed=true when adding or changing).",
+                        },
+                        "profile": {
+                            "type": "string",
+                            "description": "Optional remote Hermes profile name (for 'add').",
+                        },
+                        "enabled": {
+                            "type": "boolean",
+                            "description": "Enable or disable the remote agent.",
+                        },
+                        "rotate_daily": {
+                            "type": "boolean",
+                            "description": "Rotate remote session daily (for 'add').",
+                        },
+                        "gateway_only": {
+                            "type": "boolean",
+                            "description": "Restrict agent to gateway-only mode (for 'add').",
+                        },
+                    },
                 },
                 "confirmed": {
                     "type": "boolean",
