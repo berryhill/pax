@@ -26,7 +26,7 @@ Run `scripts/spotify_ctl.py` inside this skill directory (supports `--backend au
 - `python3 scripts/spotify_ctl.py play-query "Daft Punk Around the World"`
 - `python3 scripts/spotify_ctl.py open-uri "spotify:playlist:<id>:play"`
 - `python3 scripts/spotify_ctl.py toggle | play | pause | next | previous`
-- `python3 scripts/spotify_ctl.py volume 10`
+- `python3 scripts/spotify_ctl.py volume --percent 50` (or raw index `volume 10` / relative `volume --step -1`)
 - `python3 scripts/spotify_ctl.py status`
 
 ## Backend Strategy (Choose the Best Available)
@@ -60,16 +60,21 @@ Requires `termux-am` (bundled with Termux). For background launches on Android 1
   ```bash
   termux-volume music 8
   ```
+  `scripts/spotify_ctl.py volume --percent 50` reads live `max_volume` (e.g., 25 on Pixel Bluetooth vs 15 on speaker), targets `STREAM_MUSIC` without altering `call` volume, and verifies readback (`volume_scope: android_media_stream`). Android has no non-root per-app volume API for Spotify.
 
-### 2. Python `spotipy` Web API (Most Reliable on Android 14–15)
-Android does not expose Linux D-Bus/MPRIS to Termux (`playerctl` and `dbus-python` cannot control the Android Spotify app). For reliable pause, skip, queue, volume, and "what's playing" queries without Android 14–15 background-intent limits, use `spotipy` (`pip install spotipy`, Spotify Premium required for playback control):
-- Configure `SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, and `SPOTIPY_REDIRECT_URI` (e.g. `http://127.0.0.1:8888/callback`) in the Termux environment with scopes `user-read-playback-state user-modify-playback-state`.
-- Use `open_browser=False` during initial OAuth in Termux so the user authorizes in their phone browser and pastes the callback URL once.
+### 2. Python `spotipy` Web API (Most Reliable on Android 14–15 & Connect Volume)
+Android has no D-Bus/MPRIS for Termux. For reliable transport, "what's playing", and Spotify Connect volume (`volume_scope: spotify_connect`), install `spotipy` (Spotify Premium required) and set `SPOTIPY_CLIENT_ID`, `SPOTIPY_CLIENT_SECRET`, and `SPOTIPY_REDIRECT_URI` with scopes `user-read-playback-state user-modify-playback-state` (`open_browser=False` for initial Termux OAuth).
+- `--backend web volume` checks `device.supports_volume`, catches `VOLUME_CONTROL_DISALLOWED` cleanly, verifies readback (tolerating coarse BT step quantization), and will **not** silently mutate headset/system volume unless `--fallback-system` is passed.
 
 ### 3. Headless Alternative
-For fully scriptable local playback bypassing the Android Spotify UI, `go-librespot` (Spotify Connect daemon in Termux, Premium required) exposes a local HTTP API controllable with `curl`.
+For independent software volume bypassing the Android Spotify UI and BT Absolute Volume limits, `go-librespot` (Termux Spotify Connect daemon, Premium required) exposes a local HTTP API.
+
+## Volume Control Rules
+1. **Spotify's own / in-app volume:** Use `--backend web volume --percent <0-100>` (or `--backend auto` with `spotipy`). If the device reports `supports_volume=false` / `VOLUME_CONTROL_DISALLOWED`, explain that Spotify Connect disallows independent volume on that device and offer system media volume or `go-librespot`.
+2. **Active Pax call (`MODE_IN_COMMUNICATION` / BT SCO):** Prefer Pax's on-device `set_media_volume` / `get_media_volume` local tools first (targets `STREAM_MUSIC` only, verifies readback, reports BT SCO locks).
+3. **System media volume via Termux:** Use `--backend intent volume --percent <0-100>` or `--step -1` (or `--fallback-system`). Never claim volume changed if `verified` is `false`.
 
 ## Playbook & Voice Rules
-1. **Prefer direct execution**: Run `scripts/spotify_ctl.py` with `--backend auto` (uses `spotipy` when configured, otherwise Android Intents / `termux-volume`).
-2. **Handle Android 14–15 blocks gracefully**: If `am start` reports a background activity launch block, tell the user briefly to allow "Display over other apps" for Termux or open Spotify once; if `am broadcast` is ignored, recommend configuring `spotipy` or wireless ADB.
-3. **Keep speech natural and secret-safe**: Confirm the action in 1–2 spoken sentences (e.g., *"Playing Daft Punk on Spotify"*). Never read URIs, shell commands, or `SPOTIPY_*` credentials aloud.
+1. **Prefer direct execution**: Run `scripts/spotify_ctl.py` with `--backend auto`.
+2. **Handle Android blocks & volume locks honestly**: On background-launch blocks, ask the user to grant "Display over other apps" to Termux; if `verified: false`, report the exact verified state rather than claiming success.
+3. **Keep speech natural and secret-safe**: Confirm in 1–2 spoken sentences; never read URIs, commands, or `SPOTIPY_*` credentials aloud.
