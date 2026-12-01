@@ -1,12 +1,12 @@
 [Unit]
-Description=Hermes task dispatch pump (Pax / Voicerr)
+Description=Hermes task dispatch pump (Pax)
 After=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=%h/code/voicerr/bridge
+WorkingDirectory=%h/code/pax/bridge
 Environment=PATH=%h/.hermes/hermes-agent/venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
-ExecStart=%h/code/voicerr/bridge/dispatch-pump.sh
+ExecStart=%h/code/pax/bridge/dispatch-pump.sh
 Restart=always
 RestartSec=5
 TimeoutStopSec=10

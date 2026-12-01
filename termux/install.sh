@@ -14,7 +14,7 @@ if [ -n "${PAX_DIR:-}" ] || [ -n "${VOICERR_DIR:-}" ]; then
   PAX_DIR_EXPLICIT=1
 fi
 PAX_DIR="${PAX_DIR:-${VOICERR_DIR:-$HOME/pax}}"
-PAX_REPO_URL="${PAX_REPO_URL:-${VOICERR_REPO_URL:-https://github.com/berryhill/voicerr.git}}"
+PAX_REPO_URL="${PAX_REPO_URL:-${VOICERR_REPO_URL:-https://github.com/berryhill/pax.git}}"
 PAX_SKIP_CLIPBOARD="${PAX_SKIP_CLIPBOARD:-${VOICERR_SKIP_CLIPBOARD:-0}}"
 
 if [ -n "${FLEET_DATA_DIR:-}" ]; then

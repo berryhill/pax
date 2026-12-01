@@ -6,7 +6,7 @@ Pax runs **Termux-first** directly on your Android device at `http://127.0.0.1:8
 
 ```bash
 pkg install -y git
-git clone https://github.com/berryhill/voicerr.git ~/pax
+git clone https://github.com/berryhill/pax.git ~/pax
 bash ~/pax/termux/install.sh
 ```
 

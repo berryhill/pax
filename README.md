@@ -20,7 +20,7 @@ Run the Pax bridge directly on your Android phone at `http://127.0.0.1:8765` wit
 ```bash
 # Inside Termux on Android
 pkg install -y git
-git clone https://github.com/berryhill/voicerr.git ~/pax
+git clone https://github.com/berryhill/pax.git ~/pax
 bash ~/pax/termux/install.sh
 bash ~/pax/termux/doctor.sh
 ```
