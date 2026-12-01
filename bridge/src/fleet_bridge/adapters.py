@@ -933,6 +933,16 @@ class RemoteHermesAdapter(AgentAdapter):
         return await _exec_remote()
 
 
+_SAFE_AGY_AGENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+
+
+def _sanitize_agy_agent(agent: str | None) -> str:
+    val = (agent or "").strip()
+    if val and _SAFE_AGY_AGENT_RE.match(val):
+        return val
+    return ""
+
+
 class AgyCliAdapter(AgentAdapter):
     """Runs Antigravity CLI (`agy -p`) non-interactively with stream-json progress and session capture."""
 
@@ -946,6 +956,7 @@ class AgyCliAdapter(AgentAdapter):
         timeout_sec: int = 240,
         effort: str = "low",
         skip_permissions: bool = False,
+        agent: str = "",
         skill_loader: Callable[[str], dict] | None = None,
     ) -> None:
         resolved = shutil.which(agy_bin)
@@ -954,6 +965,7 @@ class AgyCliAdapter(AgentAdapter):
         self._timeout_sec = timeout_sec
         self._effort = effort
         self._skip_permissions = skip_permissions
+        self._agent = _sanitize_agy_agent(agent)
         self._skill_loader = skill_loader
         self._active_runs = 0
         self.info = AgentInfo(
@@ -997,10 +1009,13 @@ class AgyCliAdapter(AgentAdapter):
                 "You are executing a live voice-dispatched task via Antigravity CLI on this machine. "
                 "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
                 "the requested task (don't just describe a plan unless asked for a plan). "
+                "For any code change, ship end-to-end: run tests, commit in your worktree, push, "
+                "open a Pull Request with a concise verification report, merge to main once clean/green, "
+                "clean up the worktree, and verify live service or build state — never stop at an unpushed branch. "
                 "Complete all tool calls, subagents, and verification before emitting your final answer — "
                 "never end your turn early saying you are waiting for background work. "
                 "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
-                "or raw paths) summarizing exactly what you did, verification results, and any PR/commit/issue status."
+                "or raw paths) summarizing exactly what you did, verification results, and any PR/merge/issue status."
             )
         else:
             context_parts.extend(
@@ -1029,6 +1044,8 @@ class AgyCliAdapter(AgentAdapter):
             cmd.append("--disable-slash-commands")
         if self._effort:
             cmd.extend(["--effort", self._effort])
+        if self._agent:
+            cmd.extend(["--agent", self._agent])
         if self._skip_permissions:
             cmd.append("--dangerously-skip-permissions")
         if safe_conv_id:
@@ -1071,6 +1088,7 @@ class RemoteAgyAdapter(AgentAdapter):
         timeout_sec: int = 300,
         effort: str = "medium",
         skip_permissions: bool = False,
+        agent: str = "",
         skill_loader: Callable[[str], dict] | None = None,
     ) -> None:
         ssh_bin = shutil.which("ssh")
@@ -1081,6 +1099,7 @@ class RemoteAgyAdapter(AgentAdapter):
         self._timeout_sec = timeout_sec
         self._effort = effort
         self._skip_permissions = skip_permissions
+        self._agent = _sanitize_agy_agent(agent)
         self._skill_loader = skill_loader
         self._active_runs = 0
         mode_note = (
@@ -1142,10 +1161,13 @@ class RemoteAgyAdapter(AgentAdapter):
                 "You are executing a live voice-dispatched task via Antigravity CLI on this workstation. "
                 "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
                 "the requested task (don't just describe a plan unless asked for a plan). "
+                "For any code change, ship end-to-end: run tests, commit, push, open a Pull Request "
+                "with a concise verification report, merge to main once clean/green, and verify live state — "
+                "never stop at an unpushed branch. "
                 "Complete all tool calls, subagents, and verification before emitting your final answer — "
                 "never end your turn early saying you are waiting for background work. "
                 "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
-                "or raw paths) summarizing exactly what you did and any PR/commit/issue status."
+                "or raw paths) summarizing exactly what you did and any PR/merge/issue status."
             )
         else:
             context_parts.append(
@@ -1168,6 +1190,8 @@ class RemoteAgyAdapter(AgentAdapter):
             flags.append("--disable-slash-commands")
         if self._effort:
             flags.extend(["--effort", shlex.quote(self._effort)])
+        if self._agent:
+            flags.extend(["--agent", shlex.quote(self._agent)])
         if self._skip_permissions:
             flags.append("--dangerously-skip-permissions")
         if safe_conv_id:
@@ -1414,6 +1438,7 @@ def build_default_registry(
             timeout_sec=config.agy_timeout_sec,
             effort=config.agy_effort,
             skip_permissions=config.agy_skip_permissions,
+            agent=config.agy_agent,
             skill_loader=skill_loader,
         )
         adapters[agy.info.name] = agy
@@ -1428,6 +1453,7 @@ def build_default_registry(
             timeout_sec=config.agy_timeout_sec,
             effort=config.agy_effort,
             skip_permissions=config.remote_agy_skip_permissions,
+            agent=config.remote_agy_agent,
             skill_loader=skill_loader,
         )
         adapters[remote_agy.info.name] = remote_agy
