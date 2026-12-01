@@ -103,6 +103,31 @@ object PairingUiFormatter {
     }
 
     /**
+     * Returns whether a newly paired machine should become the active bridge immediately.
+     *
+     * Pairing is allowed during an active voice call, but we keep the current call's bridge active
+     * until the call ends (the newly paired machine is saved in standby).
+     */
+    fun shouldSetPairedMachineActive(isCallActive: Boolean): Boolean = !isCallActive
+
+    /**
+     * Formats the confirmation toast shown after adding a machine from Settings.
+     */
+    fun formatAddedMachineToast(
+        bridgeName: String,
+        runtimes: List<String>,
+        activatedImmediately: Boolean
+    ): String {
+        val label = bridgeName.ifBlank { "Machine" }
+        val runtimeSummary = formatRuntimes(runtimes)
+        return if (activatedImmediately) {
+            "Added $label ($runtimeSummary)"
+        } else {
+            "Added $label ($runtimeSummary) — tap Switch after call to activate"
+        }
+    }
+
+    /**
      * Formats the subtitle metadata shown for each machine in the Paired Machines list.
      */
     fun formatMachineSubtitle(bridge: FleetConfig.PairedBridge, isActive: Boolean): String {

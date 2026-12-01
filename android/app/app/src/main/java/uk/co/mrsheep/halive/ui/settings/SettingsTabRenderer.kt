@@ -606,7 +606,6 @@ class SettingsTabRenderer(
             text = "+ Add Machine (Scan QR)"
             isAllCaps = false
             textSize = 12f
-            isEnabled = !locked
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT
@@ -614,8 +613,8 @@ class SettingsTabRenderer(
             setOnClickListener { onAddMachine(false) }
         })
         addRow.addView(smallBtn("Paste URI") {
-            if (!locked) onAddMachine(true)
-        }.apply { isEnabled = !locked })
+            onAddMachine(true)
+        })
         col.addView(addRow)
 
         val pairedBridges = FleetConfig.getPairedBridges(context)
