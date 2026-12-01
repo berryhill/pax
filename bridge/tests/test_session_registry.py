@@ -441,3 +441,91 @@ async def test_zombie_room_detaches_on_disconnect_and_auto_ends(tmp_path, monkey
         srv.should_exit = True
         await run
         sock.close()
+
+
+def test_memory_next_session_handle_is_atomic_without_intervening_insert(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    m = Memory(tmp_path)
+    try:
+        # Sequential calls without persisting rows must still be strictly unique
+        assert [m.next_session_handle("default") for _ in range(3)] == ["S1", "S2", "S3"]
+
+        # Parallel threads allocating handles must never collide
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            handles = list(pool.map(lambda _: m.next_session_handle("default"), range(20)))
+        assert len(set(handles)) == 20
+        assert sorted(int(h[1:]) for h in handles) == list(range(4, 24))
+
+        # Explicit upsert with a higher handle advances the monotonic floor
+        m.upsert_session(
+            "default",
+            job_id="job-jump-30",
+            handle="S30",
+            agent="agy",
+            title="High water mark",
+            prompt="Check",
+        )
+        assert m.next_session_handle("default") == "S31"
+    finally:
+        m.db.close()
+
+
+@pytest.mark.asyncio
+async def test_parallel_worktree_dispatch_allocates_distinct_handles(tmp_path, monkeypatch):
+    from fleet_bridge import jobs as jobs_mod
+    from fleet_bridge.adapters import AgentAdapter, AgentInfo
+
+    class _FakeAgyAdapter(AgentAdapter):
+        def __init__(self) -> None:
+            self.info = AgentInfo(
+                name="agy",
+                kind="agy",
+                available=True,
+                description="Fake agy",
+            )
+
+        async def run(self, prompt: str, **kwargs) -> str:
+            await asyncio.sleep(0.02)
+            return "done"
+
+    async def _slow_worktree(repo_dir: str, handle: str, title: str) -> tuple[str, str]:
+        # Force event-loop yield between _allocate_handle() and _create_and_start_job()
+        await asyncio.sleep(0.05)
+        wt_path = str(tmp_path / "repo" / ".worktrees" / handle.lower())
+        branch = f"pax/{handle.lower()}-task"
+        return wt_path, branch
+
+    monkeypatch.setattr(jobs_mod, "create_git_worktree", _slow_worktree)
+
+    m = Memory(tmp_path / "mem")
+    updates: list[dict] = []
+
+    async def _on_update(msg: dict) -> None:
+        updates.append(msg)
+
+    try:
+        jm = jobs_mod.JobManager(
+            {"agy": _FakeAgyAdapter()},
+            _on_update,
+            memory=m,
+            namespace="default",
+        )
+        repo_dir = str(tmp_path / "repo")
+        records = await asyncio.gather(
+            jm.dispatch_async("agy", "Task 1", workdir=repo_dir, worktree=True, title="Task 1"),
+            jm.dispatch_async("agy", "Task 2", workdir=repo_dir, worktree=True, title="Task 2"),
+            jm.dispatch_async("agy", "Task 3", workdir=repo_dir, worktree=True, title="Task 3"),
+            jm.dispatch_async("agy", "Task 4", workdir=repo_dir, worktree=True, title="Task 4"),
+        )
+        handles = [r.handle for r in records]
+        assert len(set(handles)) == 4
+        assert sorted(handles) == ["S1", "S2", "S3", "S4"]
+        assert len({r.branch for r in records}) == 4
+
+        # Wait for background jobs to finish and verify all 4 persisted without overwriting
+        await asyncio.gather(*(r._task for r in records if r._task is not None))
+        persisted = m.list_sessions("default", limit=20)
+        assert sorted(s["handle"] for s in persisted) == ["S1", "S2", "S3", "S4"]
+    finally:
+        m.db.close()

@@ -5,6 +5,7 @@ import inspect
 import logging
 import os
 import re
+import threading
 import time
 import uuid
 from collections import OrderedDict
@@ -210,6 +211,7 @@ class JobManager:
         self._namespace = namespace
         self._ephemeral = ephemeral
         self._jobs: OrderedDict[str, JobRecord] = OrderedDict()
+        self._handle_lock = threading.Lock()
         self._local_handle_seq = 0
         if self._memory is not None and not self._ephemeral:
             interrupted = self._memory.mark_interrupted_running(self._namespace)
@@ -217,18 +219,20 @@ class JobManager:
                 logger.info("Marked %d pre-restart running session(s) as interrupted", interrupted)
 
     def _allocate_handle(self) -> str:
-        if self._memory is not None and not self._ephemeral and self._memory.settings(self._namespace)[0]:
-            candidate = self._memory.next_session_handle(self._namespace)
-            existing_handles = {j.handle.upper() for j in self._jobs.values() if j.handle}
-            if candidate.upper() not in existing_handles:
-                return candidate
-        existing_nums = [
-            int(j.handle[1:])
-            for j in self._jobs.values()
-            if j.handle.startswith("S") and j.handle[1:].isdigit()
-        ]
-        self._local_handle_seq = max(self._local_handle_seq, max(existing_nums, default=0)) + 1
-        return f"S{self._local_handle_seq}"
+        with self._handle_lock:
+            db_num = 0
+            if self._memory is not None and not self._ephemeral and self._memory.settings(self._namespace)[0]:
+                candidate = self._memory.next_session_handle(self._namespace)
+                if candidate.upper().startswith("S") and candidate[1:].isdigit():
+                    db_num = int(candidate[1:])
+            existing_nums = [
+                int(j.handle[1:])
+                for j in self._jobs.values()
+                if j.handle.upper().startswith("S") and j.handle[1:].isdigit()
+            ]
+            next_num = max(db_num, self._local_handle_seq + 1, max(existing_nums, default=0) + 1)
+            self._local_handle_seq = next_num
+            return f"S{next_num}"
 
     def _persist_new(self, record: JobRecord) -> None:
         if self._memory is None or self._ephemeral:
@@ -501,31 +505,35 @@ class JobManager:
         requested_workdir = workdir.strip() if isinstance(workdir, str) and workdir.strip() else None
         resolved_workdir = self._resolve_adapter_workdir(adapter, requested_workdir)
 
-        handle = self._allocate_handle()
         worktree_path = resumed_worktree
         branch = resumed_branch
+        will_create_worktree = bool(
+            worktree and adapter.info.kind == "agy" and not worktree_path and resolved_workdir
+        )
 
-        # Optional isolated git worktree creation for local agy coding tasks
-        if worktree and adapter.info.kind == "agy" and not worktree_path and resolved_workdir:
-            worktree_path, branch = await create_git_worktree(resolved_workdir, handle, clean_title)
-
-        effective_run_dir = worktree_path or resolved_workdir
-
-        # Per-workdir collision guard for agy / remote_agy when not isolated into a separate worktree
+        # Per-workdir collision guard for agy / remote_agy when not isolated into a separate new worktree
         if (
             adapter.info.kind in ("agy", "remote_agy")
             and not allow_concurrent
-            and effective_run_dir
+            and not will_create_worktree
         ):
-            conflicts = self._find_workdir_conflicts(adapter.info.name, effective_run_dir)
-            if conflicts:
-                handles = ", ".join(f"{c['handle']} ({c['title']})" for c in conflicts)
-                raise WorkdirConflictError(
-                    f"{adapter.info.name} already has an active session in this directory: {handles}. "
-                    "Pass worktree=true to run in an isolated git worktree, allow_concurrent=true for a "
-                    "read-only check, or cancel the existing session first.",
-                    active_sessions=conflicts,
-                )
+            effective_run_dir = worktree_path or resolved_workdir
+            if effective_run_dir:
+                conflicts = self._find_workdir_conflicts(adapter.info.name, effective_run_dir)
+                if conflicts:
+                    handles = ", ".join(f"{c['handle']} ({c['title']})" for c in conflicts)
+                    raise WorkdirConflictError(
+                        f"{adapter.info.name} already has an active session in this directory: {handles}. "
+                        "Pass worktree=true to run in an isolated git worktree, allow_concurrent=true for a "
+                        "read-only check, or cancel the existing session first.",
+                        active_sessions=conflicts,
+                    )
+
+        handle = self._allocate_handle()
+
+        # Optional isolated git worktree creation for local agy coding tasks
+        if will_create_worktree:
+            worktree_path, branch = await create_git_worktree(resolved_workdir, handle, clean_title)
 
         return self._create_and_start_job(
             adapter=adapter,

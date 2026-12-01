@@ -6,6 +6,7 @@ import json
 import os
 import re
 import sqlite3
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -73,6 +74,8 @@ class Memory:
         path.chmod(0o600)
         self.db = sqlite3.connect(path, check_same_thread=False)
         self.db.row_factory = sqlite3.Row
+        self._handle_lock = threading.Lock()
+        self._last_handle_seq: dict[str, int] = {}
         self.db.executescript(
             """PRAGMA journal_mode=WAL;
             PRAGMA foreign_keys=ON;
@@ -366,15 +369,25 @@ class Memory:
             (u,),
         )
 
+    @staticmethod
+    def _parse_handle_num(handle: str) -> int:
+        raw = (handle or "").strip().upper()
+        if raw.startswith("S") and raw[1:].isdigit():
+            return int(raw[1:])
+        return 0
+
     def next_session_handle(self, u: str) -> str:
-        row = self.db.execute(
-            """SELECT MAX(CAST(substr(handle, 2) AS INTEGER))
-               FROM sessions
-               WHERE user_id=? AND handle LIKE 'S%'""",
-            (u,),
-        ).fetchone()
-        max_num = int(row[0]) if row and row[0] is not None else 0
-        return f"S{max_num + 1}"
+        with self._handle_lock:
+            row = self.db.execute(
+                """SELECT MAX(CAST(substr(handle, 2) AS INTEGER))
+                   FROM sessions
+                   WHERE user_id=? AND handle LIKE 'S%'""",
+                (u,),
+            ).fetchone()
+            db_max = int(row[0]) if row and row[0] is not None else 0
+            next_num = max(db_max, self._last_handle_seq.get(u, 0)) + 1
+            self._last_handle_seq[u] = next_num
+            return f"S{next_num}"
 
     @staticmethod
     def _serialize_links(links: list[dict] | tuple[dict, ...] | None) -> str:
@@ -491,6 +504,11 @@ class Memory:
                     exp,
                 ),
             )
+        handle_num = self._parse_handle_num(handle)
+        if handle_num:
+            with self._handle_lock:
+                if handle_num > self._last_handle_seq.get(u, 0):
+                    self._last_handle_seq[u] = handle_num
         return self.get_session(u, job_id)
 
     def update_session(self, u: str, job_id: str, **fields) -> bool:
