@@ -87,6 +87,10 @@ import uk.co.mrsheep.halive.ui.fleet.JobDetailBottomSheet
 import uk.co.mrsheep.halive.ui.history.HistoryFilter
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
 import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
+import uk.co.mrsheep.halive.ui.profiles.ProfileEditorBottomSheet
+import uk.co.mrsheep.halive.ui.profiles.ProfilesTabRenderer
+import uk.co.mrsheep.halive.ui.settings.SettingsTabRenderer
+import uk.co.mrsheep.halive.ui.skills.SkillsInspectorBottomSheet
 
 class MainActivity : AppCompatActivity() {
 
@@ -1268,104 +1272,41 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun renderProfilesTab() {
-        profilesTabContent.removeAllViews()
-        val app = application as HAGeminiApp
-        val profiles = app.profileService.getAllProfiles()
-
-        profilesTabContent.addView(TextView(this).apply {
-            text = "Personality Profiles"
-            textSize = 18f
-            setPadding(4, 4, 4, 12)
-        })
-        lifecycleScope.launch {
-            val activeId = app.profileService.getActiveProfile()?.id
-            for (p in profiles) {
-                val activeTag = if (p.id == activeId) " (Active)" else ""
-                profilesTabContent.addView(MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                    isAllCaps = false
-                    text = "${p.name}$activeTag · ${p.voice}"
-                    setOnClickListener {
-                        viewModel.switchProfile(p.id)
-                        refreshPaxHeaderBadges()
-                        renderProfilesTab()
-                        Toast.makeText(this@MainActivity, "Switched to ${p.name}", Toast.LENGTH_SHORT).show()
-                    }
-                })
+    private val profilesTabRenderer: ProfilesTabRenderer by lazy {
+        ProfilesTabRenderer(
+            context = this,
+            scope = lifecycleScope,
+            fragmentManager = supportFragmentManager,
+            onSwitchProfile = { profileId ->
+                viewModel.switchProfile(profileId)
+                refreshPaxHeaderBadges()
             }
-            profilesTabContent.addView(MaterialButton(this@MainActivity).apply {
-                text = "Manage / Edit Profiles"
-                isAllCaps = false
-                setOnClickListener {
-                    startActivity(Intent(this@MainActivity, ProfileManagementActivity::class.java))
+        )
+    }
+
+    private val settingsTabRenderer: SettingsTabRenderer by lazy {
+        SettingsTabRenderer(
+            context = this,
+            scope = lifecycleScope,
+            fragmentManager = supportFragmentManager,
+            isCallActiveProvider = { viewModel.isSessionActive() },
+            onEndCall = {
+                if (viewModel.isSessionActive()) {
+                    mainButton.performClick()
                 }
-            })
-        }
+            },
+            onRefreshHeader = { refreshPaxHeaderBadges() },
+            onRefreshQuickMessages = { populateQuickMessageChips() },
+            onShowCrashLogs = { showCrashLogsQuickDialog() }
+        )
+    }
+
+    private fun renderProfilesTab() {
+        profilesTabRenderer.render(profilesTabContent)
     }
 
     private fun renderSettingsTab() {
-        settingsTabContent.removeAllViews()
-        settingsTabContent.addView(TextView(this).apply {
-            text = "Pax Settings"
-            textSize = 18f
-            setPadding(4, 4, 4, 12)
-        })
-        settingsTabContent.addView(MaterialButton(this).apply {
-            text = "Open Settings (Gemini API Key, Bridge, Voice Memory)"
-            isAllCaps = false
-            setOnClickListener {
-                val intent = Intent(this@MainActivity, SettingsActivity::class.java)
-                intent.putExtra("isChatActive", viewModel.isSessionActive())
-                startActivity(intent)
-            }
-        })
-        settingsTabContent.addView(MaterialButton(this).apply {
-            text = "Toggle Theme (${ThemeConfig.getThemeMode(this@MainActivity).name})"
-            isAllCaps = false
-            setOnClickListener {
-                ThemeConfig.toggleDarkLight(this@MainActivity)
-            }
-        })
-        settingsTabContent.addView(MaterialButton(this).apply {
-            text = "Always-On Memory (SQLite v2)"
-            isAllCaps = false
-            setOnClickListener {
-                MemoryBottomSheet.newInstance().show(supportFragmentManager, "MemoryBottomSheet")
-            }
-        })
-        settingsTabContent.addView(MaterialButton(this).apply {
-            text = "Open Debug Logs"
-            isAllCaps = false
-            setOnClickListener {
-                DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
-            }
-        })
-        settingsTabContent.addView(
-            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
-                text = "Use Dummy Tools (Diagnostics)"
-                isChecked = DummyToolsConfig.isEnabled(this@MainActivity)
-                setOnCheckedChangeListener { _, isChecked ->
-                    DummyToolsConfig.setEnabled(this@MainActivity, isChecked)
-                    refreshPaxHeaderBadges()
-                }
-            }
-        )
-        settingsTabContent.addView(
-            com.google.android.material.switchmaterial.SwitchMaterial(this).apply {
-                text = "Save Received Model Audio (WAV)"
-                isChecked = DebugConfig.isSaveReceivedAudioEnabled(this@MainActivity)
-                setOnCheckedChangeListener { _, isChecked ->
-                    DebugConfig.setSaveReceivedAudioEnabled(this@MainActivity, isChecked)
-                }
-            }
-        )
-        settingsTabContent.addView(
-            MaterialButton(this, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
-                text = "View / Share Crash Logs"
-                isAllCaps = false
-                setOnClickListener { showCrashLogsQuickDialog() }
-            }
-        )
+        settingsTabRenderer.render(settingsTabContent)
     }
 
     private fun showCrashLogsQuickDialog() {
@@ -1456,6 +1397,17 @@ class MainActivity : AppCompatActivity() {
                         if (!command.targetId.isNullOrBlank()) {
                             JobDetailBottomSheet.newInstance(command.targetId).show(supportFragmentManager, "JobDetailBottomSheet")
                         }
+                    }
+                    PaxSheet.PROFILE_EDITOR -> {
+                        ProfileEditorBottomSheet.newInstance(command.targetId).apply {
+                            onSaved = {
+                                refreshPaxHeaderBadges()
+                                renderProfilesTab()
+                            }
+                        }.show(supportFragmentManager, "ProfileEditorBottomSheet")
+                    }
+                    PaxSheet.SKILLS_INSPECTOR -> {
+                        SkillsInspectorBottomSheet.newInstance().show(supportFragmentManager, "SkillsInspectorBottomSheet")
                     }
                     PaxSheet.TRANSCRIPT_READER -> {
                         if (!command.targetId.isNullOrBlank()) {
