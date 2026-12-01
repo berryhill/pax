@@ -23,13 +23,59 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
     private val app = application as HAGeminiApp
 
+    /**
+     * Completes QR-first onboarding once a bridge is paired (or configured),
+     * saving the one-time Gemini API key if not already provisioned.
+     */
+    fun completeQrOnboarding(apiKeyInput: String) {
+        val context = getApplication<Application>()
+        if (!FleetConfig.isConfigured(context)) {
+            _onboardingState.value = OnboardingState.ConnectionError(
+                "Pair a workstation bridge first by scanning its QR code or pasting its pairing URI."
+            )
+            return
+        }
+
+        val alreadyHasKey = GeminiConfig.isConfigured(context)
+        val trimmedKey = apiKeyInput.trim()
+        if (!alreadyHasKey && trimmedKey.length < 20) {
+            _onboardingState.value = OnboardingState.ValidationError(
+                geminiError = "Enter a valid Gemini API key"
+            )
+            return
+        }
+
+        viewModelScope.launch {
+            _onboardingState.value = OnboardingState.Testing
+            try {
+                ConversationServicePreference.setPreferred(
+                    context,
+                    ConversationServicePreference.PreferredService.GEMINI_DIRECT
+                )
+                if (trimmedKey.isNotEmpty() && !alreadyHasKey) {
+                    GeminiConfig.saveApiKey(context, trimmedKey)
+                }
+                app.reloadFleetConfig()
+                app.profileService.ensureDefaultProfileExists()
+                _onboardingState.value = OnboardingState.Finished(0)
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to finalize QR onboarding", e)
+                _onboardingState.value = OnboardingState.ConnectionError(
+                    e.message ?: "Failed to finalize onboarding"
+                )
+            }
+        }
+    }
+
     fun saveAndConnect(
         apiKey: String,
         fleetUrl: String,
         bearerToken: String,
         testConnection: Boolean
     ) {
-        val geminiErr = if (apiKey.length < 20) "Enter a valid Gemini API key" else null
+        val context = getApplication<Application>()
+        val effectiveApiKey = apiKey.trim().ifBlank { GeminiConfig.getApiKey(context).orEmpty() }
+        val geminiErr = if (effectiveApiKey.length < 20) "Enter a valid Gemini API key" else null
         val urlErr = if (!FleetConfig.isValidUrl(fleetUrl)) {
             "URL must start with http:// or https://"
         } else {
@@ -76,10 +122,12 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
 
             try {
                 ConversationServicePreference.setPreferred(
-                    getApplication(),
+                    context,
                     ConversationServicePreference.PreferredService.GEMINI_DIRECT
                 )
-                GeminiConfig.saveApiKey(getApplication(), apiKey)
+                if (apiKey.trim().isNotEmpty()) {
+                    GeminiConfig.saveApiKey(context, apiKey.trim())
+                }
                 app.updateFleetConfig(normalizedUrl, normalizedToken)
                 app.profileService.ensureDefaultProfileExists()
                 _onboardingState.value = OnboardingState.Finished(toolCount)

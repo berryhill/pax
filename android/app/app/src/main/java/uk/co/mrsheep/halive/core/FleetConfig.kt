@@ -189,6 +189,24 @@ object FleetConfig {
     }
 
     /**
+     * Renames an existing paired bridge by [bridgeId].
+     * Returns the updated [PairedBridge], or null if [bridgeId] was not found or [newName] is blank.
+     */
+    fun renamePairedBridge(context: Context, bridgeId: String, newName: String): PairedBridge? {
+        val trimmed = newName.trim()
+        if (trimmed.isEmpty()) return null
+        val current = getPairedBridges(context).toMutableList()
+        val idx = current.indexOfFirst { it.bridgeId == bridgeId }
+        if (idx < 0) return null
+        val updated = current[idx].copy(name = trimmed)
+        current[idx] = updated
+        getPrefs(context).edit()
+            .putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(current))
+            .apply()
+        return updated
+    }
+
+    /**
      * Removes a paired bridge by [bridgeId]. If it was active, falls back to the first remaining
      * paired bridge (or clears the active remote endpoint if none remain).
      */

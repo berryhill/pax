@@ -39,14 +39,16 @@ import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.ui.DebugLogsBottomSheet
 import uk.co.mrsheep.halive.ui.MemoryBottomSheet
 import uk.co.mrsheep.halive.ui.SettingsActivity
+import uk.co.mrsheep.halive.ui.pairing.PairingUiFormatter
 import uk.co.mrsheep.halive.ui.skills.SkillsInspectorBottomSheet
 import java.util.UUID
 
 /**
- * Modular Pax v3 Settings tab renderer (#17):
+ * Modular Pax v3 Settings tab renderer (#17, #39):
  * - Active-call read-only lock banner with quick "End Call" unlock
- * - Fleet MCP Bridge presets (Termux Local / Tailscale Host), masked Bearer token, Test & Save
- * - Gemini Live API status (KeyStore + WSS/PCM/AEC/WakeLock/resumption)
+ * - Paired Machines list (Add Machine via QR / Paste URI, Switch, Test, Rename, Remove)
+ * - Fleet MCP Bridge manual presets (Termux Local / Tailscale Host), masked Bearer token, Test & Save
+ * - Gemini Live API status + Edit/Rotate Key (KeyStore + WSS/PCM/AEC/WakeLock/resumption)
  * - Wake Word settings (gated by BuildConfig.HAS_WAKE_WORD)
  * - Camera resolution/FPS settings
  * - Quick Messages Manager (Add, Edit, Toggle, Delete)
@@ -60,7 +62,8 @@ class SettingsTabRenderer(
     private val onEndCall: () -> Unit,
     private val onRefreshHeader: () -> Unit,
     private val onRefreshQuickMessages: () -> Unit,
-    private val onShowCrashLogs: () -> Unit
+    private val onShowCrashLogs: () -> Unit,
+    private val onAddMachine: (focusPaste: Boolean) -> Unit
 ) {
 
     fun render(container: LinearLayout) {
@@ -98,6 +101,9 @@ class SettingsTabRenderer(
             banner.addView(row)
             container.addView(banner)
         }
+
+        // 1b. Paired Machines Management (QR Onboarding & Multi-Bridge Switcher)
+        renderPairedMachinesCard(container, app, locked)
 
         // 2. Fleet MCP Bridge section (Termux Local / Tailscale Host presets)
         val bridgeCard = makeCard()
@@ -181,15 +187,20 @@ class SettingsTabRenderer(
         bridgeCard.addView(bridgeCol)
         container.addView(bridgeCard)
 
-        // 3. Gemini Live API status
+        // 3. Gemini Live API status + Edit/Rotate Key
         val geminiCard = makeCard()
         val geminiCol = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
         geminiCol.addView(sectionTitle("Gemini Live API"))
         val keyConfigured = GeminiConfig.isConfigured(context)
         geminiCol.addView(TextView(context).apply {
-            text = "Encrypted KeyStore key: ${if (keyConfigured) "Configured (masked)" else "Not set"}\nTransport: Direct WSS · 16k/24k PCM · Hardware AEC · WakeLock · Resumption"
+            text = "Encrypted KeyStore key: ${if (keyConfigured) "Configured (reused across all paired machines)" else "Not set"}\nTransport: Direct WSS · 16k/24k PCM · Hardware AEC · WakeLock · Resumption"
             textSize = 12f
+            setPadding(0, 0, 0, 6)
         })
+        geminiCol.addView(smallBtn(if (keyConfigured) "Edit / Rotate Gemini Key" else "Set Gemini Key") {
+            if (locked) return@smallBtn
+            showEditGeminiKeyDialog(container)
+        }.apply { isEnabled = !locked })
         geminiCard.addView(geminiCol)
         container.addView(geminiCard)
 
@@ -570,6 +581,225 @@ class SettingsTabRenderer(
         haCol.addView(haRow)
         haCard.addView(haCol)
         container.addView(haCard)
+    }
+
+    private fun renderPairedMachinesCard(
+        container: LinearLayout,
+        app: HAGeminiApp,
+        locked: Boolean
+    ) {
+        val machinesCard = makeCard()
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+
+        col.addView(sectionTitle("Paired Machines"))
+        col.addView(TextView(context).apply {
+            text = "Pair multiple workstations via QR code with mutual Ed25519 auth. Your Gemini API key is stored once and reused automatically."
+            textSize = 12f
+            setPadding(0, 0, 0, 8)
+        })
+
+        val addRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, 8)
+        }
+        addRow.addView(MaterialButton(context).apply {
+            text = "+ Add Machine (Scan QR)"
+            isAllCaps = false
+            textSize = 12f
+            isEnabled = !locked
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT
+            ).apply { marginEnd = (6 * context.resources.displayMetrics.density).toInt() }
+            setOnClickListener { onAddMachine(false) }
+        })
+        addRow.addView(smallBtn("Paste URI") {
+            if (!locked) onAddMachine(true)
+        }.apply { isEnabled = !locked })
+        col.addView(addRow)
+
+        val pairedBridges = FleetConfig.getPairedBridges(context)
+        val activeBridgeId = FleetConfig.getActiveBridgeId(context)
+
+        if (pairedBridges.isEmpty()) {
+            col.addView(TextView(context).apply {
+                text = "No QR-paired workstations yet. Run 'pax-bridge pair' on a workstation and scan its QR code."
+                textSize = 12f
+                setPadding(0, 2, 0, 6)
+            })
+        } else {
+            for (bridge in pairedBridges) {
+                val isActive = bridge.bridgeId == activeBridgeId
+                val itemBox = LinearLayout(context).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(0, 8, 0, 8)
+                }
+                itemBox.addView(TextView(context).apply {
+                    val label = bridge.name.ifBlank { bridge.bridgeId }
+                    text = if (isActive) "● $label (Active)" else "○ $label"
+                    textSize = 14f
+                    setTypeface(typeface, android.graphics.Typeface.BOLD)
+                })
+                itemBox.addView(TextView(context).apply {
+                    text = PairingUiFormatter.formatMachineSubtitle(bridge, isActive)
+                    textSize = 12f
+                    setPadding(0, 2, 0, 4)
+                })
+                if (bridge.discoveredProfiles.isNotEmpty()) {
+                    val preview = bridge.discoveredProfiles.take(5).joinToString(", ")
+                    itemBox.addView(TextView(context).apply {
+                        text = "Profiles: $preview"
+                        textSize = 11f
+                        setPadding(0, 0, 0, 4)
+                    })
+                }
+
+                val testStatusText = TextView(context).apply {
+                    textSize = 11f
+                    visibility = android.view.View.GONE
+                    setPadding(0, 0, 0, 4)
+                }
+                itemBox.addView(testStatusText)
+
+                val actionRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+                if (!isActive) {
+                    actionRow.addView(MaterialButton(context).apply {
+                        text = "Switch"
+                        isAllCaps = false
+                        textSize = 11f
+                        minWidth = 0
+                        isEnabled = !locked
+                        layoutParams = LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT,
+                            LinearLayout.LayoutParams.WRAP_CONTENT
+                        ).apply { marginEnd = (6 * context.resources.displayMetrics.density).toInt() }
+                        setOnClickListener {
+                            FleetConfig.setActiveBridge(context, bridge.bridgeId)
+                            app.reloadFleetConfig()
+                            onRefreshHeader()
+                            Toast.makeText(context, "Switched active machine to ${bridge.name}", Toast.LENGTH_SHORT).show()
+                            render(container)
+                        }
+                    })
+                }
+                actionRow.addView(smallBtn("Test") {
+                    testStatusText.visibility = android.view.View.VISIBLE
+                    testStatusText.text = "Checking /health..."
+                    scope.launch {
+                        val token = bridge.bearerToken.takeIf { it.isNotBlank() }
+                        val client = FleetBridgeClient(
+                            sharedHttpClient = app.sharedHttpClient,
+                            baseUrlProvider = { bridge.url },
+                            bearerTokenProvider = { token },
+                            requestSignerProvider = { app.getFleetRequestSigner(bridge.url, token) }
+                        )
+                        client.testHealth().onSuccess { h ->
+                            testStatusText.text = "Online (${h.latencyMs}ms) · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
+                        }.onFailure { err ->
+                            testStatusText.text = "Offline: ${err.message}"
+                        }
+                    }
+                })
+                actionRow.addView(smallBtn("Rename") {
+                    if (!locked) showRenameMachineDialog(bridge, app, container)
+                }.apply { isEnabled = !locked })
+                actionRow.addView(smallBtn("Remove") {
+                    if (!locked) showRemoveMachineDialog(bridge, app, container)
+                }.apply { isEnabled = !locked })
+
+                itemBox.addView(actionRow)
+                col.addView(itemBox)
+            }
+        }
+
+        if (activeBridgeId != FleetConfig.LOCAL_TERMUX_BRIDGE_ID) {
+            col.addView(smallBtn("Switch to Local Termux (127.0.0.1)") {
+                if (locked) return@smallBtn
+                FleetConfig.setActiveBridge(context, FleetConfig.LOCAL_TERMUX_BRIDGE_ID)
+                app.reloadFleetConfig()
+                onRefreshHeader()
+                Toast.makeText(context, "Switched to Local Termux loopback", Toast.LENGTH_SHORT).show()
+                render(container)
+            }.apply { isEnabled = !locked })
+        }
+
+        machinesCard.addView(col)
+        container.addView(machinesCard)
+    }
+
+    private fun showRenameMachineDialog(
+        bridge: FleetConfig.PairedBridge,
+        app: HAGeminiApp,
+        container: LinearLayout
+    ) {
+        val input = EditText(context).apply {
+            hint = "Machine name"
+            setText(bridge.name)
+            setSingleLine(true)
+            setPadding(40, 24, 40, 16)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("Rename Machine")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val newName = input.text?.toString()?.trim().orEmpty()
+                if (newName.isBlank()) {
+                    Toast.makeText(context, "Machine name cannot be empty", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                FleetConfig.renamePairedBridge(context, bridge.bridgeId, newName)
+                app.reloadFleetConfig()
+                onRefreshHeader()
+                Toast.makeText(context, "Renamed to $newName", Toast.LENGTH_SHORT).show()
+                render(container)
+            }
+            .show()
+    }
+
+    private fun showRemoveMachineDialog(
+        bridge: FleetConfig.PairedBridge,
+        app: HAGeminiApp,
+        container: LinearLayout
+    ) {
+        AlertDialog.Builder(context)
+            .setTitle("Remove ${bridge.name}?")
+            .setMessage("Remove this workstation from your paired machines list on this device? You can pair it again anytime with 'pax-bridge pair'.")
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Remove") { _, _ ->
+                FleetConfig.removePairedBridge(context, bridge.bridgeId)
+                app.reloadFleetConfig()
+                onRefreshHeader()
+                Toast.makeText(context, "Removed ${bridge.name}", Toast.LENGTH_SHORT).show()
+                render(container)
+            }
+            .show()
+    }
+
+    private fun showEditGeminiKeyDialog(container: LinearLayout) {
+        val input = EditText(context).apply {
+            hint = "Gemini API Key (ai.google.dev)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(GeminiConfig.getLocalApiKey(context).orEmpty())
+            setPadding(40, 24, 40, 16)
+        }
+        AlertDialog.Builder(context)
+            .setTitle("Edit / Rotate Gemini API Key")
+            .setMessage("Stored encrypted in Android KeyStore and reused across all paired machines.")
+            .setView(input)
+            .setNegativeButton("Cancel", null)
+            .setPositiveButton("Save") { _, _ ->
+                val newKey = input.text?.toString()?.trim().orEmpty()
+                if (newKey.length < 20) {
+                    Toast.makeText(context, "Enter a valid Gemini API key", Toast.LENGTH_SHORT).show()
+                    return@setPositiveButton
+                }
+                GeminiConfig.saveApiKey(context, newKey)
+                Toast.makeText(context, "Gemini API key updated", Toast.LENGTH_SHORT).show()
+                render(container)
+            }
+            .show()
     }
 
     private fun showQuickMessageDialog(existing: QuickMessage?, container: LinearLayout) {
