@@ -1,6 +1,8 @@
 package uk.co.mrsheep.halive.ui
 
 import android.Manifest
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +10,8 @@ import android.content.res.ColorStateList
 import android.graphics.BitmapFactory
 import android.os.Build
 import android.os.Bundle
+import android.text.Editable
+import android.text.TextWatcher
 import android.util.Log
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -19,6 +23,8 @@ import android.view.Menu
 import android.view.MenuItem
 import android.view.View
 import android.widget.Button
+import android.widget.EditText
+import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
@@ -75,7 +81,9 @@ import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 import uk.co.mrsheep.halive.ui.camera.CameraPipFormatter
 import uk.co.mrsheep.halive.ui.components.PaxOrbView
 import uk.co.mrsheep.halive.ui.components.TalkDockStateReducer
+import uk.co.mrsheep.halive.ui.history.HistoryFilter
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
+import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
 
 class MainActivity : AppCompatActivity() {
 
@@ -143,6 +151,10 @@ class MainActivity : AppCompatActivity() {
     private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
         PhoneTranscriptStore(applicationContext)
     }
+    private var historySearchQuery: String = ""
+    private var historyFilter: HistoryFilter = HistoryFilter.ALL
+    private var historyResultsContainer: LinearLayout? = null
+    private var historySearchJob: Job? = null
     private var callTimerJob: Job? = null
     private var callStartEpochSec: Long = 0L
 
@@ -931,36 +943,143 @@ class MainActivity : AppCompatActivity() {
         val header = TextView(this).apply {
             text = "On-Device Conversation History"
             textSize = 18f
-            setPadding(4, 4, 4, 16)
+            setPadding(4, 4, 4, 12)
         }
         tabHistoryContainer.addView(header)
 
-        lifecycleScope.launch {
-            val sessions = withContext(Dispatchers.IO) { phoneTranscriptStore.listSessions(30) }
-            val sections = TranscriptHistoryGrouping.filterAndGroup(sessions)
+        // Search bar row with Clear button
+        val searchRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = android.view.Gravity.CENTER_VERTICAL
+            setPadding(0, 0, 0, 8)
+        }
+        val searchInput = EditText(this).apply {
+            hint = "Search transcripts..."
+            setSingleLine(true)
+            setText(historySearchQuery)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val clearSearchBtn = MaterialButton(this, null, com.google.android.material.R.attr.borderlessButtonStyle).apply {
+            text = "Clear"
+            isAllCaps = false
+            visibility = if (historySearchQuery.isNotBlank()) View.VISIBLE else View.GONE
+            setOnClickListener {
+                searchInput.setText("")
+            }
+        }
+        searchInput.addTextChangedListener(object : TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) = Unit
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) = Unit
+            override fun afterTextChanged(s: Editable?) {
+                historySearchQuery = s?.toString().orEmpty()
+                clearSearchBtn.visibility = if (historySearchQuery.isNotBlank()) View.VISIBLE else View.GONE
+                reloadHistoryResults()
+            }
+        })
+        searchRow.addView(searchInput)
+        searchRow.addView(clearSearchBtn)
+        tabHistoryContainer.addView(searchRow)
+
+        // Filter chips row: All, Starred, Tool Calls, With Vision
+        val chipScroll = HorizontalScrollView(this).apply {
+            isHorizontalScrollBarEnabled = false
+            setPadding(0, 0, 0, 8)
+        }
+        val chipGroup = ChipGroup(this).apply {
+            isSingleSelection = true
+            isSelectionRequired = true
+        }
+        val filters = listOf(
+            HistoryFilter.ALL to "All",
+            HistoryFilter.STARRED to "Starred",
+            HistoryFilter.TOOL_CALLS to "Tool Calls",
+            HistoryFilter.WITH_VISION to "With Vision"
+        )
+        for ((filterEnum, label) in filters) {
+            val chip = Chip(this).apply {
+                text = label
+                isCheckable = true
+                isChecked = (historyFilter == filterEnum)
+                setOnClickListener {
+                    historyFilter = filterEnum
+                    reloadHistoryResults()
+                }
+            }
+            chipGroup.addView(chip)
+        }
+        chipScroll.addView(chipGroup)
+        tabHistoryContainer.addView(chipScroll)
+
+        val resultsContainer = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+        }
+        historyResultsContainer = resultsContainer
+        tabHistoryContainer.addView(resultsContainer)
+
+        reloadHistoryResults()
+    }
+
+    private fun reloadHistoryResults() {
+        val container = historyResultsContainer ?: return
+        val query = historySearchQuery.trim()
+        val filter = historyFilter
+        historySearchJob?.cancel()
+        historySearchJob = lifecycleScope.launch {
+            val (sections, matchedSnippets) = withContext(Dispatchers.IO) {
+                val allSessions = phoneTranscriptStore.listSessions(50)
+                if (query.isEmpty()) {
+                    Pair(TranscriptHistoryGrouping.filterAndGroup(allSessions, "", filter), emptyMap<String, String>())
+                } else {
+                    val hits = phoneTranscriptStore.searchTranscripts(query = query, limit = 20)
+                    val hitSessionIds = hits.map { it.turn.sessionId }.toSet()
+                    val snippets = hits.groupBy { it.turn.sessionId }
+                        .mapValues { (_, list) -> list.first().turn.text.take(120) }
+                    val candidateSessions = allSessions.filter { s ->
+                        s.sessionId in hitSessionIds ||
+                            s.preview.contains(query, ignoreCase = true) ||
+                            s.profileName.contains(query, ignoreCase = true)
+                    }
+                    Pair(TranscriptHistoryGrouping.filterAndGroup(candidateSessions, "", filter), snippets)
+                }
+            }
+
+            container.removeAllViews()
             if (sections.isEmpty()) {
-                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
-                    text = "No saved phone transcripts yet. Start a call to save and vectorize conversations locally."
-                    setPadding(4, 8, 4, 8)
+                val emptyMsg = if (query.isNotEmpty() || filter != HistoryFilter.ALL) {
+                    "No matching transcripts for this filter/search."
+                } else {
+                    "No saved phone transcripts yet. Start a call to save and vectorize conversations locally."
+                }
+                container.addView(TextView(this@MainActivity).apply {
+                    text = emptyMsg
+                    setPadding(4, 12, 4, 8)
                 })
                 return@launch
             }
+
             val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
             for (section in sections) {
-                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
+                container.addView(TextView(this@MainActivity).apply {
                     text = section.bucket.label
                     textSize = 12f
                     setPadding(4, 12, 4, 6)
                 })
                 for (session in section.sessions) {
+                    val badges = buildList {
+                        if (session.starred) add("★")
+                        if (session.hasToolCalls) add("TOOLS")
+                        if (session.hasVision) add("CAM")
+                    }.joinToString(" ")
+                    val badgeSuffix = if (badges.isNotEmpty()) " · $badges" else ""
+                    val preview = matchedSnippets[session.sessionId]
+                        ?: session.preview.ifBlank { "Conversation" }
                     val btn = MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
                         isAllCaps = false
                         textAlignment = View.TEXT_ALIGNMENT_VIEW_START
-                        val preview = session.preview.ifBlank { "Conversation" }
-                        text = "${fmt.format(java.util.Date(session.updatedAtMs))} · ${session.turnCount} turns\n$preview"
+                        text = "${fmt.format(java.util.Date(session.updatedAtMs))} · ${session.turnCount} turns$badgeSuffix\n$preview"
                         setOnClickListener { showTranscriptDialog(session.sessionId) }
                     }
-                    tabHistoryContainer.addView(btn)
+                    container.addView(btn)
                 }
             }
         }
@@ -968,26 +1087,100 @@ class MainActivity : AppCompatActivity() {
 
     private fun showTranscriptDialog(sessionId: String) {
         lifecycleScope.launch {
-            val (_, turns) = withContext(Dispatchers.IO) {
-                phoneTranscriptStore.getSessionTranscript(sessionId, limit = 100)
+            val (resolvedId, turns, summary) = withContext(Dispatchers.IO) {
+                val (id, loadedTurns) = phoneTranscriptStore.getSessionTranscript(sessionId, limit = 120)
+                val meta = id?.let { phoneTranscriptStore.getSessionSummary(it) }
+                Triple(id ?: sessionId, loadedTurns, meta)
             }
-            val body = if (turns.isEmpty()) {
-                "No turns saved for this conversation."
+
+            val bottomSheet = BottomSheetDialog(this@MainActivity)
+            val sheetView = layoutInflater.inflate(R.layout.bottom_sheet_transcript_reader, null)
+
+            val titleView = sheetView.findViewById<TextView>(R.id.readerTitle)
+            val subtitleView = sheetView.findViewById<TextView>(R.id.readerSubtitle)
+            val closeBtn = sheetView.findViewById<MaterialButton>(R.id.readerCloseButton)
+            val starBtn = sheetView.findViewById<MaterialButton>(R.id.readerStarButton)
+            val copyBtn = sheetView.findViewById<MaterialButton>(R.id.readerCopyButton)
+            val resumeBtn = sheetView.findViewById<MaterialButton>(R.id.readerResumeButton)
+            val followUpBtn = sheetView.findViewById<MaterialButton>(R.id.readerFollowUpButton)
+            val emptyText = sheetView.findViewById<TextView>(R.id.readerEmptyText)
+            val recyclerView = sheetView.findViewById<RecyclerView>(R.id.readerRecyclerView)
+
+            val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+            titleView.text = summary?.profileName?.takeIf { it.isNotBlank() }?.let { "Transcript · $it" }
+                ?: "Saved Transcript"
+            subtitleView.text = if (summary != null) {
+                "${fmt.format(java.util.Date(summary.updatedAtMs))} · ${turns.size} items"
             } else {
-                turns.joinToString("\n\n") { t ->
-                    val who = when (t.speaker) {
-                        "user" -> "You"
-                        "fleet_update" -> "Fleet"
-                        else -> "Pax"
+                "${turns.size} items"
+            }
+
+            var isStarred = summary?.starred == true
+            fun refreshStarLabel() {
+                starBtn.text = if (isStarred) "★ Starred" else "☆ Star"
+            }
+            refreshStarLabel()
+
+            closeBtn.setOnClickListener { bottomSheet.dismiss() }
+
+            starBtn.setOnClickListener {
+                val next = !isStarred
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.setStarred(resolvedId, next)
                     }
-                    "$who: ${t.text}"
+                    if (ok) {
+                        isStarred = next
+                        refreshStarLabel()
+                        reloadHistoryResults()
+                    }
                 }
             }
-            AlertDialog.Builder(this@MainActivity)
-                .setTitle("Saved Transcript")
-                .setMessage(body)
-                .setPositiveButton("Close", null)
-                .show()
+
+            copyBtn.setOnClickListener {
+                val plainText = TranscriptTurnMapper.buildPlainTextTranscript(turns)
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("Pax Transcript", plainText))
+                Toast.makeText(this@MainActivity, "Transcript copied to clipboard", Toast.LENGTH_SHORT).show()
+            }
+
+            resumeBtn.setOnClickListener {
+                bottomSheet.dismiss()
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (!viewModel.isSessionActive()) {
+                    mainButton.performClick()
+                }
+            }
+
+            followUpBtn.setOnClickListener {
+                val prompt = TranscriptTurnMapper.buildFollowUpPrompt(summary, turns)
+                bottomSheet.dismiss()
+                paxBottomNav.selectedItemId = R.id.nav_voice
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(prompt)
+                    Toast.makeText(this@MainActivity, "Sent transcript follow-up to Pax", Toast.LENGTH_SHORT).show()
+                } else {
+                    val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                    clipboard.setPrimaryClip(ClipData.newPlainText("Pax Follow-up", prompt))
+                    Toast.makeText(this@MainActivity, "Starting session — follow-up context copied", Toast.LENGTH_SHORT).show()
+                    mainButton.performClick()
+                }
+            }
+
+            if (turns.isEmpty()) {
+                emptyText.visibility = View.VISIBLE
+                recyclerView.visibility = View.GONE
+            } else {
+                emptyText.visibility = View.GONE
+                recyclerView.visibility = View.VISIBLE
+                val adapter = TranscriptionAdapter()
+                recyclerView.layoutManager = LinearLayoutManager(this@MainActivity)
+                recyclerView.adapter = adapter
+                adapter.updateItems(TranscriptTurnMapper.toDisplayItems(turns))
+            }
+
+            bottomSheet.setContentView(sheetView)
+            bottomSheet.show()
         }
     }
 
@@ -1273,6 +1466,21 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             is UiCommand.OpenHistoryTranscript -> showTranscriptDialog(command.sessionId)
+            is UiCommand.StarTranscript -> {
+                lifecycleScope.launch {
+                    val ok = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.setStarred(command.sessionId, command.starred)
+                    }
+                    if (ok) {
+                        reloadHistoryResults()
+                        Toast.makeText(
+                            this@MainActivity,
+                            if (command.starred) "Transcript starred" else "Transcript unstarred",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            }
             is UiCommand.ClearTranscript -> clearTranscriptionAndReset()
             is UiCommand.ShowToast -> Toast.makeText(this, command.message, Toast.LENGTH_SHORT).show()
             is UiCommand.SwitchProfile -> {

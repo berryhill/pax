@@ -305,6 +305,43 @@ class PhoneTranscriptStore(context: Context) {
         }
     }
 
+    fun getSessionSummary(sessionId: String): PhoneSessionSummary? {
+        if (sessionId.isBlank()) return null
+        synchronized(lock) {
+            return try {
+                val db = dbHelper.readableDatabase
+                db.rawQuery(
+                    """
+                    SELECT session_id, profile_name, started_at, updated_at, turn_count, preview,
+                           starred, has_tool_calls, has_vision, archived
+                    FROM sessions
+                    WHERE session_id = ?
+                    LIMIT 1
+                    """.trimIndent(),
+                    arrayOf(sessionId)
+                ).use { cursor ->
+                    if (cursor.moveToFirst()) {
+                        PhoneSessionSummary(
+                            sessionId = cursor.getString(0),
+                            profileName = cursor.getString(1) ?: "",
+                            startedAtMs = cursor.getLong(2),
+                            updatedAtMs = cursor.getLong(3),
+                            turnCount = cursor.getInt(4),
+                            preview = cursor.getString(5) ?: "",
+                            starred = cursor.getInt(6) != 0,
+                            hasToolCalls = cursor.getInt(7) != 0,
+                            hasVision = cursor.getInt(8) != 0,
+                            archived = cursor.getInt(9) != 0
+                        )
+                    } else null
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "Failed fetching session summary: ${e.message}")
+                null
+            }
+        }
+    }
+
     fun setStarred(sessionId: String, starred: Boolean): Boolean {
         if (sessionId.isBlank()) return false
         synchronized(lock) {
