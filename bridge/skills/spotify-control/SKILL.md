@@ -26,7 +26,7 @@ Run `scripts/spotify_ctl.py` inside this skill directory (supports `--backend au
 - `python3 scripts/spotify_ctl.py play-query "Daft Punk Around the World"`
 - `python3 scripts/spotify_ctl.py open-uri "spotify:playlist:<id>:play"`
 - `python3 scripts/spotify_ctl.py toggle | play | pause | next | previous`
-- `python3 scripts/spotify_ctl.py volume 10`
+- `python3 scripts/spotify_ctl.py volume --percent 50` (or raw index `volume 10` / relative `volume --step -1`)
 - `python3 scripts/spotify_ctl.py status`
 
 ## Backend Strategy (Choose the Best Available)
@@ -60,6 +60,7 @@ Requires `termux-am` (bundled with Termux). For background launches on Android 1
   ```bash
   termux-volume music 8
   ```
+  Note: `scripts/spotify_ctl.py volume --percent 50` queries `termux-volume` for the live `music` stream `max_volume` (e.g., 25 on Pixel Bluetooth vs 15 on speaker), targets `STREAM_MUSIC` without altering `call` volume, and verifies the post-change readback. During an active Pax voice call (`MODE_IN_COMMUNICATION` / Bluetooth SCO), prefer Pax's on-device `set_media_volume` tool; if Android/Bluetooth Absolute Volume keeps `STREAM_MUSIC` locked, report the verified failure accurately rather than claiming the volume changed.
 
 ### 2. Python `spotipy` Web API (Most Reliable on Android 14–15)
 Android does not expose Linux D-Bus/MPRIS to Termux (`playerctl` and `dbus-python` cannot control the Android Spotify app). For reliable pause, skip, queue, volume, and "what's playing" queries without Android 14–15 background-intent limits, use `spotipy` (`pip install spotipy`, Spotify Premium required for playback control):
