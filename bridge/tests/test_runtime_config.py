@@ -408,13 +408,41 @@ class TestMcpConfigToolsAndFleetAgents:
                 rooms=rooms,
                 config_store=app.state.runtime_config,
             )
-            tool_names = {t["name"] for t in list_resp["result"]["tools"]}
+            tools_by_name = {t["name"]: t for t in list_resp["result"]["tools"]}
             assert {
                 "get_bridge_config",
                 "update_bridge_config",
                 "reset_bridge_config",
                 "manage_fleet_agents",
-            }.issubset(tool_names)
+            }.issubset(tools_by_name.keys())
+
+            # Verify update_bridge_config.updates declares explicit properties for Gemini Live
+            update_props = tools_by_name["update_bridge_config"]["inputSchema"]["properties"][
+                "updates"
+            ]["properties"]
+            assert set(update_props.keys()) == set(CONFIG_SCHEMA.keys())
+            assert update_props["agy_timeout_sec"]["type"] == "integer"
+            assert update_props["agy_timeout_sec"]["minimum"] == 60
+            assert update_props["agy_timeout_sec"]["maximum"] == 7200
+            assert update_props["agy_effort"]["enum"] == ["low", "medium", "high"]
+            assert update_props["enable_agy"]["type"] == "boolean"
+            assert "confirmed=true" in update_props["agy_skip_permissions"]["description"]
+
+            # Verify manage_fleet_agents.updates also declares explicit properties
+            agent_update_props = tools_by_name["manage_fleet_agents"]["inputSchema"]["properties"][
+                "updates"
+            ]["properties"]
+            assert {
+                "timeout_sec",
+                "description",
+                "aliases",
+                "requires_approval",
+                "ssh_host",
+                "profile",
+                "enabled",
+            }.issubset(agent_update_props.keys())
+            assert agent_update_props["aliases"]["type"] == "array"
+            assert agent_update_props["aliases"]["items"] == {"type": "string"}
 
             # 2. get_bridge_config returns effective settings & rejects Tier-0
             data, is_err = await call_tool("get_bridge_config", {"keys": ["agy_timeout_sec"]})

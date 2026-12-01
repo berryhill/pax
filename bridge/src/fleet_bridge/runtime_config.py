@@ -154,6 +154,31 @@ class ConfigFieldSpec:
             info["max_length"] = self.max_length
         return info
 
+    def to_json_schema_property(self) -> dict[str, Any]:
+        """Return a JSON Schema / Gemini OpenAPI property descriptor for MCP tool schemas."""
+        type_map = {
+            "int": "integer",
+            "float": "number",
+            "bool": "boolean",
+            "enum": "string",
+            "str": "string",
+        }
+        prop: dict[str, Any] = {
+            "type": type_map[self.value_type],
+            "description": (
+                f"{self.description} (Tier 2: requires confirmed=true.)"
+                if self.tier == 2
+                else self.description
+            ),
+        }
+        if self.min_value is not None:
+            prop["minimum"] = self.min_value
+        if self.max_value is not None:
+            prop["maximum"] = self.max_value
+        if self.choices:
+            prop["enum"] = list(self.choices)
+        return prop
+
 
 CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
     # Tier 1 — Hot-Apply Operational Settings (Safe, Bounded, Immediate Effect)
@@ -278,6 +303,16 @@ CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
         description="Default SSH host alias for remote Hermes/agy agents.",
     ),
 }
+
+
+def build_update_bridge_config_properties() -> dict[str, dict[str, Any]]:
+    """Build explicit JSON Schema properties for update_bridge_config.updates.
+
+    Gemini Live's FunctionDeclaration schema requires nested object parameters
+    to declare explicit properties; an untyped `{"type": "object"}` causes
+    Gemini to reject keys like `agy_timeout_sec` as not in the schema.
+    """
+    return {key: spec.to_json_schema_property() for key, spec in CONFIG_SCHEMA.items()}
 
 
 def validate_ssh_host(value: Any, *, allow_empty: bool = False) -> str:
