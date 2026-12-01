@@ -204,6 +204,10 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                     "type": "string",
                     "description": "Optional internal job_id. Omit both to check all running, undelivered, and recent sessions.",
                 },
+                "include_raw": {
+                    "type": "boolean",
+                    "description": "Optional: set true with a specific session/job_id to include raw agent output when available in memory.",
+                },
             },
         },
     },
@@ -807,6 +811,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                                 "status": data["status"],
                                 "conversation_id": data.get("conversation_id"),
                                 "branch": data.get("branch"),
+                                "links": data.get("links", []),
                                 "summary": data["summary"][:2000],
                             }
                         ),
@@ -1634,6 +1639,15 @@ async def _handle_rpc_request(
         warm_sessions = {}
     if method == "initialize":
         instructions = _load_fleet_instructions()
+        if "open_url" not in instructions:
+            instructions += (
+                "\n\n## Actionable Links & Cross-Agent URL Handoff\n"
+                "- Never read raw URLs aloud unless explicitly asked, but ALWAYS use exact URLs from structured `links` "
+                "or `[Links for tools ...]` blocks in fleet updates and `check_status`.\n"
+                "- To open a link on the user's laptop/computer, call `browser_command(method=\"tabs.create\", params={\"url\": \"<exact-url>\", \"active\": true})`.\n"
+                "- To open a link on the user's phone, call the local `open_url(url=\"<exact-url>\")` tool.\n"
+                "- When passing a link to another agent via `dispatch_task`, include the exact URL verbatim."
+            )
         default_skills_prompt = skills.build_default_startup_prompt(max_chars=2600)
         if default_skills_prompt:
             instructions += "\n\n" + default_skills_prompt
@@ -2118,9 +2132,11 @@ async def _execute_tool_call(
         if tool_name == "check_status":
             job_id = arguments.get("job_id")
             session_ref = arguments.get("session")
+            include_raw = bool(arguments.get("include_raw", False))
             res = jobs.check_status(
                 str(job_id) if job_id else None,
                 session=str(session_ref) if session_ref else None,
+                include_raw=include_raw,
             )
             if rooms is not None and not job_id and not session_ref:
                 active_rooms = []

@@ -1,5 +1,7 @@
 package uk.co.mrsheep.halive.core
 
+import uk.co.mrsheep.halive.services.mcp.FleetLink
+
 /**
  * Represents an item in the transcript - speech, tool call, or vision frame.
  * Used for the raw log entries before grouping.
@@ -17,7 +19,8 @@ sealed class TranscriptItem {
         val parameters: String,
         val success: Boolean,
         val result: String,
-        val timestamp: String
+        val timestamp: String,
+        val links: List<FleetLink> = emptyList()
     ) : TranscriptItem()
 
     data class VisionFrame(
@@ -45,7 +48,8 @@ sealed class TranscriptDisplayItem {
         val targetName: String?,
         val parameters: String,
         val success: Boolean,
-        val result: String
+        val result: String,
+        val links: List<FleetLink> = emptyList()
     ) : TranscriptDisplayItem()
 
     data class VisionFrameItem(

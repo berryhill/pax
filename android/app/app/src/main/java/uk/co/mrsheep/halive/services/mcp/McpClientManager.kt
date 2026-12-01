@@ -7,6 +7,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.*
@@ -435,6 +436,7 @@ class McpClientManager(
                     val summary = params?.get("summary")?.jsonPrimitive?.content
                         ?: params?.toString()
                         ?: return
+                    val parsedLinks = parseFleetLinks(params?.get("links"))
                     val notification = FleetUpdateNotification(
                         jobId = params?.get("job_id")?.jsonPrimitive?.content,
                         handle = params?.get("handle")?.jsonPrimitive?.content,
@@ -443,7 +445,8 @@ class McpClientManager(
                         title = params?.get("title")?.jsonPrimitive?.content,
                         branch = params?.get("branch")?.jsonPrimitive?.content,
                         conversationId = params?.get("conversation_id")?.jsonPrimitive?.content,
-                        summary = summary
+                        summary = summary,
+                        links = parsedLinks
                     )
                     Log.i(
                         TAG,
@@ -505,6 +508,42 @@ class McpClientManager(
     }
 }
 
+data class FleetLink(
+    val url: String,
+    val label: String = ""
+) {
+    fun displayLabel(): String {
+        val clean = label.trim()
+        if (clean.isNotEmpty()) return clean
+        return try {
+            val uri = java.net.URI(url)
+            val host = uri.host?.takeIf { it.isNotBlank() } ?: url
+            val path = uri.path?.takeIf { it.isNotBlank() && it != "/" } ?: ""
+            val combined = "$host$path"
+            if (combined.length > 42) combined.take(39) + "..." else combined
+        } catch (_: Exception) {
+            if (url.length > 42) url.take(39) + "..." else url
+        }
+    }
+}
+
+internal fun parseFleetLinks(element: JsonElement?): List<FleetLink> {
+    val array = runCatching { element?.jsonArray }.getOrNull() ?: return emptyList()
+    val seen = linkedSetOf<String>()
+    val out = mutableListOf<FleetLink>()
+    for (item in array) {
+        val obj = runCatching { item.jsonObject }.getOrNull() ?: continue
+        val url = obj["url"]?.jsonPrimitive?.content?.trim().orEmpty()
+        if (url.isEmpty()) continue
+        val lower = url.lowercase()
+        if (!lower.startsWith("http://") && !lower.startsWith("https://")) continue
+        if (!seen.add(url)) continue
+        val label = obj["label"]?.jsonPrimitive?.content?.trim().orEmpty()
+        out.add(FleetLink(url = url, label = label))
+    }
+    return out
+}
+
 data class FleetUpdateNotification(
     val jobId: String?,
     val handle: String?,
@@ -513,18 +552,30 @@ data class FleetUpdateNotification(
     val title: String?,
     val branch: String?,
     val conversationId: String?,
-    val summary: String
+    val summary: String,
+    val links: List<FleetLink> = emptyList()
 ) {
+    fun displaySummary(): String =
+        summary.replace(Regex("""\s*\[Links for tools[^\]]*\]"""), "").trim()
+
     fun formatForVoice(): String {
         val headerParts = listOfNotNull(
             handle?.takeIf { it.isNotBlank() },
             agent?.takeIf { it.isNotBlank() },
             status?.takeIf { it.isNotBlank() }
         )
-        return if (headerParts.isNotEmpty()) {
-            "[Fleet update | ${headerParts.joinToString(" | ")}]: $summary"
+        val linksBlock = if (links.isNotEmpty() && !summary.contains("[Links for tools")) {
+            val formatted = links.joinToString(" | ") { link ->
+                if (link.label.isNotBlank()) "${link.label} -> ${link.url}" else link.url
+            }
+            " [Links for tools — do not read URLs aloud: $formatted]"
         } else {
-            "[Fleet update]: $summary"
+            ""
+        }
+        return if (headerParts.isNotEmpty()) {
+            "[Fleet update | ${headerParts.joinToString(" | ")}]: $summary$linksBlock"
+        } else {
+            "[Fleet update]: $summary$linksBlock"
         }
     }
 }

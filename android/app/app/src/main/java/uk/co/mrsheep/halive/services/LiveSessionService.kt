@@ -366,12 +366,13 @@ class LiveSessionService : Service(), AppLogger {
                                             result = update.summary
                                         )
                                     )
-                                    addToolCallToTranscript(
+                                    addToolCallToTranscriptWithLinks(
                                         toolName = "Fleet Update",
                                         targetName = update.handle ?: update.agent,
                                         parameters = update.title ?: paramsSummary,
                                         success = succeeded,
-                                        result = update.summary
+                                        result = update.displaySummary(),
+                                        links = update.links
                                     )
                                     savePhoneTurnAsync(
                                         turnId = java.util.UUID.randomUUID().toString(),
@@ -972,6 +973,17 @@ class LiveSessionService : Service(), AppLogger {
     }
 
     override fun addToolCallToTranscript(toolName: String, targetName: String?, parameters: String, success: Boolean, result: String) {
+        addToolCallToTranscriptWithLinks(toolName, targetName, parameters, success, result, emptyList())
+    }
+
+    private fun addToolCallToTranscriptWithLinks(
+        toolName: String,
+        targetName: String?,
+        parameters: String,
+        success: Boolean,
+        result: String,
+        links: List<uk.co.mrsheep.halive.services.mcp.FleetLink>
+    ) {
         flushPendingVoiceTurn()
         val safeParams = SecretRedactor.redact(parameters)
         val safeResult = SecretRedactor.redact(result)
@@ -982,7 +994,8 @@ class LiveSessionService : Service(), AppLogger {
             parameters = safeParams,
             success = success,
             result = safeResult,
-            timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(nowMs))
+            timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US).format(java.util.Date(nowMs)),
+            links = links
         )
         val sessionId = activeFleetSessionId
         if (!sessionId.isNullOrBlank()) {

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime
+import json
 import os
 import re
 import sqlite3
@@ -111,6 +112,7 @@ class Memory:
                 summary TEXT NOT NULL DEFAULT '',
                 error TEXT NOT NULL DEFAULT '',
                 tags TEXT NOT NULL DEFAULT '',
+                links TEXT NOT NULL DEFAULT '[]',
                 created REAL NOT NULL,
                 updated REAL NOT NULL,
                 finished REAL,
@@ -126,6 +128,14 @@ class Memory:
             INSERT OR IGNORE INTO schema_migrations VALUES(3);
             """
         )
+        session_cols = {
+            str(r[1]) for r in self.db.execute("PRAGMA table_info(sessions)").fetchall()
+        }
+        if "links" not in session_cols:
+            with self.db:
+                self.db.execute("ALTER TABLE sessions ADD COLUMN links TEXT NOT NULL DEFAULT '[]'")
+        with self.db:
+            self.db.execute("INSERT OR IGNORE INTO schema_migrations VALUES(4)")
         self.days = max(1, min(365, int(os.getenv("FLEET_RETENTION_DAYS", "30"))))
         default_budget = memory_chars if memory_chars is not None else int(os.getenv("FLEET_MEMORY_CHARS", "3200"))
         self.budget = max(1, min(16384, default_budget))
@@ -366,10 +376,46 @@ class Memory:
         max_num = int(row[0]) if row and row[0] is not None else 0
         return f"S{max_num + 1}"
 
+    @staticmethod
+    def _serialize_links(links: list[dict] | tuple[dict, ...] | None) -> str:
+        if not links:
+            return "[]"
+        cleaned_items: list[dict[str, str]] = []
+        seen: set[str] = set()
+        for item in links:
+            if not isinstance(item, dict):
+                continue
+            raw_url = clean(str(item.get("url") or "")).strip()
+            if not raw_url or raw_url in seen:
+                continue
+            seen.add(raw_url)
+            raw_label = clean(str(item.get("label") or "")).strip()[:120]
+            cleaned_items.append({"url": raw_url[:1024], "label": raw_label})
+            if len(cleaned_items) >= 12:
+                break
+        return json.dumps(cleaned_items, ensure_ascii=False)
+
     def _row_to_session(self, row: sqlite3.Row) -> dict:
         d = dict(row)
         raw_tags = str(d.get("tags") or "")
         d["tags"] = [t for t in raw_tags.split(",") if t]
+        raw_links = d.get("links")
+        parsed_links: list[dict[str, str]] = []
+        if isinstance(raw_links, str) and raw_links.strip():
+            try:
+                loaded = json.loads(raw_links)
+                if isinstance(loaded, list):
+                    for item in loaded:
+                        if isinstance(item, dict) and item.get("url"):
+                            parsed_links.append(
+                                {
+                                    "url": str(item["url"]),
+                                    "label": str(item.get("label") or ""),
+                                }
+                            )
+            except Exception:
+                parsed_links = []
+        d["links"] = parsed_links
         return d
 
     def upsert_session(
@@ -391,6 +437,7 @@ class Memory:
         summary: str = "",
         error: str = "",
         tags: list[str] | tuple[str, ...] = (),
+        links: list[dict[str, str]] | tuple[dict[str, str], ...] = (),
         created: float | None = None,
         updated: float | None = None,
         finished: float | None = None,
@@ -409,15 +456,16 @@ class Memory:
         clean_tags = ",".join(
             sorted({str(t).strip().lower() for t in tags if str(t).strip()})
         )[:300]
+        clean_links = self._serialize_links(links)
         with self.db:
             self._ensure_user(u)
             self.db.execute(
                 """INSERT OR REPLACE INTO sessions(
                     user_id, job_id, handle, agent, title, prompt,
                     workdir, worktree_path, branch, conversation_id, origin_voice_session,
-                    status, current_step, summary, error, tags,
+                    status, current_step, summary, error, tags, links,
                     created, updated, finished, delivered, expires
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     u,
                     job_id,
@@ -435,6 +483,7 @@ class Memory:
                     clean_summary,
                     clean_error,
                     clean_tags,
+                    clean_links,
                     c_ts,
                     u_ts,
                     finished,
@@ -458,6 +507,7 @@ class Memory:
             "summary",
             "error",
             "tags",
+            "links",
             "finished",
             "delivered",
         }
@@ -473,6 +523,8 @@ class Memory:
                 val = val.strip()[:160]
             elif key == "tags" and isinstance(val, (list, tuple, set)):
                 val = ",".join(sorted({str(t).strip().lower() for t in val if str(t).strip()}))[:300]
+            elif key == "links" and isinstance(val, (list, tuple)):
+                val = self._serialize_links(val)
             updates.append(f"{key}=?")
             params.append(val)
         if not updates:
