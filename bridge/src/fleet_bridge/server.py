@@ -47,7 +47,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "dispatch_task",
         "description": (
             "Asynchronously dispatch a task directly to the exact agent requested by the user "
-            "(e.g. 'agy', 'agy_workstation', 'hermes', 'silas', 'hermes_worker', 'hermes_doer'). "
+            "(e.g. 'agy', 'agy_workstation', 'hermes', 'remote_hermes', 'hermes_worker', 'hermes_doer'). "
             "Returns immediately while the agent executes in the background; an automatic fleet "
             "update arrives when finished."
         ),
