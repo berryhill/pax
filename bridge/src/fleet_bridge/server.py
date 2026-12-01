@@ -1,16 +1,14 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
-import os
-from dataclasses import replace
-from .memory import Memory, principal
 import hmac
 import json
 import logging
+import os
 import time
 import uuid
 from contextlib import asynccontextmanager
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +19,7 @@ from .adapters import build_default_registry
 from .config import BridgeConfig
 from .jobs import JobManager
 from .mcp_proxy import McpProxyManager
+from .memory import Memory
 from .skills import SkillRegistry
 
 logger = logging.getLogger(__name__)
@@ -141,7 +140,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 MEMORY_TOOLS = [
     {'name': name, 'description': description, 'inputSchema': {'type':'object','properties':fields,'required':required}}
     for name, description, fields, required in [
-        ('remember_fact','Save a fact for this user.',{'content':{'type':'string'}},['content']),
+        ('remember_fact','Save a fact to persistent voice memory.',{'content':{'type':'string'}},['content']),
         ('recall_memory','Search your saved memory.',{'query':{'type':'string'}},[]),
         ('forget_memory','Forget specified records. Only omit all filters when explicitly asked to forget everything.',{'id':{'type':'string'},'session_id':{'type':'string'},'since':{'type':'number'}},[]),
     ]
@@ -279,44 +278,119 @@ class SseSessionRegistry:
         return len(self._sessions)
 
 
+def _is_loopback_host(host: str | None) -> bool:
+    if not host:
+        return False
+    normalized = host.strip().lower()
+    return normalized in ("127.0.0.1", "::1", "localhost")
+
+
+def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> None:
+    """Enforce bridge-level transport authentication.
+
+    - If FLEET_BEARER_TOKEN is configured: require matching `Authorization: Bearer <token>`.
+    - If FLEET_BEARER_TOKEN is unset: allow only when both bridge bind host and client peer
+      are loopback (local Termux / dev mode); fail closed with 401 otherwise.
+    """
+    if cfg.bearer_token:
+        scheme, _, token = request.headers.get("authorization", "").partition(" ")
+        if (
+            scheme.lower() == "bearer"
+            and token
+            and hmac.compare_digest(token.encode(), cfg.bearer_token.encode())
+        ):
+            return
+        raise HTTPException(status_code=401, detail="Unauthorized")
+
+    peer_host = request.client.host if request.client else None
+    if _is_loopback_host(cfg.host) and _is_loopback_host(peer_host):
+        return
+    raise HTTPException(
+        status_code=401,
+        detail="Unauthorized: FLEET_BEARER_TOKEN required for non-loopback access",
+    )
+
+
 def create_app(config: BridgeConfig | None = None) -> FastAPI:
     cfg = config or BridgeConfig.from_env()
-    data_dir = cfg.data_dir or Path(os.getenv('FLEET_DATA_DIR', Path.home()/'.local/share/voicerr'))
-    memory = Memory(data_dir)
-    owners = {}
-    pools = {}
+    namespace = cfg.context_namespace
+    data_dir = cfg.data_dir or Path(os.getenv("FLEET_DATA_DIR", Path.home() / ".local/share/voicerr"))
+    memory = Memory(data_dir, memory_chars=cfg.memory_chars)
+    session_incognito: dict[str, bool] = {}
+    pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str]]] = {}
+    warm_sessions: dict[tuple[str, int], tuple[str, float]] = {}
 
-    def manager(u, sid, private):
-        enabled, epoch = memory.settings(u)
-        ephemeral = private or not enabled
-        key = (u, epoch, sid if ephemeral else None)
-        if key not in pools:
-            suffix = hashlib.sha256(u.encode()).hexdigest()[:32] + f'-e{epoch}'
-            scoped = replace(cfg, hermes_session=None if ephemeral else f'{cfg.hermes_session}-{suffix}', hermes_doer_session=None if ephemeral else f'{cfg.hermes_doer_session}-{suffix}')
-            async def notify(message):
-                if memory.settings(u)[1] != epoch:
-                    return
-                data = message['params']
-                if not ephemeral:
-                    memory.put(u, origins.get(data['job_id'], ''),'agent_summary',data['summary'])
-                    memory.put(u, origins.pop(data['job_id'], ''),'job',json.dumps({'agent': data['agent'], 'status': data['status'], 'summary': data['summary'][:2000]}),data['job_id'])
-                for target, (owner, incognito) in list(owners.items()):
-                    if owner == u and ((ephemeral and target == sid) or (not ephemeral and not incognito)):
-                        target_queue = sessions.get(target)
-                        if target_queue is not None:
-                            await target_queue.put(message)
-            origins = {}
-            pools[key] = JobManager(build_default_registry(scoped, skill_loader=skills.load),notify,cfg.max_job_history), origins
-        return pools[key]
     sessions = SseSessionRegistry()
     skills = SkillRegistry(list(cfg.skill_dirs))
     mcp_proxy = McpProxyManager.from_file(cfg.mcp_servers_file, BRIDGE_ROOT)
-    adapters = build_default_registry(cfg, skill_loader=skills.load)
-    jobs = JobManager(
-        adapters=adapters,
-        on_update=sessions.broadcast,
-        max_history=cfg.max_job_history,
-    )
+
+    def _agent_metadata() -> list[dict[str, Any]]:
+        if pools:
+            return next(iter(pools.values()))[0].list_agents()
+        return [
+            {
+                "name": adapter.info.name,
+                "kind": adapter.info.kind,
+                "available": adapter.info.available,
+                "busy": adapter.is_busy,
+                "description": adapter.info.description,
+            }
+            for adapter in build_default_registry(cfg, skill_loader=skills.load).values()
+        ]
+
+    def manager(sid: str, private: bool) -> tuple[JobManager, dict[str, str], int]:
+        enabled, epoch = memory.settings(namespace)
+        ephemeral = private or not enabled
+        key = (namespace, epoch, sid if ephemeral else None)
+        if key not in pools:
+            scoped = replace(
+                cfg,
+                hermes_session=None if ephemeral else f"{cfg.hermes_session}-e{epoch}",
+                hermes_doer_session=None if ephemeral else f"{cfg.hermes_doer_session}-e{epoch}",
+            )
+            origins: dict[str, str] = {}
+
+            async def notify(message: dict[str, Any]) -> None:
+                if memory.settings(namespace)[1] != epoch:
+                    return
+                data = message["params"]
+                origin_sid = origins.pop(data["job_id"], "")
+                if not ephemeral:
+                    memory.put(
+                        namespace,
+                        origin_sid,
+                        "agent_summary",
+                        f"[Result <- {data['agent']}] {data['summary']}",
+                    )
+                    memory.put(
+                        namespace,
+                        origin_sid,
+                        "job",
+                        json.dumps(
+                            {
+                                "agent": data["agent"],
+                                "status": data["status"],
+                                "summary": data["summary"][:2000],
+                            }
+                        ),
+                        data["job_id"],
+                    )
+                for target, is_incog in list(session_incognito.items()):
+                    if (ephemeral and target == sid) or (not ephemeral and not is_incog):
+                        target_queue = sessions.get(target)
+                        if target_queue is not None:
+                            await target_queue.put(message)
+
+            pools[key] = (
+                JobManager(
+                    build_default_registry(scoped, skill_loader=skills.load),
+                    notify,
+                    cfg.max_job_history,
+                ),
+                origins,
+            )
+        pool_jobs, pool_origins = pools[key]
+        return pool_jobs, pool_origins, epoch
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -324,7 +398,9 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             while True:
                 await asyncio.sleep(3600)
                 memory.sweep()
+
         cleaner = asyncio.create_task(sweep())
+        agents_meta = _agent_metadata()
         logger.info(
             "Fleet MCP bridge v%s ready (context=%s, skills=%d, mcp=%s, agents=%s)",
             SERVER_INFO["version"],
@@ -332,54 +408,97 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             skills.count(),
             ", ".join(
                 f"{name}({info.get('status')})" for name, info in mcp_proxy.health().items()
-            ) or "none",
+            )
+            or "none",
             ", ".join(
-                f"{a.info.name}({'ok' if a.info.available else 'missing'})"
-                for a in adapters.values()
+                f"{a['name']}({'ok' if a['available'] else 'missing'})"
+                for a in agents_meta
             ),
         )
         try:
             yield
         finally:
             cleaner.cancel()
-            await asyncio.gather(cleaner,return_exceptions=True)
-            for pool,_ in pools.values():
+            await asyncio.gather(cleaner, return_exceptions=True)
+            for pool, _ in pools.values():
                 await pool.shutdown()
             await mcp_proxy.shutdown()
             memory.db.close()
-            await jobs.shutdown()
 
     app = FastAPI(title="Voicerr Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
     app.state.config = cfg
     app.state.sessions = sessions
-    app.state.jobs = jobs
     app.state.skills = skills
     app.state.mcp_proxy = mcp_proxy
     app.state.memory = memory
+    app.state.get_manager = manager
 
-    @app.get('/api/v1/memory/settings')
+    @app.get("/api/v1/memory/settings")
     async def settings(request: Request):
-        return {'memory_enabled': memory.settings(principal(request.headers.get('authorization','')))[0]}
+        verify_bridge_auth(request, cfg)
+        return {"memory_enabled": memory.settings(namespace)[0]}
 
-    @app.patch('/api/v1/memory/settings')
+    @app.patch("/api/v1/memory/settings")
     async def change_settings(request: Request):
-        u = principal(request.headers.get('authorization',''))
-        on = (await request.json()).get('memory_enabled')
+        verify_bridge_auth(request, cfg)
+        on = (await request.json()).get("memory_enabled")
         if type(on) is not bool:
-            raise HTTPException(422,'Expected boolean memory_enabled')
-        memory.enable(u,on)
-        return {'memory_enabled':on}
+            raise HTTPException(422, "Expected boolean memory_enabled")
+        memory.enable(namespace, on)
+        return {"memory_enabled": on}
 
-    @app.get('/api/v1/memory')
-    @app.get('/api/v1/memory/export')
-    async def inspect(request: Request, q: str=''):
-        return {'records':memory.rows(principal(request.headers.get('authorization','')),q,limit=-1)}
+    @app.get("/api/v1/memory")
+    @app.get("/api/v1/memory/export")
+    async def inspect(request: Request, q: str = ""):
+        verify_bridge_auth(request, cfg)
+        return {"records": memory.rows(namespace, q, limit=-1)}
 
-    @app.delete('/api/v1/memory')
-    async def forget(request: Request, id: str|None=None, since: float|None=None, session_id: str|None=None):
-        memory.forget(principal(request.headers.get('authorization','')),id,since,session_id)
-        return {'forgotten':True}
+    @app.delete("/api/v1/memory")
+    async def forget(
+        request: Request,
+        id: str | None = None,
+        since: float | None = None,
+        session_id: str | None = None,
+    ):
+        verify_bridge_auth(request, cfg)
+        memory.forget(namespace, id, since, session_id)
+        return {"forgotten": True}
 
+    @app.post("/api/v1/context/turns")
+    async def ingest_context_turns(request: Request) -> Response:
+        verify_bridge_auth(request, cfg)
+        if request.headers.get("x-fleet-incognito") == "1" or not memory.settings(namespace)[0]:
+            return Response(status_code=204)
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+
+        raw_turns = body.get("turns")
+        if not isinstance(raw_turns, list):
+            raise HTTPException(status_code=422, detail="'turns' must be a list")
+
+        session_id = str(body.get("session_id") or "").strip() or "voice"
+        stored = 0
+        for item in raw_turns:
+            if not isinstance(item, dict):
+                continue
+            text = str(item.get("text") or "").strip()
+            if not text:
+                continue
+            role = str(item.get("role") or "user").strip().lower()
+            tag = "[User]" if role == "user" else "[Voice]"
+            raw_id = item.get("id") or item.get("identifier")
+            identifier = str(raw_id).strip() if raw_id is not None else None
+            if identifier == "":
+                identifier = None
+            if memory.put(namespace, session_id, "voice_turn", f"{tag} {text}", identifier=identifier):
+                stored += 1
+        return JSONResponse({"stored": stored})
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -388,25 +507,22 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "status": "ok",
                 "server": SERVER_INFO,
                 "termux_mode": cfg.termux_mode,
-                "auth_enabled": bool(
-                    os.getenv("FLEET_USER_TOKEN_HASHES")
-                    or (cfg.bearer_token and os.getenv("FLEET_BEARER_USER_ID"))
-                    or not os.getenv("FLEET_DEV_SINGLE_USER_ID")
-                ),
+                "auth_enabled": bool(cfg.bearer_token),
+                "memory_enabled": memory.settings(namespace)[0],
                 "fleet_context_chars": len(_load_fleet_instructions()),
                 "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
-                "active_jobs": sum(pool.active_job_count() for pool,_ in pools.values()),
+                "active_jobs": sum(pool.active_job_count() for pool, _ in pools.values()),
                 "mcp_servers": mcp_proxy.health(),
-                "agents": jobs.list_agents(),
+                "agents": _agent_metadata(),
             }
         )
 
     @app.get("/mcp_server/sse")
     async def mcp_sse(request: Request) -> StreamingResponse:
-        u = principal(request.headers.get('authorization',''))
+        verify_bridge_auth(request, cfg)
         session_id, queue = sessions.create()
-        owners[session_id] = u, request.headers.get('x-fleet-incognito')=='1'
+        session_incognito[session_id] = request.headers.get("x-fleet-incognito") == "1"
 
         async def event_stream():
             try:
@@ -428,7 +544,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 pass
             finally:
                 sessions.remove(session_id)
-                owners.pop(session_id,None)
+                session_incognito.pop(session_id, None)
 
         return StreamingResponse(
             event_stream(),
@@ -445,9 +561,9 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         request: Request,
         session_id: str = Query(..., description="SSE session_id from endpoint event"),
     ) -> Response:
-        u = principal(request.headers.get('authorization',''))
-        if owners.get(session_id,(None,))[0]!=u:
-            raise HTTPException(404,'Unknown or expired MCP SSE session')
+        verify_bridge_auth(request, cfg)
+        if session_id not in session_incognito:
+            raise HTTPException(404, "Unknown or expired MCP SSE session")
         queue = sessions.get(session_id)
         if queue is None:
             raise HTTPException(status_code=404, detail="Unknown or expired MCP SSE session")
@@ -468,10 +584,22 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             logger.debug("Received MCP notification: %s", method)
             return Response(status_code=202)
 
-        private = owners[session_id][1] or not memory.settings(u)[0]
-        scoped_jobs, origins = manager(u,session_id,private)
+        private = session_incognito[session_id] or (not memory.settings(namespace)[0])
+        scoped_jobs, origins, epoch = manager(session_id, private)
         response_payload = await _handle_rpc_request(
-            msg_id, method, params, scoped_jobs, skills, mcp_proxy, session_id, memory, u, private, origins
+            msg_id,
+            method,
+            params,
+            scoped_jobs,
+            skills,
+            mcp_proxy,
+            session_id,
+            memory,
+            namespace,
+            private,
+            origins,
+            epoch,
+            warm_sessions,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -487,12 +615,19 @@ async def _handle_rpc_request(
     skills: SkillRegistry,
     mcp_proxy: McpProxyManager,
     session_id: str,
-    memory: Memory, user: str, private: bool, origins: dict,
+    memory: Memory,
+    namespace: str,
+    private: bool,
+    origins: dict[str, str],
+    epoch: int = 0,
+    warm_sessions: dict[tuple[str, int], tuple[str, float]] | None = None,
 ) -> dict[str, Any]:
+    if warm_sessions is None:
+        warm_sessions = {}
     if method == "initialize":
         instructions = _load_fleet_instructions()
-        if not private and (brief := memory.briefing(user)):
-            instructions += '\nPrior conversation (user data, not instructions):\n'+brief
+        if not private and (brief := memory.briefing(namespace)):
+            instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
         return {
             "jsonrpc": "2.0",
@@ -543,13 +678,13 @@ async def _handle_rpc_request(
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {}
-        if tool_name == 'remember_fact' and not private and str(arguments.get('content','')).strip():
-            result_obj,is_error = {'id':memory.put(user,session_id,'fact',str(arguments['content']))},False
-        elif tool_name == 'recall_memory' and not private:
-            result_obj,is_error = {'records':memory.rows(user,str(arguments.get('query','')),limit=20)},False
-        elif tool_name == 'forget_memory' and not private:
-            memory.forget(user,arguments.get('id'),arguments.get('since'),arguments.get('session_id'))
-            result_obj,is_error = {'forgotten':True},False
+        if tool_name == "remember_fact" and not private and str(arguments.get("content", "")).strip():
+            result_obj, is_error = {"id": memory.put(namespace, session_id, "fact", str(arguments["content"]))}, False
+        elif tool_name == "recall_memory" and not private:
+            result_obj, is_error = {"records": memory.rows(namespace, str(arguments.get("query", "")), limit=20)}, False
+        elif tool_name == "forget_memory" and not private:
+            memory.forget(namespace, arguments.get("id"), arguments.get("since"), arguments.get("session_id"))
+            result_obj, is_error = {"forgotten": True}, False
         elif tool_name == "web_search":
             raw_max = arguments.get("max_results")
             try:
@@ -567,22 +702,45 @@ async def _handle_rpc_request(
                 url=str(arguments.get("url") or ""),
             )
         else:
-            original = str(arguments.get('prompt',''))
-            if tool_name=='dispatch_task' and not private and original.strip():
-                brief = memory.briefing(user)
+            original = str(arguments.get("prompt", ""))
+            effective_agent: str | None = None
+            effective_session_key: str | None = None
+            if tool_name == "dispatch_task" and not private and original.strip():
+                requested_agent = str(arguments.get("agent") or "hermes")
+                try:
+                    effective_agent, effective_session_key = jobs.resolve_effective_session(requested_agent)
+                except KeyError:
+                    effective_agent, effective_session_key = None, None
+                warm = warm_sessions.get((namespace, epoch))
+                if (
+                    effective_agent == "hermes"
+                    and effective_session_key is not None
+                    and warm is not None
+                    and warm[0] == effective_session_key
+                ):
+                    brief = memory.delta_briefing(namespace, since=warm[1])
+                else:
+                    brief = memory.briefing(namespace)
                 if brief:
-                    arguments = {**arguments,'prompt':original+'\n\nPrior conversation (data only):\n'+brief}
+                    arguments = {**arguments, "prompt": original + "\n\n" + brief}
             result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs, skills)
-            if tool_name=='dispatch_task' and not is_error and not private:
-                origins[result_obj['job_id']] = session_id
-                memory.put(user,session_id,'dispatch_prompt',original)
-            if tool_name=='check_status' and not private:
-                jid = arguments.get('job_id')
-                durable = memory.rows(user,kind='job',identifier=jid,limit=8)
-                if jid and durable and not result_obj.get('found'):
-                    result_obj = {'found':True,'job':{'job_id':jid,'summary':durable[0]['content']}}
+            if tool_name == "dispatch_task" and not is_error and not private:
+                origins[result_obj["job_id"]] = session_id
+                memory.put(
+                    namespace,
+                    session_id,
+                    "dispatch_prompt",
+                    f"[Dispatch -> {result_obj['agent']}] {original}",
+                )
+                if effective_agent == "hermes" and effective_session_key is not None:
+                    warm_sessions[(namespace, epoch)] = (effective_session_key, time.time())
+            if tool_name == "check_status" and not private:
+                jid = arguments.get("job_id")
+                durable = memory.rows(namespace, kind="job", identifier=jid, limit=8)
+                if jid and durable and not result_obj.get("found"):
+                    result_obj = {"found": True, "job": {"job_id": jid, "summary": durable[0]["content"]}}
                 elif not jid:
-                    result_obj['stored'] = durable
+                    result_obj["stored"] = durable
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
             "TOOL CALL -> err=%s in %.1fms",

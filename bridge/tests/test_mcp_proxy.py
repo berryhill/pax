@@ -229,7 +229,7 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
     )
 
     monkeypatch.setenv("FLEET_BEARER_TOKEN", "test-termux-token")
-    monkeypatch.setenv("FLEET_BEARER_USER_ID", "termux-user")
+    monkeypatch.delenv("FLEET_BEARER_USER_ID", raising=False)
     monkeypatch.delenv("FLEET_DEV_SINGLE_USER_ID", raising=False)
     monkeypatch.delenv("FLEET_USER_TOKEN_HASHES", raising=False)
 
@@ -273,18 +273,21 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
             # 4. Direct RPC tool checks via server handler (tools/list, web_search, web_fetch SSRF, manage_skills)
             from fleet_bridge.server import _handle_rpc_request
 
+            scoped_jobs, origins, epoch = app.state.get_manager("sess-1", True)
+
             tools_resp = await _handle_rpc_request(
                 1,
                 "tools/list",
                 {},
-                app.state.jobs,
+                scoped_jobs,
                 app.state.skills,
                 app.state.mcp_proxy,
                 "sess-1",
                 app.state.memory,
-                "termux-user",
+                "default",
                 True,
-                {},
+                origins,
+                epoch,
             )
             tool_names = {t["name"] for t in tools_resp["result"]["tools"]}
             assert {"web_search", "web_fetch", "manage_skills"}.issubset(tool_names)
@@ -293,14 +296,15 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
                 2,
                 "tools/call",
                 {"name": "web_search", "arguments": {"query": "voicerr termux"}},
-                app.state.jobs,
+                scoped_jobs,
                 app.state.skills,
                 app.state.mcp_proxy,
                 "sess-1",
                 app.state.memory,
-                "termux-user",
+                "default",
                 True,
-                {},
+                origins,
+                epoch,
             )
             assert search_resp["result"]["isError"] is False
             search_payload = json.loads(search_resp["result"]["content"][0]["text"])
@@ -310,14 +314,15 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
                 3,
                 "tools/call",
                 {"name": "web_fetch", "arguments": {"url": "http://127.0.0.1:8765/health"}},
-                app.state.jobs,
+                scoped_jobs,
                 app.state.skills,
                 app.state.mcp_proxy,
                 "sess-1",
                 app.state.memory,
-                "termux-user",
+                "default",
                 True,
-                {},
+                origins,
+                epoch,
             )
             assert ssrf_resp["result"]["isError"] is True
             ssrf_payload = json.loads(ssrf_resp["result"]["content"][0]["text"])
@@ -327,14 +332,15 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
                 4,
                 "tools/call",
                 {"name": "manage_skills", "arguments": {"action": "load", "name": "deep-research"}},
-                app.state.jobs,
+                scoped_jobs,
                 app.state.skills,
                 app.state.mcp_proxy,
                 "sess-1",
                 app.state.memory,
-                "termux-user",
+                "default",
                 True,
-                {},
+                origins,
+                epoch,
             )
             assert skill_resp["result"]["isError"] is False
             skill_payload = json.loads(skill_resp["result"]["content"][0]["text"])

@@ -49,11 +49,24 @@ class McpClientManager(
 
     private var eventSource: EventSource? = null
     private var endpoint: String? = null
+    private val fallbackSessionId: String = java.util.UUID.randomUUID().toString()
     @Volatile
     private var isInitialized = false
     @Volatile
     var serverInstructions: String? = null
         private set
+
+    val currentSessionId: String
+        get() {
+            val ep = endpoint ?: return fallbackSessionId
+            val targetUrl = if (ep.startsWith("http://") || ep.startsWith("https://")) ep else "$baseUrl$ep"
+            return try {
+                targetUrl.toHttpUrl().queryParameter("session_id")?.takeIf { it.isNotBlank() }
+                    ?: fallbackSessionId
+            } catch (_: Exception) {
+                fallbackSessionId
+            }
+        }
     private val nextRequestId = AtomicInteger(1)
     private val pendingRequests = ConcurrentHashMap<Int, CompletableDeferred<JsonRpcResponse>>()
 
@@ -427,13 +440,83 @@ class McpClientManager(
     }
 }
 
+data class VoiceContextTurn(
+    val id: String,
+    val role: String,
+    val text: String,
+    val ts: Double
+)
+
+internal fun isLoopbackHost(host: String): Boolean {
+    val normalized = host.trim().lowercase()
+    return normalized == "127.0.0.1" || normalized == "localhost" || normalized == "::1"
+}
+
 internal fun verifiedFleetRequest(request: Request, origin: HttpUrl, token: String?, privateMode: Boolean): Request {
     val url = request.url
-    if (url.host != origin.host || url.scheme != origin.scheme || url.port != origin.port || token.isNullOrBlank()) {
+    val sameOrigin = url.host == origin.host && url.scheme == origin.scheme && url.port == origin.port
+    val tokenOk = !token.isNullOrBlank() || isLoopbackHost(origin.host)
+    if (!sameOrigin || !tokenOk) {
         throw java.io.IOException("Verified Fleet credentials and a same-origin endpoint are required")
     }
-    return request.newBuilder().header("Authorization", "Bearer $token")
-        .header("X-Fleet-Incognito", if (privateMode) "1" else "0").build()
+    val builder = request.newBuilder()
+        .header("X-Fleet-Incognito", if (privateMode) "1" else "0")
+    if (!token.isNullOrBlank()) {
+        builder.header("Authorization", "Bearer $token")
+    } else {
+        builder.removeHeader("Authorization")
+    }
+    return builder.build()
+}
+
+internal fun postFleetContextTurns(
+    sharedHttpClient: OkHttpClient,
+    baseUrl: String,
+    bearerToken: String?,
+    incognito: Boolean,
+    sessionId: String,
+    turns: List<VoiceContextTurn>
+) {
+    if (incognito || turns.isEmpty()) return
+    try {
+        val normalizedBase = baseUrl.trim().trimEnd('/')
+        val origin = normalizedBase.toHttpUrl()
+        val turnsArray = org.json.JSONArray()
+        for (turn in turns) {
+            val trimmed = turn.text.trim()
+            if (trimmed.isEmpty()) continue
+            turnsArray.put(
+                org.json.JSONObject()
+                    .put("id", turn.id)
+                    .put("role", turn.role)
+                    .put("text", trimmed)
+                    .put("ts", turn.ts)
+            )
+        }
+        if (turnsArray.length() == 0) return
+        val payload = org.json.JSONObject()
+            .put("session_id", sessionId)
+            .put("turns", turnsArray)
+            .toString()
+        val rawRequest = Request.Builder()
+            .url("$normalizedBase/api/v1/context/turns")
+            .header("Content-Type", "application/json")
+            .post(payload.toRequestBody("application/json".toMediaType()))
+            .build()
+        val verified = verifiedFleetRequest(rawRequest, origin, bearerToken, privateMode = false)
+        sharedHttpClient.newBuilder()
+            .followRedirects(false)
+            .build()
+            .newCall(verified)
+            .execute()
+            .use { response ->
+                if (!response.isSuccessful && response.code != 204) {
+                    Log.w("McpClientManager", "Context turn sync returned HTTP ${response.code}")
+                }
+            }
+    } catch (e: Exception) {
+        Log.w("McpClientManager", "Context turn sync dropped: ${e.message}")
+    }
 }
 
 class McpException(message: String, cause: Throwable? = null) : Exception(message, cause)

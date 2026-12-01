@@ -25,7 +25,10 @@ class BridgeConfig:
     hermes_bin: str = "hermes"
     hermes_session: str = "voice-router"
     hermes_doer_session: str = "voice-doer"
+    hermes_rotate_daily: bool = True
     hermes_run_budget_sec: int = 240
+    context_namespace: str = "default"
+    memory_chars: int = 3200
     agy_bin: str = "agy"
     agy_timeout_sec: int = 240
     agy_effort: str = "low"
@@ -97,7 +100,12 @@ class BridgeConfig:
             hermes_bin=os.environ.get("HERMES_BIN", "hermes"),
             hermes_session=os.environ.get("HERMES_VOICE_SESSION", "voice-router"),
             hermes_doer_session=os.environ.get("HERMES_DOER_SESSION", "voice-doer"),
+            hermes_rotate_daily=os.environ.get("HERMES_ROTATE_DAILY", "1").lower()
+            in ("1", "true", "yes"),
             hermes_run_budget_sec=int(os.environ.get("HERMES_RUN_BUDGET_SEC", "240")),
+            context_namespace=os.environ.get("FLEET_CONTEXT_NAMESPACE", "default").strip()
+            or "default",
+            memory_chars=max(1, min(16384, int(os.environ.get("FLEET_MEMORY_CHARS", "3200")))),
             agy_bin=agy_bin,
             agy_timeout_sec=int(os.environ.get("AGY_TIMEOUT_SEC", "240")),
             agy_effort=os.environ.get("AGY_EFFORT", "low").strip(),
