@@ -87,6 +87,8 @@ import uk.co.mrsheep.halive.ui.fleet.JobDetailBottomSheet
 import uk.co.mrsheep.halive.ui.history.HistoryFilter
 import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
 import uk.co.mrsheep.halive.ui.history.TranscriptTurnMapper
+import uk.co.mrsheep.halive.ui.pairing.PairingUiFormatter
+import uk.co.mrsheep.halive.ui.pairing.QrScannerActivity
 import uk.co.mrsheep.halive.ui.profiles.ProfileEditorBottomSheet
 import uk.co.mrsheep.halive.ui.profiles.ProfilesTabRenderer
 import uk.co.mrsheep.halive.ui.settings.SettingsTabRenderer
@@ -236,6 +238,30 @@ class MainActivity : AppCompatActivity() {
     private var pendingSourceType: VideoSourceType? = null
     // Track if current permission request is from auto-start (to handle denial differently)
     private var isAutoStartPermissionRequest = false
+
+    // Activity Result Launcher for adding a subsequent paired workstation via QR / URI paste
+    private val addMachineQrLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == RESULT_OK) {
+            val app = application as HAGeminiApp
+            app.reloadFleetConfig()
+            refreshPaxHeaderBadges()
+            renderSettingsTab()
+            refreshFleetJobsStripFromBridge()
+
+            val data = result.data
+            val bridgeName = data?.getStringExtra(QrScannerActivity.RESULT_BRIDGE_NAME).orEmpty()
+            val runtimes = data?.getStringArrayListExtra(QrScannerActivity.RESULT_RUNTIMES)
+                ?: ArrayList(FleetConfig.DEFAULT_RUNTIMES)
+            val label = bridgeName.ifBlank { "Machine" }
+            Toast.makeText(
+                this,
+                "Added $label (${PairingUiFormatter.formatRuntimes(runtimes)})",
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
 
     // Activity Result Launcher for camera permission
     private val requestCameraPermissionLauncher = registerForActivityResult(
@@ -956,8 +982,10 @@ class MainActivity : AppCompatActivity() {
 
     private fun refreshPaxHeaderBadges() {
         val app = application as HAGeminiApp
+        val activeBridge = FleetConfig.getActiveBridge(this)
         val url = app.fleetBaseUrl.orEmpty()
         bridgeModeLabel.text = when {
+            activeBridge != null && activeBridge.name.isNotBlank() -> activeBridge.name
             url.contains("127.0.0.1") || url.contains("localhost") -> "Termux Local"
             url.isNotBlank() -> url.removePrefix("http://").removePrefix("https://").substringBefore("/")
             else -> "Not configured"
@@ -1297,7 +1325,18 @@ class MainActivity : AppCompatActivity() {
             },
             onRefreshHeader = { refreshPaxHeaderBadges() },
             onRefreshQuickMessages = { populateQuickMessageChips() },
-            onShowCrashLogs = { showCrashLogsQuickDialog() }
+            onShowCrashLogs = { showCrashLogsQuickDialog() },
+            onAddMachine = { focusPaste ->
+                addMachineQrLauncher.launch(
+                    QrScannerActivity.createIntent(
+                        context = this,
+                        title = "Add Machine — Scan QR Code",
+                        subtitle = "Run 'pax-bridge pair' on your workstation and scan the QR code. Your existing Gemini API key is reused automatically.",
+                        setActive = true,
+                        focusPaste = focusPaste
+                    )
+                )
+            }
         )
     }
 
