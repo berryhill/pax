@@ -44,6 +44,12 @@ data class SharedProfile(
     val enableProactivity: Boolean = false,
     @SerialName("thinking_level")
     val thinkingLevel: String = "minimal",
+    @SerialName("pinned_skills")
+    val pinnedSkills: List<String> = emptyList(),
+    @SerialName("disabled_skills")
+    val disabledSkills: List<String> = emptyList(),
+    @SerialName("skill_activation_mode")
+    val skillActivationMode: String = "DEFAULT",
     @SerialName("last_modified")
     val lastModified: String? = null,
     @SerialName("modified_by")

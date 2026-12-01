@@ -87,6 +87,8 @@ data class Profile(
         "auto_start_chat" to autoStartChat,
         "initial_message" to initialMessageToAgent,
         "interruptable" to interruptable,
+        "enable_affective_dialog" to enableAffectiveDialog,
+        "enable_proactivity" to enableProactivity,
         "thinking_level" to thinkingLevel,
         "pinned_skills" to pinnedSkills.toList(),
         "disabled_skills" to disabledSkills.toList(),
@@ -141,7 +143,16 @@ data class Profile(
                 autoStartChat = shared.autoStartChat,
                 initialMessageToAgent = shared.initialMessage,
                 interruptable = shared.interruptable,
+                enableAffectiveDialog = shared.enableAffectiveDialog,
+                enableProactivity = shared.enableProactivity,
                 thinkingLevel = shared.thinkingLevel,
+                pinnedSkills = shared.pinnedSkills.toSet(),
+                disabledSkills = shared.disabledSkills.toSet(),
+                skillActivationMode = try {
+                    SkillActivationMode.valueOf(shared.skillActivationMode)
+                } catch (_: Exception) {
+                    SkillActivationMode.DEFAULT
+                },
                 source = ProfileSource.SHARED,
                 lastModified = shared.lastModified,
                 modifiedBy = shared.modifiedBy,

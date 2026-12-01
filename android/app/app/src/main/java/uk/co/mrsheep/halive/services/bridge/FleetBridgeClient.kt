@@ -35,7 +35,15 @@ data class BridgeSkillSummary(
     val description: String = "",
     val category: String = "",
     val source: String = "",
-    val tags: List<String> = emptyList()
+    val tags: List<String> = emptyList(),
+    val locality: String = "local-bridge",
+    val defaultActive: Boolean = false,
+    val promptBudgetTier: String = "on-demand",
+    val requiredLocalTools: List<String> = emptyList(),
+    val requiredMcp: List<String> = emptyList(),
+    val ready: Boolean = true,
+    val missingMcp: List<String> = emptyList(),
+    val missingLocalTools: List<String> = emptyList()
 )
 
 data class BridgeSkillDetail(
@@ -45,7 +53,14 @@ data class BridgeSkillDetail(
     val source: String = "",
     val tags: List<String> = emptyList(),
     val content: String = "",
-    val path: String? = null
+    val path: String? = null,
+    val locality: String = "local-bridge",
+    val defaultActive: Boolean = false,
+    val requiredLocalTools: List<String> = emptyList(),
+    val requiredMcp: List<String> = emptyList(),
+    val ready: Boolean = true,
+    val missingMcp: List<String> = emptyList(),
+    val missingLocalTools: List<String> = emptyList()
 )
 
 data class BridgeJob(
@@ -279,11 +294,18 @@ class FleetBridgeClient(
 
     suspend fun listSkills(
         query: String? = null,
-        category: String? = null
+        category: String? = null,
+        locality: String? = null,
+        localTools: Collection<String>? = null
     ): Result<List<BridgeSkillSummary>> = runCatching {
         val obj = executeJson(
             pathSegments = listOf("api", "v1", "skills"),
-            queryParams = mapOf("q" to query, "category" to category)
+            queryParams = mapOf(
+                "q" to query,
+                "category" to category,
+                "locality" to locality,
+                "local_tools" to localTools?.joinToString(",")
+            )
         )
         val arr = (obj["skills"] as? JsonArray) ?: (obj["items"] as? JsonArray) ?: JsonArray(emptyList())
         arr.mapNotNull { elem ->
@@ -294,13 +316,24 @@ class FleetBridgeClient(
                 description = item.str("description").orEmpty(),
                 category = item.str("category").orEmpty(),
                 source = item.str("source").orEmpty(),
-                tags = item.strList("tags")
+                tags = item.strList("tags"),
+                locality = item.str("locality") ?: "local-bridge",
+                defaultActive = item.bool("default_active") ?: false,
+                promptBudgetTier = item.str("prompt_budget_tier") ?: "on-demand",
+                requiredLocalTools = item.strList("required_local_tools"),
+                requiredMcp = item.strList("required_mcp"),
+                ready = item.bool("ready") ?: true,
+                missingMcp = item.strList("missing_mcp"),
+                missingLocalTools = item.strList("missing_local_tools")
             )
         }
     }
 
-    suspend fun getSkill(name: String): Result<BridgeSkillDetail> = runCatching {
-        val obj = executeJson(pathSegments = listOf("api", "v1", "skills", name))
+    suspend fun getSkill(name: String, localTools: Collection<String>? = null): Result<BridgeSkillDetail> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "skills", name),
+            queryParams = mapOf("local_tools" to localTools?.joinToString(","))
+        )
         val target = (obj["skill"] as? JsonObject) ?: obj
         BridgeSkillDetail(
             name = target.str("name") ?: name,
@@ -309,7 +342,14 @@ class FleetBridgeClient(
             source = target.str("source").orEmpty(),
             tags = target.strList("tags"),
             content = target.str("content") ?: target.str("instructions") ?: target.str("body").orEmpty(),
-            path = target.str("path")
+            path = target.str("path"),
+            locality = target.str("locality") ?: "local-bridge",
+            defaultActive = target.bool("default_active") ?: false,
+            requiredLocalTools = target.strList("required_local_tools"),
+            requiredMcp = target.strList("required_mcp"),
+            ready = target.bool("ready") ?: true,
+            missingMcp = target.strList("missing_mcp"),
+            missingLocalTools = target.strList("missing_local_tools")
         )
     }
 
