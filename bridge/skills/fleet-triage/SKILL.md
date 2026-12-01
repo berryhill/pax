@@ -23,7 +23,7 @@ Use this procedure to decide whether to handle a request directly on-device or d
    - If a remote host is asleep or Tailscale is offline, report that cleanly and offer what can be done locally on-device.
 3. **Pick ONE primary target per question** instead of shotgunning multiple parallel dispatches at once:
    - Local or remote codebase / Antigravity coding & GitHub tasks → `agy` or `agy_workstation`.
-   - Direct 1:1 message to a named remote specialist profile (e.g., `wren` / `wren-ashford`) → dispatch directly to that specialist agent (never bounce through `remote_hermes` / gateway).
+   - Direct 1:1 message to a named remote specialist profile (e.g., `alice` / `alice-ops`) → dispatch directly to that specialist agent (never bounce through `remote_hermes` / gateway).
    - Gateway or workstation-wide orchestration (Kanban task board, Slack gateway, dispatch pump, cross-agent status/coordination) → `remote_hermes` (or `hermes` if local).
 4. **Never send two agents to inspect the same host simultaneously.**
 5. **Track incoming `[Fleet update]` labels carefully:** each update names both the agent and the exact original question it answered, plus any jobs still running. Summarize the completed answer in 2–3 clear spoken sentences and mention briefly if another job is still in progress.

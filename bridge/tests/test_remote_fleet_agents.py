@@ -39,43 +39,43 @@ def test_remote_hermes_adapter_cmd_construction_and_validation(monkeypatch):
     monkeypatch.setattr(adapters, "datetime", FakeDatetimeModule)
 
     adapter = RemoteHermesAdapter(
-        name="wren-ashford",
-        ssh_host="silas@workstation.ts.net",
+        name="alice-ops",
+        ssh_host="operator@workstation.ts.net",
         remote_hermes_bin="~/.local/bin/hermes",
-        profile="wren-ashford",
-        aliases=("wren",),
+        profile="alice-ops",
+        aliases=("alice",),
         workdir="~/code/voicerr",
-        session_prefix="voice-wren",
+        session_prefix="voice-alice",
         rotate_daily=True,
     )
     assert adapter.info.available is True
-    assert adapter.info.profile == "wren-ashford"
-    assert adapter.info.aliases == ("wren",)
+    assert adapter.info.profile == "alice-ops"
+    assert adapter.info.aliases == ("alice",)
 
     cmd = adapter.build_remote_cmd(skills=["fleet-triage", "../bad;rm -rf /"])
-    assert "~/.local/bin/hermes -p wren-ashford chat -Q --query-file - --format stream-json" in cmd
+    assert "~/.local/bin/hermes -p alice-ops chat -Q --query-file - --format stream-json" in cmd
     assert '--in "$HOME"/code/voicerr' in cmd
-    assert "--continue voice-wren-2026-11-30 --create-if-missing" in cmd
+    assert "--continue voice-alice-2026-11-30 --create-if-missing" in cmd
     assert "-s fleet-triage" in cmd
     assert "bad" not in cmd
 
     # Default profile (no -p) and oneshot (--source tool)
-    silas = RemoteHermesAdapter(
-        name="silas",
-        ssh_host="silas@workstation.ts.net",
+    gateway = RemoteHermesAdapter(
+        name="gateway",
+        ssh_host="operator@workstation.ts.net",
         remote_hermes_bin="~/.local/bin/hermes",
     )
-    silas_cmd = silas.build_remote_cmd()
-    assert " -p " not in silas_cmd
-    assert "--source tool" in silas_cmd
-    assert "--format stream-json" in silas_cmd
+    gateway_cmd = gateway.build_remote_cmd()
+    assert " -p " not in gateway_cmd
+    assert "--source tool" in gateway_cmd
+    assert "--format stream-json" in gateway_cmd
 
     # Strict validation rejects unsafe profile / name / alias / session values
-    for bad in ("wren; id", "$(whoami)", "-bad", "a/b", "wren ashford", ""):
+    for bad in ("alice; id", "$(whoami)", "-bad", "a/b", "alice ops", ""):
         if bad != "":
             with pytest.raises(ValueError):
                 RemoteHermesAdapter(
-                    name="wren",
+                    name="alice",
                     ssh_host="host",
                     profile=bad,
                 )
@@ -97,16 +97,16 @@ async def test_remote_hermes_adapter_direct_ssh_execution_and_stream_progress(tm
         f'with open({str(trace_file)!r}, "a", encoding="utf-8") as fh:\n'
         '    fh.write(json.dumps({"argv": sys.argv[1:], "prompt": prompt}) + "\\n")\n'
         'print(json.dumps({"type": "tool_use", "name": "read_file"}))\n'
-        'print(json.dumps({"type": "result", "text": "Direct reply from Wren"}))\n'
+        'print(json.dumps({"type": "result", "text": "Direct reply from Alice"}))\n'
     )
     ssh_stub.chmod(0o700)
     monkeypatch.setattr(shutil, "which", lambda name: str(ssh_stub) if name == "ssh" else None)
 
     adapter = RemoteHermesAdapter(
-        name="wren-ashford",
-        ssh_host="silas@workstation.ts.net",
-        profile="wren-ashford",
-        aliases=("wren",),
+        name="alice-ops",
+        ssh_host="operator@workstation.ts.net",
+        profile="alice-ops",
+        aliases=("alice",),
     )
 
     progress_steps: list[str] = []
@@ -115,15 +115,15 @@ async def test_remote_hermes_adapter_direct_ssh_execution_and_stream_progress(tm
         on_progress=progress_steps.append,
         skills=["deep-research"],
     )
-    assert output == "Direct reply from Wren"
-    assert "connecting to wren-ashford" in progress_steps
+    assert output == "Direct reply from Alice"
+    assert "connecting to alice-ops" in progress_steps
     assert "reading files" in progress_steps
 
     trace = json.loads(trace_file.read_text(encoding="utf-8").strip())
     argv = trace["argv"]
-    assert "silas@workstation.ts.net" in argv
+    assert "operator@workstation.ts.net" in argv
     remote_cmd = argv[-1]
-    assert "-p wren-ashford" in remote_cmd
+    assert "-p alice-ops" in remote_cmd
     assert "-s deep-research" in remote_cmd
     assert "Summarize the latest brief" in trace["prompt"]
 
@@ -136,15 +136,15 @@ async def test_remote_hermes_adapter_plain_text_fallback_and_gateway_only(tmp_pa
     monkeypatch.setattr(shutil, "which", lambda name: str(ssh_stub) if name == "ssh" else None)
 
     adapter = RemoteHermesAdapter(
-        name="ada-vector",
-        ssh_host="silas@workstation.ts.net",
-        profile="ada-vector",
+        name="bob-research",
+        ssh_host="operator@workstation.ts.net",
+        profile="bob-research",
     )
     assert await adapter.run("hello") == "Plain text remote response"
 
     gw_only = RemoteHermesAdapter(
         name="board-bot",
-        ssh_host="silas@workstation.ts.net",
+        ssh_host="operator@workstation.ts.net",
         profile="board-bot",
         gateway_only=True,
     )
@@ -161,13 +161,13 @@ def test_multi_agent_config_loading_and_env_parsing(tmp_path: Path, monkeypatch)
             {
                 "agents": [
                     {
-                        "name": "wren-ashford",
-                        "profile": "wren-ashford",
-                        "aliases": ["wren"],
-                        "description": "Wren specialist",
+                        "name": "alice-ops",
+                        "profile": "alice-ops",
+                        "aliases": ["alice"],
+                        "description": "Alice specialist",
                     },
                     {
-                        "name": "elena-mendoza",
+                        "name": "carol-review",
                         "requires_approval": True,
                     },
                     {
@@ -188,40 +188,40 @@ def test_multi_agent_config_loading_and_env_parsing(tmp_path: Path, monkeypatch)
 
     loaded = load_remote_agents_file(
         agents_file,
-        default_ssh_host="silas@workstation.ts.net",
+        default_ssh_host="operator@workstation.ts.net",
         default_remote_bin="~/.local/bin/hermes",
     )
     by_name = {s.name: s for s in loaded}
-    assert set(by_name) == {"wren-ashford", "elena-mendoza", "alt-host-bot"}
-    assert by_name["wren-ashford"].aliases == ("wren",)
-    assert by_name["elena-mendoza"].profile == "elena-mendoza"
-    assert by_name["elena-mendoza"].aliases == ("elena",)
-    assert by_name["elena-mendoza"].requires_approval is True
+    assert set(by_name) == {"alice-ops", "carol-review", "alt-host-bot"}
+    assert by_name["alice-ops"].aliases == ("alice",)
+    assert by_name["carol-review"].profile == "carol-review"
+    assert by_name["carol-review"].aliases == ("carol",)
+    assert by_name["carol-review"].requires_approval is True
     assert by_name["alt-host-bot"].ssh_host == "ops@other-host.ts.net"
     assert by_name["alt-host-bot"].gateway_only is True
 
     # Env parsing with unambiguous & ambiguous short aliases
     env_specs = parse_remote_profiles_env(
-        "wren=wren-ashford,ada-vector,john-doe,john-smith,xander",
-        default_ssh_host="silas@workstation.ts.net",
+        "alice=alice-ops,bob-research,john-doe,john-smith,dave",
+        default_ssh_host="operator@workstation.ts.net",
     )
     env_by_name = {s.name: s for s in env_specs}
-    assert env_by_name["wren-ashford"].aliases == ("wren",)
-    assert env_by_name["ada-vector"].aliases == ("ada",)
+    assert env_by_name["alice-ops"].aliases == ("alice",)
+    assert env_by_name["bob-research"].aliases == ("bob",)
     # Ambiguous first token 'john' should not be auto-assigned
     assert "john" not in env_by_name["john-doe"].aliases
     assert "john" not in env_by_name["john-smith"].aliases
-    assert env_by_name["xander"].aliases == ()
+    assert env_by_name["dave"].aliases == ()
 
     # BridgeConfig.from_env merges file + env with file precedence
-    monkeypatch.setenv("FLEET_REMOTE_SSH_HOST", "silas@workstation.ts.net")
-    monkeypatch.setenv("FLEET_REMOTE_AGENT_NAME", "silas")
+    monkeypatch.setenv("FLEET_REMOTE_SSH_HOST", "operator@workstation.ts.net")
+    monkeypatch.setenv("FLEET_REMOTE_AGENT_NAME", "gateway")
     monkeypatch.setenv("FLEET_AGENTS_FILE", str(agents_file))
-    monkeypatch.setenv("FLEET_REMOTE_PROFILES", "wren-ashford,xander")
+    monkeypatch.setenv("FLEET_REMOTE_PROFILES", "alice-ops,dave")
     cfg = BridgeConfig.from_env()
     cfg_by_name = {s.name: s for s in cfg.remote_agents}
-    assert set(cfg_by_name) == {"wren-ashford", "elena-mendoza", "alt-host-bot", "xander"}
-    assert cfg_by_name["wren-ashford"].description == "Wren specialist"
+    assert set(cfg_by_name) == {"alice-ops", "carol-review", "alt-host-bot", "dave"}
+    assert cfg_by_name["alice-ops"].description == "Alice specialist"
 
 
 def test_parse_hermes_profile_list():
@@ -229,14 +229,14 @@ def test_parse_hermes_profile_list():
     NAME            STATUS
     ----            ------
     * default       active
-      wren-ashford  ready
-      ada-vector    ready
-      xander        ready
+      alice-ops  ready
+      bob-research    ready
+      dave        ready
     """
-    assert parse_hermes_profile_list(text_out) == ["wren-ashford", "ada-vector", "xander"]
+    assert parse_hermes_profile_list(text_out) == ["alice-ops", "bob-research", "dave"]
 
-    json_out = json.dumps({"profiles": [{"name": "default"}, {"name": "wren-ashford"}, {"name": "luca"}]})
-    assert parse_hermes_profile_list(json_out) == ["wren-ashford", "luca"]
+    json_out = json.dumps({"profiles": [{"name": "default"}, {"name": "alice-ops"}, {"name": "eve"}]})
+    assert parse_hermes_profile_list(json_out) == ["alice-ops", "eve"]
 
 
 @pytest.mark.asyncio
@@ -255,21 +255,21 @@ async def test_job_manager_alias_resolution_and_direct_dispatch(tmp_path: Path, 
     monkeypatch.setattr(shutil, "which", lambda name: str(ssh_stub) if name == "ssh" else None)
 
     cfg = BridgeConfig(
-        remote_ssh_host="silas@workstation.ts.net",
-        remote_agent_name="silas",
+        remote_ssh_host="operator@workstation.ts.net",
+        remote_agent_name="gateway",
         enable_doer=False,
         enable_agy=False,
         remote_agents=(
             RemoteAgentSpec(
-                name="wren-ashford",
-                profile="wren-ashford",
-                aliases=("wren",),
-                description="Wren specialist",
+                name="alice-ops",
+                profile="alice-ops",
+                aliases=("alice",),
+                description="Alice specialist",
             ),
             RemoteAgentSpec(
-                name="elena-mendoza",
-                profile="elena-mendoza",
-                aliases=("elena",),
+                name="carol-review",
+                profile="carol-review",
+                aliases=("carol",),
                 requires_approval=True,
             ),
             RemoteAgentSpec(
@@ -288,43 +288,43 @@ async def test_job_manager_alias_resolution_and_direct_dispatch(tmp_path: Path, 
     jobs = JobManager(registry, on_update)
 
     # Alias and canonical resolution
-    assert jobs.resolve_agent("wren").info.name == "wren-ashford"
-    assert jobs.resolve_agent("WREN").info.name == "wren-ashford"
-    assert jobs.resolve_agent("wren-ashford").info.name == "wren-ashford"
-    assert jobs.resolve_agent("elena").info.name == "elena-mendoza"
+    assert jobs.resolve_agent("alice").info.name == "alice-ops"
+    assert jobs.resolve_agent("ALICE").info.name == "alice-ops"
+    assert jobs.resolve_agent("alice-ops").info.name == "alice-ops"
+    assert jobs.resolve_agent("carol").info.name == "carol-review"
     # Primary gateway agent remains directly callable and mapped to remote_hermes
-    assert jobs.resolve_agent("silas").info.name == "silas"
-    assert jobs.resolve_agent("remote_hermes").info.name == "silas"
+    assert jobs.resolve_agent("gateway").info.name == "gateway"
+    assert jobs.resolve_agent("remote_hermes").info.name == "gateway"
 
-    # Dispatching to 'wren' executes directly against '-p wren-ashford' (no silas hop)
-    rec = jobs.dispatch("wren", "Check the latest manuscript")
-    assert rec.agent == "wren-ashford"
+    # Dispatching to 'alice' executes directly against '-p alice-ops' (no gateway hop)
+    rec = jobs.dispatch("alice", "Check the latest manuscript")
+    assert rec.agent == "alice-ops"
     assert rec._task is not None
     await rec._task
     assert rec.status == "completed"
 
-    # Dispatching to 'silas' still works directly without -p
-    rec_silas = jobs.dispatch("silas", "Check Kanban board")
-    assert rec_silas.agent == "silas"
-    assert rec_silas._task is not None
-    await rec_silas._task
-    assert rec_silas.status == "completed"
+    # Dispatching to 'gateway' still works directly without -p
+    rec_gateway = jobs.dispatch("gateway", "Check Kanban board")
+    assert rec_gateway.agent == "gateway"
+    assert rec_gateway._task is not None
+    await rec_gateway._task
+    assert rec_gateway.status == "completed"
 
     # Dispatching to gateway_only raises clearly
     with pytest.raises(RuntimeError, match="gateway_only"):
         jobs.dispatch("gateway-only-bot", "hello")
 
     traces = [json.loads(line) for line in trace_file.read_text(encoding="utf-8").splitlines() if line.strip()]
-    wren_cmd = traces[0]["argv"][-1]
-    silas_cmd = traces[1]["argv"][-1]
-    assert "-p wren-ashford" in wren_cmd
-    assert " -p " not in silas_cmd
+    alice_cmd = traces[0]["argv"][-1]
+    gateway_cmd = traces[1]["argv"][-1]
+    assert "-p alice-ops" in alice_cmd
+    assert " -p " not in gateway_cmd
 
     # list_agents exposes metadata cleanly
     agents_list = {a["name"]: a for a in jobs.list_agents()}
-    assert agents_list["wren-ashford"]["aliases"] == ["wren"]
-    assert agents_list["wren-ashford"]["profile"] == "wren-ashford"
-    assert agents_list["elena-mendoza"]["requires_approval"] is True
+    assert agents_list["alice-ops"]["aliases"] == ["alice"]
+    assert agents_list["alice-ops"]["profile"] == "alice-ops"
+    assert agents_list["carol-review"]["requires_approval"] is True
     assert agents_list["gateway-only-bot"]["gateway_only"] is True
 
 
@@ -348,8 +348,8 @@ async def test_mcp_list_agents_and_tools_list_concise_roster(tmp_path: Path, mon
     )
 
     cfg = BridgeConfig(
-        remote_ssh_host="silas@workstation.ts.net",
-        remote_agent_name="silas",
+        remote_ssh_host="operator@workstation.ts.net",
+        remote_agent_name="gateway",
         enable_doer=False,
         enable_agy=False,
         remote_agents=many_specs,
@@ -372,7 +372,7 @@ async def test_mcp_list_agents_and_tools_list_concise_roster(tmp_path: Path, mon
         dispatch_desc = tools["dispatch_task"]["description"]
         agent_param_desc = tools["dispatch_task"]["inputSchema"]["properties"]["agent"]["description"]
 
-        assert "'silas'" in dispatch_desc
+        assert "'gateway'" in dispatch_desc
         assert "'specialist-01'" in dispatch_desc
         assert "'gw-locked'" not in dispatch_desc
         assert "call list_agents to see all" in dispatch_desc
@@ -393,7 +393,7 @@ async def test_mcp_list_agents_and_tools_list_concise_roster(tmp_path: Path, mon
         )
         payload = json.loads(list_resp["result"]["content"][0]["text"])
         listed = {a["name"]: a for a in payload["agents"]}
-        assert "silas" in listed
+        assert "gateway" in listed
         assert "specialist-14" in listed
         assert listed["specialist-01"]["aliases"] == ["spec01"]
         assert listed["gw-locked"]["gateway_only"] is True

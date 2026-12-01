@@ -36,7 +36,7 @@ def test_load_yaml_and_env_overrides(tmp_path: Path) -> None:
                 "cycle_delay_seconds: 12",
                 "supervisor_interval_seconds: 45",
                 "command_timeout_seconds: 90",
-                "default_agent_label: silas",
+                "default_agent_label: gateway",
                 "exclude_profiles:",
                 "  - fixture-agent-v1",
                 "extra_dispatch_args:",
@@ -63,7 +63,7 @@ def test_load_yaml_and_env_overrides(tmp_path: Path) -> None:
     assert cfg.supervisor_interval_seconds == 45.0
     assert cfg.command_timeout_seconds == 90.0
     assert cfg.reclaim_stale is False
-    assert cfg.default_agent_label == "silas"
+    assert cfg.default_agent_label == "gateway"
     assert cfg.exclude_profiles == ("fixture-agent-v1",)
     assert cfg.extra_dispatch_args == ("--verbose",)
 
@@ -72,7 +72,7 @@ def test_discover_agents_filters_profiles(tmp_path: Path) -> None:
     hermes_home = tmp_path / "hermes"
     profiles = hermes_home / "profiles"
     _create_profile(profiles, "doer", with_config=True)
-    _create_profile(profiles, "wren-ashford", with_config=True)
+    _create_profile(profiles, "alice-ops", with_config=True)
     _create_profile(profiles, "fixture-agent-v1", with_config=True)
     _create_profile(profiles, ".deleted", with_config=True)
     _create_profile(profiles, "incomplete-profile", with_config=False)
@@ -84,16 +84,16 @@ def test_discover_agents_filters_profiles(tmp_path: Path) -> None:
         include_default_agent=True,
         exclude_profiles=("fixture-agent-v1",),
     )
-    assert cfg.discover_agents() == ["default", "doer", "wren-ashford"]
+    assert cfg.discover_agents() == ["alice-ops", "default", "doer"]
 
     allowlisted = DispatchPumpConfig(
         hermes_home=hermes_home,
         dispatch_script=hermes_home / "scripts" / "dispatch.py",
         profile_root=profiles,
-        include_profiles=("wren-ashford", "doer"),
+        include_profiles=("alice-ops", "doer"),
         exclude_profiles=("doer",),
     )
-    assert allowlisted.discover_agents() == ["wren-ashford"]
+    assert allowlisted.discover_agents() == ["alice-ops"]
 
 
 def test_extract_safe_summary_strips_prompts_and_secrets() -> None:
@@ -145,7 +145,7 @@ def test_runner_once_invokes_dispatcher_and_supervisor(tmp_path: Path) -> None:
         supervisor_script=supervisor_script,
         profile_root=hermes_home / "profiles",
         concurrency=3,
-        default_agent_label="silas",
+        default_agent_label="gateway",
     )
 
     calls: list[list[str]] = []
@@ -174,7 +174,7 @@ def test_runner_once_invokes_dispatcher_and_supervisor(tmp_path: Path) -> None:
     assert "--concurrency" in calls[0] and "3" in calls[0]
     assert "--reclaim-stale" in calls[0]
     assert str(supervisor_script) in calls[2]
-    assert "silas:" in stdout.getvalue()
+    assert "gateway:" in stdout.getvalue()
     assert "doer:" in stdout.getvalue()
     assert stderr.getvalue() == ""
 

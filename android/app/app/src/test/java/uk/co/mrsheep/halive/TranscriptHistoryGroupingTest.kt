@@ -19,7 +19,7 @@ class TranscriptHistoryGroupingTest {
                 startedAtMs = nowMs - 60_000L,
                 updatedAtMs = nowMs - 30_000L,
                 turnCount = 6,
-                preview = "Checking Aegis status and camera view",
+                preview = "Checking build pipeline status and camera view",
                 starred = true,
                 hasToolCalls = true,
                 hasVision = true

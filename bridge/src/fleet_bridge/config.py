@@ -49,7 +49,7 @@ class RemoteAgentSpec:
 def _attach_unambiguous_short_aliases(
     specs: list[RemoteAgentSpec],
 ) -> tuple[RemoteAgentSpec, ...]:
-    """Add unambiguous first-segment short aliases (e.g. 'wren' -> 'wren-ashford')."""
+    """Add unambiguous first-segment short aliases (e.g. 'alice' -> 'alice-ops')."""
     canonical_names = {s.name.lower() for s in specs}
     explicit_aliases = {a.lower() for s in specs for a in s.aliases}
     first_token_counts: dict[str, int] = {}
@@ -105,8 +105,8 @@ def parse_remote_profiles_env(
     """Parse FLEET_REMOTE_PROFILES env var into RemoteAgentSpec entries.
 
     Supports comma-separated profile names or 'alias=profile' / 'alias:profile' pairs:
-      FLEET_REMOTE_PROFILES="wren-ashford,ada-vector,xander"
-      FLEET_REMOTE_PROFILES="wren=wren-ashford,elena=elena-mendoza"
+      FLEET_REMOTE_PROFILES="alice-ops,bob-research,dave"
+      FLEET_REMOTE_PROFILES="alice=alice-ops,carol=carol-review"
     """
     specs: list[RemoteAgentSpec] = []
     for token in (raw or "").split(","):

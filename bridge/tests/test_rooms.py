@@ -61,7 +61,7 @@ async def _wait_for(predicate, timeout: float = 3.0) -> None:
 
 @pytest.mark.asyncio
 async def test_peer_to_peer_exchange_and_ordered_attributed_turns():
-    """agy asks @hermes about Matt's proposal; hermes answers agy's specific point without another Matt prompt."""
+    """agy asks @hermes about the user's proposal; hermes answers agy's specific point without another user prompt."""
     events: list[dict[str, Any]] = []
 
     async def on_event(msg: dict[str, Any]) -> None:
@@ -72,7 +72,7 @@ async def test_peer_to_peer_exchange_and_ordered_attributed_turns():
         return "@hermes can your SSH session keep up with the room delta?"
 
     async def hermes_handler(prompt: str) -> str:
-        # Must see both Matt's original proposal AND agy's specific question in order
+        # Must see both the user's original proposal AND agy's specific question in order
         assert "split the bridge into rooms" in prompt
         assert "can your SSH session keep up" in prompt
         return "Yes agy, the SSH delta stays small and fast."
@@ -162,7 +162,7 @@ async def test_bounded_auto_hops_prevent_infinite_agent_loop():
 
 @pytest.mark.asyncio
 async def test_concurrent_composition_busy_queueing_and_matt_interrupt():
-    """Two agents compose concurrently; busy agent queues follow-up; interrupt cancels in-flight and lets Matt redirect."""
+    """Two agents compose concurrently; busy agent queues follow-up; interrupt cancels in-flight and lets the user redirect."""
     events: list[dict[str, Any]] = []
 
     async def on_event(msg: dict[str, Any]) -> None:
@@ -432,7 +432,7 @@ async def test_e2e_sse_room_voice_turn_fanout_reconnect_resume_and_solo_compat(t
             room_id = created["room_id"]
             assert set(created["joined"]) == {"agy", "hermes"}
 
-            # Finalized Matt voice turn via /api/v1/context/turns fans out & triggers agy -> @hermes!
+            # Finalized user voice turn via /api/v1/context/turns fans out & triggers agy -> @hermes!
             r_turns = await c.post(
                 "/api/v1/context/turns",
                 headers=main_conn[0],

@@ -1,5 +1,5 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
-    <!-- Pax v3 Foldy Dark Theme -->
+    <!-- Pax v3 Dark Theme -->
     <style name="Theme.MyApplication" parent="Theme.MaterialComponents.DayNight.NoActionBar">
         <item name="colorPrimary">@color/pax_accent</item>
         <item name="colorPrimaryVariant">@color/teal_primary_dark_night</item>

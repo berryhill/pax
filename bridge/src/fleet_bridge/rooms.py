@@ -164,7 +164,7 @@ class RoomManager:
     """Bridge-owned live group conversation rooms with ordered, attributed turns.
 
     Supports concurrent agent composition, per-agent turn queueing, peer-to-peer
-    addressing with bounded automatic hops, Matt/human priority interruption,
+    addressing with bounded automatic hops, user/human priority interruption,
     late-output suppression after leave/mute/end, and sequence-based resume.
     """
 
@@ -421,7 +421,7 @@ class RoomManager:
         owner_session_id: str | None = None,
         private: bool = False,
     ) -> dict[str, Any]:
-        """Give Matt/human immediate priority: cancel in-flight agent turns and drain queues."""
+        """Give user/human immediate priority: cancel in-flight agent turns and drain queues."""
         room = self.get_room(room_id, owner_session_id=owner_session_id, private=private)
         cancelled = self._cancel_pending_agent_work(room)
         room.auto_hops = 0
@@ -515,7 +515,7 @@ class RoomManager:
             room.seen_external_ids.add(external_id)
 
         norm_speaker = speaker.strip().lower()
-        if norm_speaker in ("user", "matt", "human"):
+        if norm_speaker in ("user", "operator", "human"):
             canonical_speaker = "user"
             turn_kind: TurnKind = "human"
             room.auto_hops = 0
@@ -568,7 +568,7 @@ class RoomManager:
         external_id: str | None = None,
         private: bool = False,
     ) -> dict[str, Any] | None:
-        """Fan out a finalized Matt/Gemini voice turn into the session's active room, if any."""
+        """Fan out a finalized user/Gemini voice turn into the session's active room, if any."""
         room = self.get_active_room_for_session(session_id, private=private)
         if room is None or room.status == "ended":
             return None

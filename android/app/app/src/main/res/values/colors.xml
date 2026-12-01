@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Pax v3 Foldy Design Tokens (Light Mode + Legacy Compatibility) -->
+    <!-- Pax v3 Design Tokens (Light Mode + Legacy Compatibility) -->
     <color name="pax_bg">#F8FAFC</color>
     <color name="pax_surface">#FFFFFF</color>
     <color name="pax_surface_elevated">#F1F5F9</color>

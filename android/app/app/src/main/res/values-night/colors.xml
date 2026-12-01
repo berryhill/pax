@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Pax v3 Foldy Design Tokens (Dark Mode) -->
+    <!-- Pax v3 Design Tokens (Dark Mode) -->
     <color name="pax_bg">#0B0F17</color>
     <color name="pax_surface">#131A26</color>
     <color name="pax_surface_elevated">#1C2536</color>
