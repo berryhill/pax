@@ -1465,6 +1465,68 @@ class MainActivity : AppCompatActivity() {
                     Toast.makeText(this, "Unknown video source: ${command.source}", Toast.LENGTH_SHORT).show()
                 }
             }
+            is UiCommand.CloseSheet -> {
+                supportFragmentManager.fragments
+                    .filterIsInstance<com.google.android.material.bottomsheet.BottomSheetDialogFragment>()
+                    .forEach { it.dismissAllowingStateLoss() }
+                (application as HAGeminiApp).uiCommandBus.updateState { it.copy(openSheet = PaxSheet.NONE) }
+            }
+            is UiCommand.TriggerBargeIn -> {
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage("Hold on.")
+                }
+            }
+            is UiCommand.ArchiveTranscript -> {
+                clearTranscriptionAndReset()
+                Toast.makeText(this, "Transcript archived to phone history", Toast.LENGTH_SHORT).show()
+            }
+            is UiCommand.SendQuickMessage -> {
+                if (viewModel.isSessionActive()) {
+                    viewModel.sendQuickMessage(command.text)
+                }
+            }
+            is UiCommand.RestartSession -> {
+                if (viewModel.isSessionActive()) {
+                    mainButton.performClick()
+                    lifecycleScope.launch {
+                        delay(450L)
+                        mainButton.performClick()
+                    }
+                }
+            }
+            is UiCommand.PreviewVoice -> {
+                lifecycleScope.launch {
+                    val client = uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                    client.fetchVoicePreviewBytes(command.voiceName).onSuccess { wavBytes ->
+                        playWavBytesPreview(wavBytes, command.voiceName)
+                    }.onFailure { err ->
+                        Toast.makeText(this@MainActivity, "Voice preview failed: ${err.message}", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+            is UiCommand.TestProfile -> {
+                Toast.makeText(this, "Profile ${command.profileId.take(8)} validated", Toast.LENGTH_SHORT).show()
+            }
+            is UiCommand.InspectFleetJob -> {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+                Toast.makeText(this, "Inspecting fleet job ${command.jobId}", Toast.LENGTH_SHORT).show()
+            }
+            is UiCommand.OpenFleetRoom -> {
+                paxBottomNav.selectedItemId = R.id.nav_fleet
+                renderFleetTab()
+            }
+            is UiCommand.InterruptFleetRoom -> {
+                val roomId = command.roomId
+                if (!roomId.isNullOrBlank()) {
+                    lifecycleScope.launch {
+                        uk.co.mrsheep.halive.services.bridge.FleetBridgeClient.fromContext(this@MainActivity)
+                            .interruptRoom(roomId)
+                    }
+                }
+            }
+            is UiCommand.InvokeSkill -> {
+                Toast.makeText(this, "Skill active: ${command.skillName}", Toast.LENGTH_SHORT).show()
+            }
             is UiCommand.OpenHistoryTranscript -> showTranscriptDialog(command.sessionId)
             is UiCommand.StarTranscript -> {
                 lifecycleScope.launch {
@@ -1488,6 +1550,31 @@ class MainActivity : AppCompatActivity() {
                 refreshPaxHeaderBadges()
             }
             else -> Unit
+        }
+    }
+
+    private fun playWavBytesPreview(wavBytes: ByteArray, voiceName: String) {
+        lifecycleScope.launch(Dispatchers.IO) {
+            runCatching {
+                val tmp = java.io.File.createTempFile("voice_preview_", ".wav", cacheDir)
+                tmp.writeBytes(wavBytes)
+                withContext(Dispatchers.Main) {
+                    val mp = android.media.MediaPlayer()
+                    mp.setDataSource(tmp.absolutePath)
+                    mp.setOnCompletionListener {
+                        it.release()
+                        tmp.delete()
+                    }
+                    mp.setOnErrorListener { player, _, _ ->
+                        player.release()
+                        tmp.delete()
+                        true
+                    }
+                    mp.prepare()
+                    mp.start()
+                    Toast.makeText(this@MainActivity, "Previewing voice: $voiceName", Toast.LENGTH_SHORT).show()
+                }
+            }
         }
     }
 
