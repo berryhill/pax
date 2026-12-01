@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from .adapters import AgentAdapter, create_git_worktree, derive_task_title
-from .summarizer import summarize_for_speech
+from .summarizer import extract_links, format_links_for_tools, summarize_for_speech
 
 if TYPE_CHECKING:
     from .memory import Memory
@@ -70,6 +70,7 @@ class JobRecord:
     tags: tuple[str, ...] = ()
     raw_output: str = ""
     spoken_summary: str = ""
+    links: list[dict[str, str]] = field(default_factory=list)
     error: str = ""
     delivered: bool = False
     _task: asyncio.Task[None] | None = field(default=None, repr=False)
@@ -102,7 +103,7 @@ class JobRecord:
             data["conversation_id"] = self.conversation_id
         return data
 
-    def to_status_dict(self) -> dict[str, Any]:
+    def to_status_dict(self, *, include_output: bool = False) -> dict[str, Any]:
         elapsed = round((self.finished_at or time.time()) - self.created_at, 1)
         data: dict[str, Any] = {
             "job_id": self.job_id,
@@ -130,6 +131,10 @@ class JobRecord:
                 data["steps_completed"] = self.step_count
         if self.spoken_summary:
             data["summary"] = self.spoken_summary
+        if self.links:
+            data["links"] = list(self.links)
+        if include_output and self.raw_output:
+            data["raw_output"] = self.raw_output[:8000]
         if self.error:
             data["error"] = self.error
         if self.status in ("completed", "failed", "interrupted") and self.delivered:
@@ -167,6 +172,8 @@ def _db_row_to_status_dict(row: dict[str, Any]) -> dict[str, Any]:
         data["current_step"] = row["current_step"]
     if row.get("summary"):
         data["summary"] = row["summary"]
+    if row.get("links"):
+        data["links"] = list(row["links"])
     if row.get("error"):
         data["error"] = row["error"]
     if row.get("delivered") is None and row.get("status") in ("completed", "failed", "interrupted"):
@@ -243,6 +250,7 @@ class JobManager:
             summary=record.spoken_summary,
             error=record.error,
             tags=record.tags,
+            links=record.links,
             created=record.created_at,
             updated=record.created_at,
             finished=record.finished_at,
@@ -687,13 +695,14 @@ class JobManager:
         try:
             raw = await adapter.run(record.prompt, **run_kwargs)
             record.raw_output = raw
+            record.links = extract_links(raw)
             record.spoken_summary = summarize_for_speech(raw)
             record.status = "completed"
             record.current_step = "completed"
             record.finished_at = time.time()
             elapsed = round(record.finished_at - record.created_at, 1)
             logger.info(
-                "Job %s (%s/%s) completed in %.1fs (%d steps, raw=%d chars, handoff=%d chars, conv=%s)",
+                "Job %s (%s/%s) completed in %.1fs (%d steps, raw=%d chars, handoff=%d chars, links=%d, conv=%s)",
                 record.job_id,
                 record.handle,
                 record.agent,
@@ -701,16 +710,20 @@ class JobManager:
                 record.step_count,
                 len(raw),
                 len(record.spoken_summary),
+                len(record.links),
                 record.conversation_id or "none",
             )
             pending = self._pending_jobs_note(record.job_id)
             branch_note = f" [branch {record.branch}]" if record.branch else ""
-            full_summary = f"Update from {record.agent} ({record.handle}{branch_note}, answering: \"{topic}\"): {record.spoken_summary}{pending}"
+            links_note = format_links_for_tools(record.links)
+            links_suffix = f" {links_note}" if links_note else ""
+            full_summary = f"Update from {record.agent} ({record.handle}{branch_note}, answering: \"{topic}\"): {record.spoken_summary}{links_suffix}{pending}"
             self._persist_update(
                 record,
                 status="completed",
                 current_step="completed",
                 summary=record.spoken_summary,
+                links=record.links,
                 finished=record.finished_at,
                 conversation_id=record.conversation_id,
             )
@@ -788,6 +801,8 @@ class JobManager:
             params["branch"] = record.branch
         if record.workdir:
             params["workdir"] = record.workdir
+        if record.links:
+            params["links"] = list(record.links)
         payload = {
             "jsonrpc": "2.0",
             "method": "notifications/fleet_update",
@@ -798,14 +813,20 @@ class JobManager:
         except Exception:
             logger.exception("Failed to emit fleet_update for %s", record.job_id)
 
-    def check_status(self, job_id: str | None = None, *, session: str | None = None) -> dict[str, Any]:
+    def check_status(
+        self,
+        job_id: str | None = None,
+        *,
+        session: str | None = None,
+        include_raw: bool = False,
+    ) -> dict[str, Any]:
         ref = (session or job_id or "").strip()
         if ref:
             live, durable = self.resolve_session_ref(ref)
             if live is not None:
                 return {
                     "found": True,
-                    "job": live.to_status_dict(),
+                    "job": live.to_status_dict(include_output=include_raw),
                     "active_sessions": self.active_sessions_snapshot(),
                 }
             if durable is not None:

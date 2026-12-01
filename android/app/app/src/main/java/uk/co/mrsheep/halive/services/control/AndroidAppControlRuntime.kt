@@ -75,6 +75,8 @@ class AndroidAppControlRuntime(
 
     override fun archiveTranscript(): Boolean = archiveAction()
 
+    override fun openUrlOnPhone(url: String): Result<String> = PhoneUrlLauncher.open(context, url)
+
     override suspend fun captureGlassesPhoto(caption: String?): GlassesCaptureOutcome =
         app.glassesCaptureCoordinator.requestCapture(spokenCaption = caption, source = "local_tool")
 

@@ -4,13 +4,17 @@ import android.view.LayoutInflater
 import android.view.View
 import android.view.ViewGroup
 import android.widget.TextView
+import android.widget.Toast
 import androidx.recyclerview.widget.RecyclerView
+import com.google.android.material.chip.Chip
+import com.google.android.material.chip.ChipGroup
 import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem.SpeechTurn
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem.ToolCallItem
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem.VisionFrameItem
 import uk.co.mrsheep.halive.core.TranscriptionSpeaker
+import uk.co.mrsheep.halive.services.control.PhoneUrlLauncher
 
 class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.TranscriptionViewHolder>() {
 
@@ -95,6 +99,7 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
         private val resultText: TextView = itemView.findViewById(R.id.resultText)
         private val detailsSection: View = itemView.findViewById(R.id.detailsSection)
         private val expandIndicator: TextView = itemView.findViewById(R.id.expandIndicator)
+        private val linksContainer: ChipGroup = itemView.findViewById(R.id.toolCallLinksContainer)
 
         override fun bind(item: TranscriptDisplayItem, position: Int) {
             val toolCall = item as ToolCallItem
@@ -119,6 +124,32 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
 
             parametersText.text = toolCall.parameters
             resultText.text = toolCall.result
+
+            linksContainer.removeAllViews()
+            if (toolCall.links.isNotEmpty()) {
+                linksContainer.visibility = View.VISIBLE
+                for (link in toolCall.links) {
+                    val chip = Chip(itemView.context).apply {
+                        text = "\uD83D\uDD17 ${link.displayLabel()}"
+                        isClickable = true
+                        isCheckable = false
+                        setEnsureMinTouchTargetSize(false)
+                        textSize = 12f
+                        setOnClickListener {
+                            PhoneUrlLauncher.open(itemView.context, link.url).onFailure { err ->
+                                Toast.makeText(
+                                    itemView.context,
+                                    "Could not open link: ${err.message ?: "unknown error"}",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                        }
+                    }
+                    linksContainer.addView(chip)
+                }
+            } else {
+                linksContainer.visibility = View.GONE
+            }
 
             detailsSection.visibility = if (isExpanded) View.VISIBLE else View.GONE
             expandIndicator.text = if (isExpanded) "\u25B2" else "\u25BC"  // ▲ or ▼

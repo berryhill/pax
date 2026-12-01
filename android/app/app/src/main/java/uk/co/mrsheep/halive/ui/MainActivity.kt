@@ -854,7 +854,8 @@ class MainActivity : AppCompatActivity() {
                         targetName = item.targetName,
                         parameters = item.parameters,
                         success = item.success,
-                        result = item.result
+                        result = item.result,
+                        links = item.links
                     ))
                 }
                 is TranscriptItem.VisionFrame -> {

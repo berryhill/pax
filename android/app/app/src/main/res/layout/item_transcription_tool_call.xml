@@ -85,6 +85,18 @@
 
                 </LinearLayout>
 
+                <!-- Clickable link chips for Fleet Updates / artifacts -->
+                <com.google.android.material.chip.ChipGroup
+                    android:id="@+id/toolCallLinksContainer"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:paddingStart="10dp"
+                    android:paddingEnd="10dp"
+                    android:paddingBottom="8dp"
+                    android:visibility="gone"
+                    app:chipSpacingHorizontal="6dp"
+                    app:chipSpacingVertical="4dp" />
+
                 <!-- Expandable details section -->
                 <LinearLayout
                     android:id="@+id/detailsSection"

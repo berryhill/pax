@@ -62,6 +62,8 @@ interface AppControlRuntime {
     fun triggerBargeIn(): Boolean
     fun sendQuickMessage(text: String): Boolean
     fun archiveTranscript(): Boolean
+    fun openUrlOnPhone(url: String): Result<String> =
+        Result.failure(UnsupportedOperationException("Opening URLs on the phone is not configured in this runtime."))
     suspend fun captureGlassesPhoto(caption: String? = null): GlassesCaptureOutcome =
         GlassesCaptureOutcome.Failed(
             code = GlassesCaptureErrorCode.SDK_UNAVAILABLE,
@@ -250,6 +252,40 @@ object LocalUiControlToolProvider {
                         put("apply_mode", "hot_apply")
                         put("mode", mode ?: "toggled")
                     }.toString()
+                )
+            }
+        ),
+        "open_url" to LocalTool(
+            definition = McpTool(
+                name = "open_url",
+                description = "Open an http or https URL directly on the user's phone in a browser tab (Chrome Custom Tabs with browser fallback). Use when the user asks to open a link on their phone.",
+                inputSchema = McpInputSchema(
+                    type = "object",
+                    properties = mapOf(
+                        "url" to McpProperty("string", "Exact http:// or https:// URL to open on the phone")
+                    ),
+                    required = listOf("url")
+                )
+            ),
+            execute = { _, args ->
+                val rawUrl = args.str("url")
+                    ?: return@LocalTool errJson("url is required.")
+                val validated = PhoneUrlLauncher.validateHttpUrl(rawUrl).getOrElse { err ->
+                    return@LocalTool errJson(err.message ?: "Invalid URL.")
+                }
+                runtime.openUrlOnPhone(validated).fold(
+                    onSuccess = { openedUrl ->
+                        okJson(
+                            buildJsonObject {
+                                put("ok", true)
+                                put("apply_mode", "hot_apply")
+                                put("url", openedUrl)
+                            }.toString()
+                        )
+                    },
+                    onFailure = { err ->
+                        errJson("Failed to open URL on phone: ${err.message ?: "unknown error"}")
+                    }
                 )
             }
         )

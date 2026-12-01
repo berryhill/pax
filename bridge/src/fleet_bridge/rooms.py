@@ -12,7 +12,7 @@ from typing import Any, Literal
 
 from .adapters import AgentAdapter
 from .jobs import JobManager
-from .summarizer import summarize_for_speech
+from .summarizer import extract_links, format_links_for_tools, summarize_for_speech
 
 logger = logging.getLogger(__name__)
 
@@ -1125,12 +1125,15 @@ class RoomManager:
                         exclude_speaker=participant.name,
                         allow_all_keywords=False,
                     )
+                    links = extract_links(raw_output)
                     spoken = summarize_for_speech(raw_output, max_chars=1200)
+                    links_note = format_links_for_tools(links)
+                    turn_text = f"{spoken} {links_note}" if links_note else spoken
 
                     reply_turn = self._append_turn(
                         room,
                         speaker=participant.name,
-                        text=spoken,
+                        text=turn_text,
                         kind="agent",
                         addressee=addressee_label,
                         reply_to=latest_trigger.trigger_seq,
