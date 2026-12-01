@@ -22,9 +22,19 @@ from .adapters import (
 )
 from .browser_hub import BrowserHub, BrowserHubError
 from .config import BridgeConfig, resolve_default_data_dir
+from .device_registry import DeviceRegistry
+from .identity import load_or_create_bridge_identity
 from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
 from .memory import Memory
+from .pairing import (
+    error_status_for_code,
+    format_protocol_error,
+    handle_pair_complete,
+    resolve_bridge_name,
+    resolve_enabled_runtimes,
+)
+from .protocol import ErrorCode, ProtocolError
 from .rooms import RoomManager
 from .skills import SkillRegistry
 from .voices import (
@@ -705,6 +715,10 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         Path(raw_env_data_dir).expanduser() if raw_env_data_dir else resolve_default_data_dir()
     )
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
+    identity = load_or_create_bridge_identity(data_dir)
+    device_registry = DeviceRegistry(data_dir)
+    bridge_display_name = resolve_bridge_name(cfg)
+    bridge_runtimes = resolve_enabled_runtimes(cfg)
     session_incognito: dict[str, bool] = {}
     pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str], RoomManager]] = {}
     warm_sessions: dict[tuple[str, int], tuple[str, float]] = {}
@@ -881,12 +895,14 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             while True:
                 await asyncio.sleep(3600)
                 memory.sweep()
+                device_registry.prune_expired_tokens()
 
         cleaner = asyncio.create_task(sweep())
         agents_meta = _agent_metadata()
         logger.info(
-            "Fleet MCP bridge v%s ready (context=%s, skills=%d, mcp=%s, agents=%s)",
+            "Fleet MCP bridge v%s ready (bridge_id=%s, context=%s, skills=%d, mcp=%s, agents=%s)",
             SERVER_INFO["version"],
+            identity.bridge_id,
             FLEET_CONTEXT_PATH.name if FLEET_CONTEXT_PATH.is_file() else "fallback",
             skills.count(),
             ", ".join(
@@ -908,10 +924,13 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 await pool.shutdown()
             await browser_hub.shutdown()
             await mcp_proxy.shutdown()
+            device_registry.close()
             memory.db.close()
 
     app = FastAPI(title="Pax Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
     app.state.config = cfg
+    app.state.identity = identity
+    app.state.device_registry = device_registry
     app.state.sessions = sessions
     app.state.skills = skills
     app.state.mcp_proxy = mcp_proxy
@@ -1397,12 +1416,84 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     async def ws_browser_controller(websocket: WebSocket) -> None:
         await browser_hub.handle_controller_ws(websocket)
 
+    @app.post("/pair/complete")
+    async def pair_complete(request: Request) -> JSONResponse:
+        try:
+            body = await request.json()
+        except Exception:
+            return JSONResponse(
+                format_protocol_error(ErrorCode.MALFORMED_PAYLOAD, "Request body must be valid JSON."),
+                status_code=400,
+            )
+        try:
+            confirmation = handle_pair_complete(
+                body=body,
+                identity=identity,
+                registry=device_registry,
+                bridge_name=bridge_display_name,
+                bridge_version=SERVER_INFO["version"],
+                runtimes=bridge_runtimes,
+            )
+        except ProtocolError as exc:
+            return JSONResponse(
+                format_protocol_error(exc.code, exc.message),
+                status_code=error_status_for_code(exc.code),
+            )
+        return JSONResponse(confirmation, status_code=200)
+
+    @app.get("/api/v1/devices")
+    async def list_paired_devices(
+        request: Request,
+        include_revoked: bool = Query(default=True),
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        devices = device_registry.list_devices(include_revoked=include_revoked)
+        return JSONResponse(
+            {
+                "bridge_id": identity.bridge_id,
+                "bridge_name": bridge_display_name,
+                "devices": [d.to_dict() for d in devices],
+            }
+        )
+
+    @app.patch("/api/v1/devices/{device_id}")
+    async def rename_paired_device(request: Request, device_id: str) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="Invalid JSON body")
+        if not isinstance(body, dict) or "name" not in body:
+            raise HTTPException(status_code=400, detail="Missing required field 'name'")
+        try:
+            updated = device_registry.rename_device(device_id, body["name"])
+        except ProtocolError as exc:
+            return JSONResponse(
+                format_protocol_error(exc.code, exc.message),
+                status_code=error_status_for_code(exc.code),
+            )
+        if updated is None:
+            raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
+        return JSONResponse({"device": updated.to_dict()})
+
+    @app.post("/api/v1/devices/{device_id}/revoke")
+    @app.delete("/api/v1/devices/{device_id}")
+    async def revoke_paired_device(request: Request, device_id: str) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        revoked = device_registry.revoke_device(device_id)
+        if revoked is None:
+            raise HTTPException(status_code=404, detail=f"Device '{device_id}' not found")
+        return JSONResponse({"device": revoked.to_dict(), "revoked": True})
+
     @app.get("/health")
     async def health() -> JSONResponse:
         return JSONResponse(
             {
                 "status": "ok",
                 "server": SERVER_INFO,
+                "bridge_id": identity.bridge_id,
+                "bridge_name": bridge_display_name,
+                "paired_devices": len(device_registry.list_devices(include_revoked=False)),
                 "termux_mode": cfg.termux_mode,
                 "auth_enabled": bool(cfg.bearer_token),
                 "memory_enabled": memory.settings(namespace)[0],
