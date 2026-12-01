@@ -182,7 +182,7 @@ skills:
       - termux
       - linux
   - name: spotify-control
-    version: "1.0.0"
+    version: "1.1.0"
     path: spotify-control/SKILL.md
     locality: local-bridge
     default_active: false

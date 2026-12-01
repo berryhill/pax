@@ -28,6 +28,7 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
@@ -43,6 +44,7 @@ import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.TranscriptItem
 import uk.co.mrsheep.halive.core.TranscriptionSpeaker
+import uk.co.mrsheep.halive.services.audio.MediaVolumeController
 import uk.co.mrsheep.halive.services.audio.MicrophoneHelper
 import uk.co.mrsheep.halive.services.camera.CameraFacing
 import uk.co.mrsheep.halive.services.camera.VideoSource
@@ -1101,6 +1103,121 @@ class LiveSessionService : Service(), AppLogger {
                         isError = false,
                         content = listOf(ToolContent(type = "text", text = payload))
                     )
+                }
+            ),
+            "get_media_volume" to LocalTool(
+                definition = McpTool(
+                    name = "get_media_volume",
+                    description = "Read the phone's current Android media volume (STREAM_MUSIC), scale, call volume (STREAM_VOICE_CALL), and active communication/Bluetooth audio routing state.",
+                    inputSchema = McpInputSchema(
+                        type = "object",
+                        properties = emptyMap()
+                    )
+                ),
+                execute = { _, _ ->
+                    val controller = MediaVolumeController.fromContext(this@LiveSessionService)
+                    if (controller == null) {
+                        ToolCallResult(
+                            isError = true,
+                            content = listOf(ToolContent(type = "text", text = """{"error":"AudioManager unavailable"}"""))
+                        )
+                    } else {
+                        val snap = controller.getSnapshot()
+                        val payload = buildJsonObject {
+                            put("volume_scope", "android_media_stream")
+                            put("media_volume", snap.mediaVolume)
+                            put("media_min_volume", snap.mediaMinVolume)
+                            put("media_max_volume", snap.mediaMaxVolume)
+                            put("media_percent", snap.mediaPercent)
+                            put("call_volume", snap.callVolume)
+                            put("call_max_volume", snap.callMaxVolume)
+                            put("audio_mode", snap.audioMode)
+                            put("in_communication_mode", snap.isInCommunicationMode)
+                            put("bluetooth_sco_active", snap.bluetoothScoActive)
+                            snap.communicationDevice?.let { put("communication_device", it) }
+                            put("is_volume_fixed", snap.isVolumeFixed)
+                        }.toString()
+                        ToolCallResult(
+                            isError = false,
+                            content = listOf(ToolContent(type = "text", text = payload))
+                        )
+                    }
+                }
+            ),
+            "set_media_volume" to LocalTool(
+                definition = McpTool(
+                    name = "set_media_volume",
+                    description = "Adjust the phone's Android system media volume (STREAM_MUSIC) explicitly without changing the active voice call volume (STREAM_VOICE_CALL). Provide exactly one of percent (0-100), level (raw stream index), or step (signed integer delta like -1 or +1). Verifies the post-change volume and reports an accurate error if Android/Bluetooth SCO keeps media volume locked during a call.",
+                    inputSchema = McpInputSchema(
+                        type = "object",
+                        properties = mapOf(
+                            "percent" to McpProperty(
+                                type = "integer",
+                                description = "Target media volume percentage from 0 to 100 (scaled to the device's live STREAM_MUSIC range, e.g. 0-25 on Pixel Bluetooth)"
+                            ),
+                            "level" to McpProperty(
+                                type = "integer",
+                                description = "Exact raw STREAM_MUSIC volume index"
+                            ),
+                            "step" to McpProperty(
+                                type = "integer",
+                                description = "Relative step adjustment on STREAM_MUSIC (e.g. -1 to lower one step, +1 to raise one step)"
+                            ),
+                            "show_ui" to McpProperty(
+                                type = "boolean",
+                                description = "Whether to display the Android volume slider overlay (default false)"
+                            )
+                        )
+                    )
+                ),
+                execute = { _, arguments ->
+                    val controller = MediaVolumeController.fromContext(this@LiveSessionService)
+                    val percent = arguments["percent"]?.jsonPrimitive?.intOrNull
+                    val level = arguments["level"]?.jsonPrimitive?.intOrNull
+                    val step = arguments["step"]?.jsonPrimitive?.intOrNull
+                    val showUi = arguments["show_ui"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val providedTargets = listOfNotNull(percent, level, step).size
+                    if (controller == null) {
+                        ToolCallResult(
+                            isError = true,
+                            content = listOf(ToolContent(type = "text", text = """{"error":"AudioManager unavailable"}"""))
+                        )
+                    } else if (providedTargets != 1) {
+                        ToolCallResult(
+                            isError = true,
+                            content = listOf(ToolContent(type = "text", text = """{"error":"Provide exactly one of percent, level, or step"}"""))
+                        )
+                    } else {
+                        val result = when {
+                            percent != null -> controller.setMediaVolumePercent(percent, showUi = showUi)
+                            step != null -> controller.adjustMediaVolumeSteps(step, showUi = showUi)
+                            else -> controller.setMediaVolumeIndex(level!!, showUi = showUi)
+                        }
+                        val payload = buildJsonObject {
+                            put("volume_scope", "android_media_stream")
+                            put("applied", result.applied)
+                            put("partial", result.partial)
+                            put("method_used", result.methodUsed)
+                            put("before_volume", result.before.mediaVolume)
+                            put("target_volume", result.targetVolume)
+                            put("target_percent", result.targetPercent)
+                            put("after_volume", result.after.mediaVolume)
+                            put("max_volume", result.after.mediaMaxVolume)
+                            put("after_percent", result.after.mediaPercent)
+                            put("call_volume", result.after.callVolume)
+                            put("call_max_volume", result.after.callMaxVolume)
+                            put("call_volume_unchanged", result.callVolumeUnchanged)
+                            put("audio_mode", result.after.audioMode)
+                            put("in_communication_mode", result.after.isInCommunicationMode)
+                            put("bluetooth_sco_active", result.after.bluetoothScoActive)
+                            result.after.communicationDevice?.let { put("communication_device", it) }
+                            result.failureReason?.let { put("error", it) }
+                        }.toString()
+                        ToolCallResult(
+                            isError = !result.applied,
+                            content = listOf(ToolContent(type = "text", text = payload))
+                        )
+                    }
                 }
             ),
             "EndConversation" to LocalTool(
