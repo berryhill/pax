@@ -19,17 +19,21 @@ These rules apply to every AI coding agent (`agy`, Hermes, subagents) and contri
   git worktree prune
   ```
 
-## 2. Commits, Verification & Safety
+## 2. End-to-End Delivery, Verification & Safety
 
+- **Ship end-to-end always (never stop at a local branch):** A code change is not complete until it is verified, committed, pushed, opened as a Pull Request against `main` with a concise summary and exact verification report (`Closes #N` or `Refs #N` when tied to an issue), merged once checks/mergeability are green, synced back to `main`, and the finished worktree is cleaned up.
 - **Verify before committing or reporting completion:**
   - Bridge changes: `cd bridge && uv run pytest tests`
   - Android changes: `cd android/app && ./gradlew :app:testNowakeDebugUnitTest`
-  - Run both when touching shared MCP/REST contracts.
-- **Commit inside your worktree before finishing.** Never leave half-finished uncommitted edits behind on `main` (and if running low on time, commit WIP cleanly on your feature branch and state exactly what remains).
-- **Never force-push or rewrite shared history (`main`).** Only push or open PRs when requested or clearly part of the task.
+  - Browser extension changes: `cd browser-extension && npm test`
+  - Run both bridge and Android tests when touching shared MCP/REST contracts.
+- **Verify live runtime where applicable:** After merging bridge changes to `main`, restart the local bridge service if active and confirm it is healthy; after Android UI/manifest/build changes, confirm `:app:assembleNowakeDebug` succeeds.
+- **Two-strike stop rule:** If an implementation or deployment approach fails twice on the same blocker, stop stacking workarounds and report the exact root cause plus a concise pivot option.
+- **Commit inside your worktree before finishing.** Never leave half-finished uncommitted edits behind on `main` (and if blocked from merging, push the branch, open a PR documenting the exact blocker, and state clearly what remains).
+- **Never force-push or rewrite shared history (`main`).**
 - **No secrets or personal identifiers in tracked files:** Never commit API keys, bearer tokens, `.env`, local machine hostnames, personal emails/names, or private project names into tracked source, tests, or example templates. Local overrides (`bridge/.env`, `bridge/fleet_context.md`, `bridge/fleet_agents.json`, `bridge/hermes-dispatch-pump.yaml`) are gitignored.
 
 ## 3. Headless / Voice-Dispatched Agent Discipline
 
-- When invoked via Pax (`agy -p` / background fleet dispatch), **finish the full task and verification before emitting your final response** — do not end your turn early saying `"Waiting for..."` while subagents or background commands are still running.
-- Keep final summaries concise (2–5 plain spoken sentences: what changed, exact verification results, branch/commit/PR state, and any remaining blocker).
+- When invoked via Pax (`agy -p` / background fleet dispatch), **finish the full end-to-end delivery and verification before emitting your final response** — do not end your turn early saying `"Waiting for..."` while subagents or background commands are still running, and do not stop at an unpushed branch.
+- Keep final summaries concise (2–5 plain spoken sentences: what changed, exact verification results, PR/merge/commit status, live service/build state, and any remaining blocker).

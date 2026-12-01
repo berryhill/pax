@@ -49,6 +49,7 @@ HERMES_RUN_BUDGET_SEC=240
 AGY_TIMEOUT_SEC=240
 AGY_EFFORT=low
 AGY_SKIP_PERMISSIONS=0
+AGY_AGENT=
 EOF
   chmod 600 .env
   echo "Created bridge/.env with a generated Bearer token (chmod 600)."

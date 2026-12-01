@@ -256,6 +256,7 @@ class BridgeConfig:
     agy_timeout_sec: int = 240
     agy_effort: str = "low"
     agy_skip_permissions: bool = False
+    agy_agent: str = ""
     remote_ssh_host: str = ""
     remote_agent_name: str = "remote_hermes"
     remote_hermes_bin: str = "~/.local/bin/hermes"
@@ -263,6 +264,7 @@ class BridgeConfig:
     remote_agy_bin: str = ""
     remote_agy_workdir: str = ""
     remote_agy_skip_permissions: bool = False
+    remote_agy_agent: str = ""
     fleet_agents_file: Path | None = None
     remote_agents: tuple[RemoteAgentSpec, ...] = field(default_factory=tuple)
     remote_discover_profiles: bool = False
@@ -382,6 +384,7 @@ class BridgeConfig:
             agy_effort=os.environ.get("AGY_EFFORT", "low").strip(),
             agy_skip_permissions=os.environ.get("AGY_SKIP_PERMISSIONS", "0").lower()
             in ("1", "true", "yes"),
+            agy_agent=os.environ.get("AGY_AGENT", "").strip(),
             remote_ssh_host=remote_ssh_host,
             remote_agent_name=os.environ.get("FLEET_REMOTE_AGENT_NAME", "remote_hermes").strip()
             or "remote_hermes",
@@ -395,6 +398,7 @@ class BridgeConfig:
                 os.environ.get("AGY_SKIP_PERMISSIONS", "0"),
             ).lower()
             in ("1", "true", "yes"),
+            remote_agy_agent=os.environ.get("FLEET_REMOTE_AGY_AGENT", "").strip(),
             fleet_agents_file=fleet_agents_file,
             remote_agents=remote_agents,
             remote_discover_profiles=remote_discover_profiles,
