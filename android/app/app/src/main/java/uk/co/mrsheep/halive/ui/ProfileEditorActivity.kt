@@ -586,7 +586,12 @@ class ProfileEditorActivity : AppCompatActivity(), AppLogger {
                 toolCacheWarning.visibility = View.VISIBLE
                 return@launch
             }
-            val mcp = McpClientManager(fleetUrl, app.fleetBearerToken, app.sharedHttpClient)
+            val mcp = McpClientManager(
+                baseUrl = fleetUrl,
+                bearerToken = app.fleetBearerToken,
+                sharedHttpClient = app.sharedHttpClient,
+                requestSigner = app.getFleetRequestSigner(fleetUrl, app.fleetBearerToken)
+            )
             try {
                 mcp.connect()
                 val toolsResult = mcp.getTools()

@@ -54,7 +54,8 @@ class OnboardingViewModel(application: Application) : AndroidViewModel(applicati
                 val testClient = McpClientManager(
                     baseUrl = normalizedUrl,
                     bearerToken = normalizedToken,
-                    sharedHttpClient = app.sharedHttpClient
+                    sharedHttpClient = app.sharedHttpClient,
+                    requestSigner = app.getFleetRequestSigner(normalizedUrl, normalizedToken)
                 )
                 try {
                     testClient.connect()

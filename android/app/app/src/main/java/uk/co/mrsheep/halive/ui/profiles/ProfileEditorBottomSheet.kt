@@ -386,7 +386,12 @@ class ProfileEditorBottomSheet : BottomSheetDialogFragment() {
             return
         }
         viewLifecycleOwner.lifecycleScope.launch {
-            val mcp = McpClientManager(fleetUrl, token, app.sharedHttpClient)
+            val mcp = McpClientManager(
+                baseUrl = fleetUrl,
+                bearerToken = token,
+                sharedHttpClient = app.sharedHttpClient,
+                requestSigner = app.getFleetRequestSigner(fleetUrl, token)
+            )
             try {
                 mcp.connect()
                 val tools = mcp.getTools().sortedBy { it.name }

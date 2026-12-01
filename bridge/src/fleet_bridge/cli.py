@@ -1,18 +1,37 @@
 from __future__ import annotations
 
+import argparse
+import datetime
+import json
 import logging
+import sys
+from pathlib import Path
+from typing import Sequence
+
 import uvicorn
 
-from .config import BridgeConfig
-from .server import create_app
+from .config import BridgeConfig, resolve_default_data_dir
+from .device_registry import DeviceRegistry
+from .identity import load_or_create_bridge_identity
+from .pairing import (
+    create_pairing_session,
+    resolve_bridge_name,
+    resolve_bridge_url,
+)
+from .protocol import DEFAULT_PAIRING_TTL_SECONDS, ProtocolError
 
 
-def main() -> None:
+def _resolve_data_dir(config: BridgeConfig) -> Path:
+    return config.data_dir or resolve_default_data_dir()
+
+
+def _cmd_serve(config: BridgeConfig) -> int:
+    from .server import create_app
+
     logging.basicConfig(
         level=logging.INFO,
         format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
     )
-    config = BridgeConfig.from_env()
     app = create_app(config)
     uvicorn.run(
         app,
@@ -22,6 +41,228 @@ def main() -> None:
         timeout_graceful_shutdown=3,
         ws_max_size=32 * 1024 * 1024,
     )
+    return 0
+
+
+def _cmd_pair(config: BridgeConfig, args: argparse.Namespace) -> int:
+    data_dir = _resolve_data_dir(config)
+    identity = load_or_create_bridge_identity(data_dir)
+    registry = DeviceRegistry(data_dir)
+    try:
+        bridge_name = resolve_bridge_name(config, override_name=args.name)
+        bridge_url = resolve_bridge_url(config, override_url=args.url)
+        session = create_pairing_session(
+            identity=identity,
+            registry=registry,
+            bridge_name=bridge_name,
+            bridge_url=bridge_url,
+            ttl_seconds=args.ttl,
+            invert_qr=args.invert,
+        )
+    except (ProtocolError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        registry.close()
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "bridge_id": identity.bridge_id,
+                    "bridge_name": bridge_name,
+                    "url": bridge_url,
+                    "pubkey": identity.pubkey_b64url,
+                    "exp": session.payload.exp,
+                    "uri": session.uri,
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    exp_iso = datetime.datetime.fromtimestamp(
+        session.payload.exp, tz=datetime.timezone.utc
+    ).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+    print(f"Pax Bridge Pairing — {bridge_name} ({identity.bridge_id})")
+    print(f"URL:     {bridge_url}")
+    print(f"Expires: {exp_iso} ({args.ttl}s)")
+    if not args.no_qr:
+        print()
+        print(session.qr_text)
+    print()
+    print("Fallback pairing URI (paste into Pax app if QR scan is unavailable):")
+    print(session.uri)
+    return 0
+
+
+def _format_epoch(ts: int | None) -> str:
+    if ts is None:
+        return "-"
+    return datetime.datetime.fromtimestamp(ts, tz=datetime.timezone.utc).strftime(
+        "%Y-%m-%d %H:%M:%SZ"
+    )
+
+
+def _cmd_devices_list(config: BridgeConfig, args: argparse.Namespace) -> int:
+    registry = DeviceRegistry(_resolve_data_dir(config))
+    try:
+        devices = registry.list_devices(include_revoked=not args.active_only)
+    finally:
+        registry.close()
+
+    if args.json:
+        print(json.dumps({"devices": [d.to_dict() for d in devices]}, indent=2))
+        return 0
+
+    if not devices:
+        print("No paired devices found.")
+        return 0
+
+    header = f"{'DEVICE ID':<22} {'NAME':<24} {'TYPE':<12} {'STATUS':<9} {'PAIRED AT':<20} {'LAST SEEN':<20}"
+    print(header)
+    print("-" * len(header))
+    for d in devices:
+        status = "revoked" if d.is_revoked else "active"
+        print(
+            f"{d.device_id:<22} {d.name[:24]:<24} {d.client_type[:12]:<12} "
+            f"{status:<9} {_format_epoch(d.paired_at):<20} {_format_epoch(d.last_seen_at):<20}"
+        )
+    return 0
+
+
+def _cmd_devices_rename(config: BridgeConfig, args: argparse.Namespace) -> int:
+    registry = DeviceRegistry(_resolve_data_dir(config))
+    try:
+        updated = registry.rename_device(args.device_id, args.name)
+    except ProtocolError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        registry.close()
+
+    if updated is None:
+        print(f"Error: device '{args.device_id}' not found.", file=sys.stderr)
+        return 1
+
+    print(f"Renamed device {updated.device_id} -> {updated.name}")
+    return 0
+
+
+def _cmd_devices_revoke(config: BridgeConfig, args: argparse.Namespace) -> int:
+    registry = DeviceRegistry(_resolve_data_dir(config))
+    try:
+        revoked = registry.revoke_device(args.device_id)
+    finally:
+        registry.close()
+
+    if revoked is None:
+        print(f"Error: device '{args.device_id}' not found.", file=sys.stderr)
+        return 1
+
+    print(f"Revoked device {revoked.device_id} ({revoked.name})")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="pax-bridge",
+        description="Pax Fleet MCP Bridge server and secure QR device pairing CLI.",
+    )
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("serve", help="Run the Pax Fleet MCP Bridge HTTP/SSE server (default).")
+
+    pair_parser = subparsers.add_parser(
+        "pair",
+        help="Mint a single-use pairing token and render a terminal QR code + fallback URI.",
+    )
+    pair_parser.add_argument(
+        "--url",
+        default=None,
+        help="Bridge base URL to embed in the QR code (defaults to FLEET_PUBLIC_URL or http://<host>:<port>).",
+    )
+    pair_parser.add_argument(
+        "--name",
+        default=None,
+        help="Human-readable bridge display name (defaults to FLEET_BRIDGE_NAME or hostname).",
+    )
+    pair_parser.add_argument(
+        "--ttl",
+        type=int,
+        default=DEFAULT_PAIRING_TTL_SECONDS,
+        help=f"Pairing token TTL in seconds (default: {DEFAULT_PAIRING_TTL_SECONDS}).",
+    )
+    pair_parser.add_argument(
+        "--invert",
+        action="store_true",
+        help="Invert QR foreground/background colors (use on light-background terminals).",
+    )
+    pair_parser.add_argument(
+        "--no-qr",
+        action="store_true",
+        help="Omit the terminal QR code and print only metadata and the fallback URI.",
+    )
+    pair_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output pairing payload metadata and URI as JSON.",
+    )
+
+    devices_parser = subparsers.add_parser(
+        "devices",
+        help="Manage paired client devices (list, rename, revoke).",
+    )
+    devices_sub = devices_parser.add_subparsers(dest="devices_command", required=True)
+
+    list_parser = devices_sub.add_parser("list", help="List paired devices.")
+    list_parser.add_argument(
+        "--active-only",
+        action="store_true",
+        help="Exclude revoked devices from output.",
+    )
+    list_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output device list as JSON.",
+    )
+
+    rename_parser = devices_sub.add_parser("rename", help="Rename a paired device.")
+    rename_parser.add_argument("device_id", help="Paired device ID.")
+    rename_parser.add_argument("name", help="New display name (1-64 chars).")
+
+    revoke_parser = devices_sub.add_parser("revoke", help="Revoke a paired device immediately.")
+    revoke_parser.add_argument("device_id", help="Paired device ID to revoke.")
+
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> None:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    config = BridgeConfig.from_env()
+
+    if args.command in (None, "serve"):
+        code = _cmd_serve(config)
+    elif args.command == "pair":
+        code = _cmd_pair(config, args)
+    elif args.command == "devices":
+        if args.devices_command == "list":
+            code = _cmd_devices_list(config, args)
+        elif args.devices_command == "rename":
+            code = _cmd_devices_rename(config, args)
+        elif args.devices_command == "revoke":
+            code = _cmd_devices_revoke(config, args)
+        else:
+            parser.error(f"Unknown devices subcommand: {args.devices_command}")
+            code = 2
+    else:
+        parser.error(f"Unknown command: {args.command}")
+        code = 2
+
+    if code != 0:
+        raise SystemExit(code)
 
 
 if __name__ == "__main__":

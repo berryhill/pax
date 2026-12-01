@@ -244,6 +244,8 @@ class BridgeConfig:
     host: str = "0.0.0.0"
     port: int = 8765
     bearer_token: str = ""
+    bridge_name: str = ""
+    public_url: str = ""
     workdir: str = ""
     hermes_bin: str = "hermes"
     hermes_session: str = "voice-router"
@@ -369,6 +371,16 @@ class BridgeConfig:
             host=os.environ.get("FLEET_BRIDGE_HOST", default_host),
             port=int(os.environ.get("FLEET_BRIDGE_PORT", "8765")),
             bearer_token=os.environ.get("FLEET_BEARER_TOKEN", "").strip(),
+            bridge_name=(
+                os.environ.get("FLEET_BRIDGE_NAME")
+                or os.environ.get("PAX_BRIDGE_NAME")
+                or ""
+            ).strip(),
+            public_url=(
+                os.environ.get("FLEET_PUBLIC_URL")
+                or os.environ.get("PAX_PUBLIC_URL")
+                or ""
+            ).strip(),
             workdir=os.environ.get("FLEET_WORKDIR", default_workdir),
             hermes_bin=os.environ.get("HERMES_BIN", "hermes"),
             hermes_session=os.environ.get("HERMES_VOICE_SESSION", "voice-router"),
