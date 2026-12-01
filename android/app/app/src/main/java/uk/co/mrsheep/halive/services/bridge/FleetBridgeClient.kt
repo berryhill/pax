@@ -155,6 +155,54 @@ data class BridgeHealthResult(
     val bridgeName: String = ""
 )
 
+data class BridgeConfigFieldSchema(
+    val key: String,
+    val type: String,
+    val tier: Int = 1,
+    val requiresConfirmation: Boolean = tier == 2,
+    val description: String = "",
+    val min: Double? = null,
+    val max: Double? = null,
+    val choices: List<String> = emptyList(),
+    val maxLength: Int? = null
+)
+
+data class BridgeConfigChange(
+    val oldValue: JsonElement? = null,
+    val newValue: JsonElement? = null
+)
+
+data class BridgeConfigSnapshot(
+    val effective: Map<String, JsonElement>,
+    val defaults: Map<String, JsonElement>,
+    val overrides: Map<String, JsonElement>,
+    val schema: Map<String, BridgeConfigFieldSchema>,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
+)
+
+data class BridgeConfigUpdateResult(
+    val applied: Boolean,
+    val confirmationRequired: Boolean = false,
+    val applyMode: String = "hot_apply",
+    val tier2Keys: List<String> = emptyList(),
+    val changes: Map<String, BridgeConfigChange> = emptyMap(),
+    val effective: Map<String, JsonElement> = emptyMap(),
+    val overrides: Map<String, JsonElement> = emptyMap(),
+    val message: String? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
+)
+
+data class BridgeConfigResetResult(
+    val resetKeys: List<String> = emptyList(),
+    val changes: Map<String, BridgeConfigChange> = emptyMap(),
+    val effective: Map<String, JsonElement> = emptyMap(),
+    val overrides: Map<String, JsonElement> = emptyMap(),
+    val bridgeId: String = "",
+    val bridgeName: String = ""
+)
+
 /**
  * Non-blocking suspend REST client for the Fleet Bridge API.
  * Uses HAGeminiApp.sharedHttpClient and enforces fail-closed Ed25519 / Bearer authentication
@@ -637,6 +685,106 @@ class FleetBridgeClient(
         obj.bool("forgotten") ?: true
     }
 
+    suspend fun getBridgeConfig(keys: Collection<String>? = null): Result<BridgeConfigSnapshot> = runCatching {
+        val cleanedKeys = keys?.map { it.trim() }?.filter { it.isNotEmpty() }?.takeIf { it.isNotEmpty() }
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "config"),
+            queryParams = mapOf("keys" to cleanedKeys?.joinToString(","))
+        )
+        val effective = (obj["effective"] as? JsonObject)?.toMap() ?: emptyMap()
+        val defaults = (obj["defaults"] as? JsonObject)?.toMap() ?: emptyMap()
+        val overrides = (obj["overrides"] as? JsonObject)?.toMap() ?: emptyMap()
+        val schemaObj = obj["schema"] as? JsonObject
+        val schema = buildMap {
+            schemaObj?.forEach { (key, elem) ->
+                val spec = elem as? JsonObject ?: return@forEach
+                val tier = spec.int("tier") ?: 1
+                put(
+                    key,
+                    BridgeConfigFieldSchema(
+                        key = key,
+                        type = spec.str("type") ?: "str",
+                        tier = tier,
+                        requiresConfirmation = spec.bool("requires_confirmation") ?: (tier == 2),
+                        description = spec.str("description").orEmpty(),
+                        min = spec.dbl("min"),
+                        max = spec.dbl("max"),
+                        choices = spec.strList("choices"),
+                        maxLength = spec.int("max_length")
+                    )
+                )
+            }
+        }
+        BridgeConfigSnapshot(
+            effective = effective,
+            defaults = defaults,
+            overrides = overrides,
+            schema = schema,
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
+        )
+    }
+
+    suspend fun updateBridgeConfig(
+        updates: Map<String, JsonElement>,
+        confirmed: Boolean = false
+    ): Result<BridgeConfigUpdateResult> = runCatching {
+        require(updates.isNotEmpty()) { "updates must not be empty" }
+        val payload = buildJsonObject {
+            put(
+                "updates",
+                buildJsonObject {
+                    updates.forEach { (k, v) -> put(k, v) }
+                }
+            )
+            put("confirmed", confirmed)
+        }.toString()
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "config"),
+            method = "PATCH",
+            jsonBody = payload
+        )
+        BridgeConfigUpdateResult(
+            applied = obj.bool("applied") ?: false,
+            confirmationRequired = obj.bool("confirmation_required") ?: false,
+            applyMode = obj.str("apply_mode") ?: "hot_apply",
+            tier2Keys = obj.strList("tier2_keys"),
+            changes = (obj["changes"] as? JsonObject).toConfigChanges(),
+            effective = (obj["effective"] as? JsonObject)?.toMap() ?: emptyMap(),
+            overrides = (obj["overrides"] as? JsonObject)?.toMap() ?: emptyMap(),
+            message = obj.str("message"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
+        )
+    }
+
+    suspend fun resetBridgeConfig(keys: Collection<String>? = null): Result<BridgeConfigResetResult> = runCatching {
+        val cleanedKeys = keys?.map { it.trim() }?.filter { it.isNotEmpty() }
+        val payload = buildJsonObject {
+            if (cleanedKeys != null) {
+                put(
+                    "keys",
+                    buildJsonArray {
+                        cleanedKeys.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) }
+                    }
+                )
+            }
+        }.toString()
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "config", "reset"),
+            method = "POST",
+            jsonBody = payload
+        )
+        BridgeConfigResetResult(
+            resetKeys = obj.strList("reset_keys"),
+            changes = (obj["changes"] as? JsonObject).toConfigChanges(),
+            effective = (obj["effective"] as? JsonObject)?.toMap() ?: emptyMap(),
+            overrides = (obj["overrides"] as? JsonObject)?.toMap() ?: emptyMap(),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
+        )
+    }
+
     suspend fun fetchVoicePreviewBytes(
         voiceName: String,
         text: String? = null,
@@ -696,6 +844,16 @@ class FleetBridgeClient(
             bridgeId = bridgeId,
             bridgeName = bridgeName
         )
+    }
+
+    private fun JsonObject?.toConfigChanges(): Map<String, BridgeConfigChange> {
+        if (this == null) return emptyMap()
+        return buildMap {
+            for ((k, elem) in this@toConfigChanges) {
+                val item = elem as? JsonObject ?: continue
+                put(k, BridgeConfigChange(oldValue = item["old"], newValue = item["new"]))
+            }
+        }
     }
 
     private fun JsonObject.str(key: String): String? =

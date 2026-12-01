@@ -20,7 +20,9 @@ import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.QuickMessage
 import uk.co.mrsheep.halive.core.QuickMessageConfig
 import uk.co.mrsheep.halive.core.SecureTokenStorage
+import uk.co.mrsheep.halive.core.SkillActivationMode
 import uk.co.mrsheep.halive.core.ThemeConfig
+import uk.co.mrsheep.halive.core.ToolFilterMode
 import uk.co.mrsheep.halive.core.WakeWordConfig
 import uk.co.mrsheep.halive.core.control.UiCommandBus
 import uk.co.mrsheep.halive.services.bridge.BridgeHealthResult
@@ -160,7 +162,9 @@ class AndroidAppControlRuntime(
         thinkingLevel: String?,
         allowInterruptions: Boolean?,
         transcriptionLogging: Boolean?,
-        autoStartChat: Boolean?
+        autoStartChat: Boolean?,
+        toolFilterMode: ToolFilterMode?,
+        skillActivationMode: SkillActivationMode?
     ): Profile {
         val updated = profile.copy(
             name = name ?: profile.name,
@@ -170,7 +174,9 @@ class AndroidAppControlRuntime(
             thinkingLevel = thinkingLevel ?: profile.thinkingLevel,
             interruptable = allowInterruptions ?: profile.interruptable,
             enableTranscription = transcriptionLogging ?: profile.enableTranscription,
-            autoStartChat = autoStartChat ?: profile.autoStartChat
+            autoStartChat = autoStartChat ?: profile.autoStartChat,
+            toolFilterMode = toolFilterMode ?: profile.toolFilterMode,
+            skillActivationMode = skillActivationMode ?: profile.skillActivationMode
         )
         return app.profileService.updateProfile(updated)
     }
@@ -291,17 +297,19 @@ class AndroidAppControlRuntime(
         }
     }
 
+    private fun FleetConfig.PairedBridge.toBridgeStatusSummary(): BridgeStatusSummary =
+        BridgeStatusSummary(
+            bridgeId = bridgeId,
+            name = name.ifBlank { bridgeId },
+            url = url,
+            enabled = enabled,
+            authType = if (bridgePubkey.isNotBlank()) "ed25519" else if (bearerToken.isNotBlank()) "bearer" else "loopback",
+            runtimes = runtimes,
+            enabledRuntimes = enabledRuntimes.ifEmpty { runtimes }
+        )
+
     override fun listBridges(): List<BridgeStatusSummary> {
-        return FleetConfig.getPairedBridges(context).map { b ->
-            BridgeStatusSummary(
-                bridgeId = b.bridgeId,
-                name = b.name.ifBlank { b.bridgeId },
-                url = b.url,
-                enabled = b.enabled,
-                authType = if (b.bridgePubkey.isNotBlank()) "ed25519" else if (b.bearerToken.isNotBlank()) "bearer" else "loopback",
-                runtimes = b.enabledRuntimes.ifEmpty { b.runtimes }
-            )
-        }
+        return FleetConfig.getPairedBridges(context).map { it.toBridgeStatusSummary() }
     }
 
     override fun setBridgeEnabled(bridgeQuery: String, enabled: Boolean): Result<BridgeStatusSummary> = runCatching {
@@ -310,14 +318,24 @@ class AndroidAppControlRuntime(
         val updated = FleetConfig.setBridgeEnabled(context, target.bridgeId, enabled)
             ?: throw IllegalStateException("Could not update bridge '${target.name}'.")
         app.reloadFleetConfig()
-        BridgeStatusSummary(
-            bridgeId = updated.bridgeId,
-            name = updated.name.ifBlank { updated.bridgeId },
-            url = updated.url,
-            enabled = updated.enabled,
-            authType = if (updated.bridgePubkey.isNotBlank()) "ed25519" else if (updated.bearerToken.isNotBlank()) "bearer" else "loopback",
-            runtimes = updated.enabledRuntimes.ifEmpty { updated.runtimes }
-        )
+        updated.toBridgeStatusSummary()
+    }
+
+    override fun renameBridge(bridgeQuery: String, newName: String): Result<BridgeStatusSummary> = runCatching {
+        val target = FleetConfig.findBridgeByIdOrName(context, bridgeQuery)
+            ?: throw IllegalArgumentException("Paired bridge '$bridgeQuery' not found.")
+        val updated = FleetConfig.renamePairedBridge(context, target.bridgeId, newName)
+            ?: throw IllegalArgumentException("Invalid bridge name '$newName'.")
+        app.reloadFleetConfig()
+        updated.toBridgeStatusSummary()
+    }
+
+    override fun toggleBridgeRuntime(bridgeQuery: String, runtime: String, enabled: Boolean): Result<BridgeStatusSummary> = runCatching {
+        val target = FleetConfig.findBridgeByIdOrName(context, bridgeQuery)
+            ?: throw IllegalArgumentException("Paired bridge '$bridgeQuery' not found.")
+        val updated = FleetConfig.setBridgeRuntimeEnabled(context, target.bridgeId, runtime, enabled).getOrThrow()
+        app.reloadFleetConfig()
+        updated.toBridgeStatusSummary()
     }
 
     override suspend fun testBridgeConnection(): Result<BridgeHealthResult> =
@@ -327,15 +345,7 @@ class AndroidAppControlRuntime(
         val pairs = app.getEnabledBridgeClients()
         pairs.map { (bridge, client) ->
             async {
-                val summary = BridgeStatusSummary(
-                    bridgeId = bridge.bridgeId,
-                    name = bridge.name.ifBlank { bridge.bridgeId },
-                    url = bridge.url,
-                    enabled = bridge.enabled,
-                    authType = if (bridge.bridgePubkey.isNotBlank()) "ed25519" else if (bridge.bearerToken.isNotBlank()) "bearer" else "loopback",
-                    runtimes = bridge.enabledRuntimes.ifEmpty { bridge.runtimes }
-                )
-                summary to client.testHealth()
+                bridge.toBridgeStatusSummary() to client.testHealth()
             }
         }.awaitAll()
     }

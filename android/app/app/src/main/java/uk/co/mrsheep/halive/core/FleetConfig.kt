@@ -302,6 +302,52 @@ object FleetConfig {
     }
 
     /**
+     * Enables or disables a specific runtime (e.g., "agy", "hermes") on a paired bridge.
+     * Prevents disabling the last remaining enabled runtime; use [setBridgeEnabled] to disable
+     * the bridge entirely.
+     */
+    fun setBridgeRuntimeEnabled(
+        context: Context,
+        bridgeId: String,
+        runtime: String,
+        enabled: Boolean
+    ): Result<PairedBridge> = runCatching {
+        val cleanedRuntime = runtime.trim().lowercase()
+        require(cleanedRuntime.isNotEmpty()) { "Runtime name cannot be empty." }
+        val current = getPairedBridges(context).toMutableList()
+        val idx = current.indexOfFirst { it.bridgeId == bridgeId }
+        require(idx >= 0) { "Paired bridge '$bridgeId' not found." }
+        val existing = current[idx]
+        val baseRuntimes = existing.runtimes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            .ifEmpty { DEFAULT_RUNTIMES }
+        val currentEnabled = existing.enabledRuntimes.map { it.trim().lowercase() }.filter { it.isNotEmpty() }.distinct()
+            .ifEmpty { baseRuntimes }
+        val nextRuntimes = if (enabled && cleanedRuntime !in baseRuntimes) {
+            baseRuntimes + cleanedRuntime
+        } else {
+            baseRuntimes
+        }
+        val nextEnabled = if (enabled) {
+            (currentEnabled + cleanedRuntime).distinct()
+        } else {
+            val remaining = currentEnabled.filterNot { it == cleanedRuntime }
+            require(remaining.isNotEmpty()) {
+                "Cannot disable the last enabled runtime ('$cleanedRuntime') on '${existing.name}'. Disable the bridge instead."
+            }
+            remaining
+        }
+        val updated = existing.copy(
+            runtimes = nextRuntimes,
+            enabledRuntimes = nextEnabled
+        )
+        current[idx] = updated
+        getPrefs(context).edit()
+            .putString(KEY_PAIRED_BRIDGES_JSON, json.encodeToString(current))
+            .apply()
+        updated
+    }
+
+    /**
      * Removes a paired bridge by [bridgeId].
      */
     fun removePairedBridge(context: Context, bridgeId: String): Boolean {
