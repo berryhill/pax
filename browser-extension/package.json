@@ -1,0 +1,18 @@
+{
+  "name": "pax-browser-extension",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Proof of concept Chrome MV3 browser extension connected to the Pax Bridge for full browser control.",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "bridge:mock": "node bridge/server.js",
+    "cli": "node bridge/cli.js",
+    "test": "node --test test/ws-server.test.js test/bridge.test.js",
+    "test:e2e": "node --test test/e2e-chrome.test.js",
+    "test:e2e:pax": "node --test test/e2e-pax-bridge.test.js",
+    "test:all": "node --test test/ws-server.test.js test/bridge.test.js test/e2e-chrome.test.js test/e2e-pax-bridge.test.js"
+  }
+}

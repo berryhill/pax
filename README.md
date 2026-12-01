@@ -3,7 +3,8 @@
 *(Formerly Voicerr.)* Fork of [`mrsheepuk/ha-live`](https://github.com/mrsheepuk/ha-live) (MIT) paired with a lightweight Python FastAPI **Fleet MCP SSE Bridge** so you can talk with **Pax** on Android over native Gemini Live speech-to-speech with on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
 
 ## Layout
-- `bridge/` — Pure-Python-compatible FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
+- `bridge/` — Pure-Python-compatible FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite including `browser-control`), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, WebSocket browser control hub (`/ws/extension`, `/ws/controller`, `/api/v1/browser/*`, and `browser_status`/`browser_inspect`/`browser_command` MCP tools), live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
+- `browser-extension/` — Zero-build Chrome MV3 extension + CLI/SDK (`browser-extension/extension/` loaded unpacked in Chrome) that connects over WebSocket to `pax-fleet-bridge` for full hybrid browser automation (tabs, windows, DOM scripting, screenshots, and `chrome.debugger` CDP). See [browser-extension/README.md](browser-extension/README.md).
 - `termux/` — Idempotent Termux-on-Android bootstrap (`install.sh`), health diagnostics (`doctor.sh`), Hermes MCP setup (`configure-hermes-mcp.sh`), and background-survival guide (`termux/README.md`).
 - `android/` — Forked `ha-live` Android client (`nowake` product flavor, displayed as **Pax**):
   - Android KeyStore `EncryptedSharedPreferences` for Gemini API key + Fleet Bearer token (`allowBackup="false"`), with one-tap **Local Termux (`http://127.0.0.1:8765`)** and **Remote Host** endpoint profiles.
@@ -58,6 +59,9 @@ Open **Pax** on your Pixel (or run `./fill-pixel-onboarding.sh http://127.0.0.1:
 - **Gemini API Key** (from Google AI Studio)
 - **Fleet MCP Bridge URL** (`http://127.0.0.1:8765` for Termux, or `http://<tailscale-ip>:8765` for a remote host)
 - **Bearer Token** (`FLEET_BEARER_TOKEN` in `bridge/.env`)
+
+### 4. Optional: Connect Chrome Browser Control Extension
+Load `browser-extension/extension/` unpacked in `chrome://extensions`, open the **Pax Bridge Control** popup, set `ws://127.0.0.1:8765/ws/extension` (or your Tailscale host) + `FLEET_BEARER_TOKEN`, and click **Save** -> **Connect**. See [browser-extension/README.md](browser-extension/README.md) for CLI and protocol details.
 
 ## Pax v3 Status (Epic #11)
 - **Implemented & Closed:** Core 5-tab UI shell, top bar, theming, and connection status ribbon ([#12](https://github.com/berryhill/pax/issues/12)); compact live talk dock, animated 3-state orb visualizer, and barge-in ([#13](https://github.com/berryhill/pax/issues/13)).

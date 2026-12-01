@@ -1,0 +1,6 @@
+{
+  "bridgeUrl": "ws://127.0.0.1:8765/ws/extension",
+  "token": "",
+  "autoConnect": true,
+  "streamEvents": true
+}
