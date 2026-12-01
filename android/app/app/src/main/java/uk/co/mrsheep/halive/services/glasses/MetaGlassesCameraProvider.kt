@@ -16,20 +16,34 @@ import com.meta.wearable.dat.camera.Stream
 import com.meta.wearable.dat.camera.addCamera
 import com.meta.wearable.dat.camera.types.PhotoData
 import com.meta.wearable.dat.camera.types.StreamConfiguration
+import com.meta.wearable.dat.camera.types.StreamError
 import com.meta.wearable.dat.camera.types.StreamState
 import com.meta.wearable.dat.camera.types.VideoQuality
 import com.meta.wearable.dat.core.Wearables
 import com.meta.wearable.dat.core.selectors.AutoDeviceSelector
 import com.meta.wearable.dat.core.session.DeviceSessionState
+import com.meta.wearable.dat.core.types.DeviceSessionError
+import com.meta.wearable.dat.core.types.Permission
+import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
 import uk.co.mrsheep.halive.ui.settings.MetaGlassesUiFormatter
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * Adapter interface to the official Meta Wearables Device Access Toolkit (DAT) SDK.
@@ -57,8 +71,10 @@ class MetaWearablesSdkCameraBridge(
     companion object {
         private const val TAG = "MetaWearablesSdkBridge"
         private const val SESSION_START_TIMEOUT_MS = 10_000L
+        private const val SESSION_STOP_TIMEOUT_MS = 2_000L
         private const val STREAM_START_TIMEOUT_MS = 10_000L
         private const val CAPTURE_TIMEOUT_MS = 10_000L
+        private const val ERROR_SETTLE_DELAY_MS = 100L
         private const val JPEG_ENCODE_QUALITY = 92
 
         private val initialized = AtomicBoolean(false)
@@ -73,6 +89,170 @@ class MetaWearablesSdkCameraBridge(
             val err = result.errorOrNull()?.description ?: result.exceptionOrNull()?.message ?: "unknown error"
             Log.w(TAG, "Wearables.initialize failed: $err")
             return false
+        }
+
+        /**
+         * Subscribes to [errorsFlow] before invoking [startAction] so synchronous preflight errors
+         * (e.g., `NO_ELIGIBLE_DEVICE` while state stays `IDLE`) and async termination errors
+         * (emitted alongside `DeviceSessionState.STOPPED`) are never lost.
+         */
+        internal suspend fun awaitSessionStarted(
+            stateFlow: StateFlow<DeviceSessionState>,
+            errorsFlow: Flow<DeviceSessionError>,
+            deviceName: String,
+            timeoutMs: Long = SESSION_START_TIMEOUT_MS,
+            startAction: () -> Unit
+        ) {
+            withTimeout(timeoutMs) {
+                coroutineScope {
+                    val lastError = AtomicReference<DeviceSessionError?>(null)
+                    val outcome = CompletableDeferred<Result<Unit>>()
+
+                    val errorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                        errorsFlow.collect { err ->
+                            lastError.compareAndSet(null, err)
+                            // If start() failed preflight synchronously, state stays IDLE and
+                            // never transitions to STOPPED, so fail immediately on the error.
+                            if (stateFlow.value == DeviceSessionState.IDLE) {
+                                outcome.complete(
+                                    Result.failure(
+                                        IllegalStateException(
+                                            "Meta Wearables device session failed before starting for $deviceName: ${err.name} (${err.description})"
+                                        )
+                                    )
+                                )
+                            }
+                        }
+                    }
+
+                    val stateJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                        stateFlow.collect { state ->
+                            when (state) {
+                                DeviceSessionState.STARTED -> {
+                                    outcome.complete(Result.success(Unit))
+                                }
+                                DeviceSessionState.STOPPED -> {
+                                    // Give a concurrently-emitted DeviceSessionError a brief moment to arrive.
+                                    if (lastError.get() == null) {
+                                        delay(ERROR_SETTLE_DELAY_MS)
+                                    }
+                                    val err = lastError.get()
+                                    val detail = if (err != null) {
+                                        ": ${err.name} (${err.description})"
+                                    } else {
+                                        ""
+                                    }
+                                    outcome.complete(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                "Meta Wearables device session ended in state $state for $deviceName$detail"
+                                            )
+                                        )
+                                    )
+                                }
+                                else -> Unit
+                            }
+                        }
+                    }
+
+                    try {
+                        startAction()
+                        outcome.await().getOrThrow()
+                    } finally {
+                        errorJob.cancel()
+                        stateJob.cancel()
+                    }
+                }
+            }
+        }
+
+        /**
+         * Subscribes to [errorsFlow] before invoking [startAction] and waits for [StreamState.STREAMING].
+         *
+         * `StreamImpl` initializes its state flow to [StreamState.STOPPED] and transitions
+         * asynchronously after `stream.start()` returns, so an initial `STOPPED` value MUST NOT
+         * be treated as a failure until a non-`STOPPED` state has been observed.
+         */
+        internal suspend fun awaitStreamStreaming(
+            stateFlow: StateFlow<StreamState>,
+            errorsFlow: Flow<StreamError>,
+            timeoutMs: Long = STREAM_START_TIMEOUT_MS,
+            startAction: () -> Unit
+        ) {
+            withTimeout(timeoutMs) {
+                coroutineScope {
+                    val lastError = AtomicReference<StreamError?>(null)
+                    val hasSeenNonStopped = AtomicBoolean(stateFlow.value != StreamState.STOPPED)
+                    val outcome = CompletableDeferred<Result<Unit>>()
+
+                    val errorJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                        errorsFlow.collect { err ->
+                            lastError.compareAndSet(null, err)
+                            outcome.complete(
+                                Result.failure(
+                                    IllegalStateException(
+                                        "Meta Wearables camera stream failed: ${err.name} (${err.description})"
+                                    )
+                                )
+                            )
+                        }
+                    }
+
+                    val stateJob = launch(start = CoroutineStart.UNDISPATCHED) {
+                        stateFlow.collect { state ->
+                            when (state) {
+                                StreamState.STREAMING -> {
+                                    outcome.complete(Result.success(Unit))
+                                }
+                                StreamState.STARTING,
+                                StreamState.STARTED,
+                                StreamState.PAUSED,
+                                StreamState.STOPPING -> {
+                                    hasSeenNonStopped.set(true)
+                                }
+                                StreamState.CLOSED -> {
+                                    if (lastError.get() == null) {
+                                        delay(ERROR_SETTLE_DELAY_MS)
+                                    }
+                                    val err = lastError.get()
+                                    val detail = if (err != null) ": ${err.name} (${err.description})" else ""
+                                    outcome.complete(
+                                        Result.failure(
+                                            IllegalStateException(
+                                                "Meta Wearables camera stream entered state $state before capture$detail"
+                                            )
+                                        )
+                                    )
+                                }
+                                StreamState.STOPPED -> {
+                                    if (hasSeenNonStopped.get()) {
+                                        if (lastError.get() == null) {
+                                            delay(ERROR_SETTLE_DELAY_MS)
+                                        }
+                                        val err = lastError.get()
+                                        val detail = if (err != null) ": ${err.name} (${err.description})" else ""
+                                        outcome.complete(
+                                            Result.failure(
+                                                IllegalStateException(
+                                                    "Meta Wearables camera stream entered state $state before capture$detail"
+                                                )
+                                            )
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    try {
+                        startAction()
+                        outcome.await().getOrThrow()
+                    } finally {
+                        errorJob.cancel()
+                        stateJob.cancel()
+                    }
+                }
+            }
         }
 
         internal fun encodePhotoDataToJpeg(photoData: PhotoData): ByteArray? {
@@ -126,23 +306,32 @@ class MetaWearablesSdkCameraBridge(
                 )
             }
 
+            val cameraPermResult = runCatching { Wearables.checkPermissionStatus(Permission.CAMERA) }.getOrNull()
+            val cameraPermStatus = cameraPermResult?.getOrNull()
+            if (cameraPermStatus is PermissionStatus.Denied) {
+                throw IllegalStateException(
+                    "Meta glasses camera permission is not granted (PERMISSIONS_DENIED). Open Pax Settings and tap 'Grant Camera Permission'."
+                )
+            }
+
             val sessionResult = Wearables.createSession(AutoDeviceSelector())
             val session = sessionResult.getOrNull() ?: throw IllegalStateException(
                 "Failed to create Meta Wearables session: " +
-                    (sessionResult.errorOrNull()?.description ?: sessionResult.exceptionOrNull()?.message ?: "unknown error")
+                    (sessionResult.errorOrNull()?.let { "${it.name} (${it.description})" }
+                        ?: sessionResult.exceptionOrNull()?.message
+                        ?: "unknown error")
             )
 
             var camera: Camera? = null
             var stream: Stream? = null
             try {
-                session.start()
-                val sessionState = withTimeout(SESSION_START_TIMEOUT_MS) {
-                    session.state.first { state ->
-                        state == DeviceSessionState.STARTED || state == DeviceSessionState.STOPPED
-                    }
-                }
-                if (sessionState != DeviceSessionState.STARTED) {
-                    throw IllegalStateException("Meta Wearables device session ended in state $sessionState for ${device.name}")
+                awaitSessionStarted(
+                    stateFlow = session.state,
+                    errorsFlow = session.errors,
+                    deviceName = device.name,
+                    timeoutMs = SESSION_START_TIMEOUT_MS
+                ) {
+                    session.start()
                 }
 
                 val cameraResult = session.addCamera(
@@ -153,31 +342,31 @@ class MetaWearablesSdkCameraBridge(
                 )
                 camera = cameraResult.getOrNull() ?: throw IllegalStateException(
                     "Failed to attach Meta Wearables camera: " +
-                        (cameraResult.errorOrNull()?.description ?: cameraResult.exceptionOrNull()?.message ?: "unknown error")
+                        (cameraResult.errorOrNull()?.let { "${it.name} (${it.description})" }
+                            ?: cameraResult.exceptionOrNull()?.message
+                            ?: "unknown error")
                 )
 
-                stream = camera.stream
-                val startResult = stream.start()
-                if (startResult.isFailure) {
-                    throw IllegalStateException(
-                        "Failed to start Meta Wearables camera stream: " +
-                            (startResult.errorOrNull()?.description ?: startResult.exceptionOrNull()?.message ?: "unknown error")
-                    )
-                }
-
-                val streamState = withTimeout(STREAM_START_TIMEOUT_MS) {
-                    stream.state.first { state ->
-                        state == StreamState.STREAMING ||
-                            state == StreamState.STOPPED ||
-                            state == StreamState.CLOSED
+                val activeStream = camera.stream
+                stream = activeStream
+                awaitStreamStreaming(
+                    stateFlow = activeStream.state,
+                    errorsFlow = activeStream.errorStream,
+                    timeoutMs = STREAM_START_TIMEOUT_MS
+                ) {
+                    val startResult = activeStream.start()
+                    if (startResult.isFailure) {
+                        throw IllegalStateException(
+                            "Failed to start Meta Wearables camera stream: " +
+                                (startResult.errorOrNull()?.let { "${it.name} (${it.description})" }
+                                    ?: startResult.exceptionOrNull()?.message
+                                    ?: "unknown error")
+                        )
                     }
-                }
-                if (streamState != StreamState.STREAMING) {
-                    throw IllegalStateException("Meta Wearables camera stream entered state $streamState before capture")
                 }
 
                 val photoResult = withTimeout(CAPTURE_TIMEOUT_MS) {
-                    stream.capturePhoto()
+                    activeStream.capturePhoto()
                 }
                 val photoData = photoResult.getOrNull() ?: throw IllegalStateException(
                     "Meta Wearables capturePhoto failed: " +
@@ -189,11 +378,18 @@ class MetaWearablesSdkCameraBridge(
                 Log.e(TAG, "Meta Wearables SDK capture failed for ${device.name}", e)
                 throw e
             } finally {
-                runCatching { stream?.stop() }
-                runCatching { stream?.close() }
-                runCatching { camera?.stop() }
-                runCatching { camera?.close() }
-                runCatching { session.stop() }
+                withContext(NonCancellable) {
+                    runCatching { stream?.stop() }
+                    runCatching { stream?.close() }
+                    runCatching { camera?.stop() }
+                    runCatching { camera?.close() }
+                    runCatching { session.stop() }
+                    runCatching {
+                        withTimeoutOrNull(SESSION_STOP_TIMEOUT_MS) {
+                            session.state.first { it == DeviceSessionState.STOPPED }
+                        }
+                    }
+                }
             }
         }
 }
@@ -344,11 +540,7 @@ class MetaGlassesCameraProvider(
                 )
             }
         } catch (e: Exception) {
-            val recovery = if (MetaGlassesUiFormatter.isUnregisteredErrorMessage(e.message)) {
-                "No photo was taken. Your Meta glasses are not registered yet. Open Pax Settings and tap 'Register Meta Glasses' to link them in the Meta AI app, then try again."
-            } else {
-                "No photo was taken. Check your Meta glasses connection and try again."
-            }
+            val recovery = MetaGlassesUiFormatter.recoveryInstructionForCaptureError(e.message)
             GlassesCaptureResult.Failure(
                 code = GlassesCaptureErrorCode.CAPTURE_FAILED,
                 message = "Glasses capture failed: ${e.message ?: "unknown error"}",
