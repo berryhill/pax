@@ -192,3 +192,14 @@ skills:
     platforms:
       - termux
       - linux
+  - name: browser-control
+    version: "1.0.0"
+    path: browser-control/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux

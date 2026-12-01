@@ -16,6 +16,7 @@ EXPECTED_BUNDLED_SKILLS = {
     "termux-host",
     "fleet-triage",
     "spotify-control",
+    "browser-control",
 }
 
 
@@ -60,6 +61,10 @@ def test_manifest_and_bundled_skills_parse_and_load():
     search_res = registry.search("duckduckgo web search")
     matched_names = [r["name"] for r in search_res["results"]]
     assert "web-search-ddg" in matched_names
+
+    browser_search = registry.search("chrome browser tabs screenshot cdp")
+    browser_matched = [r["name"] for r in browser_search["results"]]
+    assert "browser-control" in browser_matched
 
 
 def test_spotify_control_skill_and_helper_script():
@@ -420,6 +425,7 @@ def test_skills_rest_api_endpoints_auth_filtering_and_detail(tmp_path):
     assert "app-ui-control" in names
     assert "phone-vision-inspector" in names
     assert "spotify-control" in names
+    assert "browser-control" in names
 
     # Alias /skills returns the same contract
     resp_alias = client.get("/skills?locality=on-device", headers=headers)
