@@ -36,8 +36,14 @@ class AppToolExecutor(
         val timestamp = createTimestamp()
 
         try {
+            val isLocalTool = localTools[name] != null
+            // Flush and sync any in-progress spoken turn BEFORE running the tool so
+            // phone transcript queries see current turns and bridge dispatches/rooms
+            // receive accurate chronology and the user's latest spoken words.
+            logger.flushPendingVoiceTurnAndSync(syncToBridge = !isLocalTool)
+
             // Check if this is a local tool and execute that instead
-            val result = if (localTools[name] != null) {
+            val result = if (isLocalTool) {
                 localTools[name]!!.execute(name, arguments)
             } else {
                 toolExecutor.callTool(name, arguments)

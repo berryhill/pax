@@ -134,6 +134,13 @@ class GeminiLiveSession(
         // Playback chunk size (~20ms of audio)
         private const val PLAYBACK_CHUNK_MS = 20
         private val PLAYBACK_CHUNK_BYTES = PLAYBACK_CHUNK_MS * SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
+
+        // Context window compression thresholds:
+        // Static startup prompt + ~25 MCP/local tool schemas consume ~7-9k tokens at t=0.
+        // Keeping trigger/target generous (64k -> 32k on 128k Live models) prevents evicting
+        // opening turns just 2-3 minutes into a call while still bounding long sessions.
+        internal const val COMPRESSION_TRIGGER_TOKENS = 64_000L
+        internal const val COMPRESSION_TARGET_TOKENS = 32_000L
     }
 
     private val client = GeminiLiveClient(apiKey, sharedHttpClient, logger = logger)
@@ -198,6 +205,7 @@ class GeminiLiveSession(
     private var isModelTurnActive = false
     @Volatile
     private var lastUserSpeechAtMs = 0L
+    private val modelTurnBoundarySeq = AtomicLong(0)
     private val fleetUpdateMutex = Mutex()
 
     // Recording (microphone input)
@@ -447,8 +455,8 @@ class GeminiLiveSession(
                 ),
                 sessionResumption = SessionResumptionConfig(handle = resumptionHandle),
                 contextWindowCompression = ContextWindowCompressionConfig(
-                    triggerTokens = 12_000L,
-                    slidingWindow = SlidingWindow(targetTokens = 6_000L)
+                    triggerTokens = COMPRESSION_TRIGGER_TOKENS,
+                    slidingWindow = SlidingWindow(targetTokens = COMPRESSION_TARGET_TOKENS)
                 )
             )
         )
@@ -975,6 +983,8 @@ class GeminiLiveSession(
         if (message.serverContent.interrupted == true) {
             Log.d(TAG, "Turn interrupted")
             isModelTurnActive = false
+            modelTurnBoundarySeq.incrementAndGet()
+            logger?.flushPendingVoiceTurn()
             // Clear the jitter buffer to immediately stop playback. The amount
             // discarded matters: a false interruption (e.g. echo tripping the
             // server VAD) audibly cuts off the rest of the response.
@@ -1003,6 +1013,8 @@ class GeminiLiveSession(
         if (message.serverContent.turnComplete == true) {
             Log.d(TAG, "Turn completed")
             isModelTurnActive = false
+            modelTurnBoundarySeq.incrementAndGet()
+            logger?.flushPendingVoiceTurn()
             val stats = decodeStage?.takeStatsSummary() ?: "decode stage not running"
             val remainingMs = jitterBuffer?.bufferedMs() ?: 0
             debugLog("TurnComplete", "$stats; ~${remainingMs}ms still buffered for playback")
@@ -1112,7 +1124,27 @@ class GeminiLiveSession(
             }
 
             if (isSessionActive) {
+                val boundaryBefore = modelTurnBoundarySeq.get()
                 sendText(text)
+                // Give Gemini a brief window to start and finish speaking this update
+                // before releasing fleetUpdateMutex so back-to-back room/fleet updates
+                // never collide mid-utterance and cut off the first update.
+                val startWaitDeadline = SystemClock.elapsedRealtime() + 2_500L
+                while (isSessionActive && SystemClock.elapsedRealtime() < startWaitDeadline) {
+                    val bufferedMs = jitterBuffer?.bufferedMs() ?: 0
+                    if (isModelTurnActive || bufferedMs > 0 || modelTurnBoundarySeq.get() != boundaryBefore) {
+                        break
+                    }
+                    delay(100)
+                }
+                val finishWaitDeadline = SystemClock.elapsedRealtime() + 12_000L
+                while (isSessionActive && SystemClock.elapsedRealtime() < finishWaitDeadline) {
+                    val bufferedMs = jitterBuffer?.bufferedMs() ?: 0
+                    if (!isModelTurnActive && bufferedMs == 0) {
+                        break
+                    }
+                    delay(120)
+                }
             }
         }
     }

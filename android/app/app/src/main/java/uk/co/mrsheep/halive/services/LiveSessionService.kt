@@ -17,6 +17,7 @@ import kotlinx.coroutines.CoroutineScope
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
@@ -107,6 +109,10 @@ class LiveSessionService : Service(), AppLogger {
     private var pendingTurnText = StringBuilder()
     private var pendingTurnId: String = ""
     private var pendingTurnTs: Double = 0.0
+    @Volatile
+    private var lastLocalTurnSaveJob: Job? = null
+    @Volatile
+    private var lastBridgeTurnSyncJob: Job? = null
     @Volatile
     private var activeFleetSessionId: String = java.util.UUID.randomUUID().toString()
     @Volatile
@@ -757,10 +763,27 @@ class LiveSessionService : Service(), AppLogger {
         }
     }
 
-    private fun flushPendingVoiceTurn() {
+    override fun flushPendingVoiceTurn() {
         val completed = synchronized(turnBufferLock) { takePendingTurnLocked() }
         if (completed != null) {
             dispatchContextTurnAsync(completed)
+        }
+    }
+
+    override suspend fun flushPendingVoiceTurnAndSync(syncToBridge: Boolean, timeoutMs: Long) {
+        val completed = synchronized(turnBufferLock) { takePendingTurnLocked() }
+        if (completed != null) {
+            dispatchContextTurnAsync(completed)
+        }
+        val localJob = lastLocalTurnSaveJob
+        if (localJob != null && !localJob.isCompleted) {
+            withTimeoutOrNull(timeoutMs) { localJob.join() }
+        }
+        if (syncToBridge) {
+            val bridgeJob = lastBridgeTurnSyncJob
+            if (bridgeJob != null && !bridgeJob.isCompleted) {
+                withTimeoutOrNull(timeoutMs) { bridgeJob.join() }
+            }
         }
     }
 
@@ -784,11 +807,11 @@ class LiveSessionService : Service(), AppLogger {
         speaker: String,
         text: String,
         createdAtMs: Long
-    ) {
+    ): Job? {
         val incognito = activeFleetIncognito || FleetConfig.incognito(this)
-        if (incognito || text.isBlank()) return
+        if (incognito || text.isBlank()) return null
         val profileName = currentProfile?.name ?: ""
-        contextSyncScope.launch {
+        val localWriteJob = contextSyncScope.launch {
             // 1. Store immediately on-device with offline 256-dim trigram/token vector (<1ms)
             phoneTranscriptStore.appendTurn(
                 id = turnId,
@@ -798,13 +821,17 @@ class LiveSessionService : Service(), AppLogger {
                 createdAtMs = createdAtMs,
                 profileName = profileName
             )
-            // 2. Best-effort async 256-dim Gemini neural semantic embedding upgrade
-            val apiKey = GeminiConfig.getApiKey(this@LiveSessionService)
-            val semanticVec = embeddingClient.embed(text, apiKey)
-            if (semanticVec != null) {
-                phoneTranscriptStore.updateSemanticEmbedding(turnId, semanticVec)
+            // 2. Best-effort async 256-dim Gemini neural semantic embedding upgrade (detached so sync barrier doesn't block on network)
+            contextSyncScope.launch {
+                val apiKey = GeminiConfig.getApiKey(this@LiveSessionService)
+                val semanticVec = embeddingClient.embed(text, apiKey)
+                if (semanticVec != null) {
+                    phoneTranscriptStore.updateSemanticEmbedding(turnId, semanticVec)
+                }
             }
         }
+        lastLocalTurnSaveJob = localWriteJob
+        return localWriteJob
     }
 
     private fun dispatchContextTurnAsync(turn: VoiceContextTurn) {
@@ -824,7 +851,7 @@ class LiveSessionService : Service(), AppLogger {
         val app = application as? HAGeminiApp ?: return
         val fleetUrl = app.fleetBaseUrl ?: return
         val token = app.fleetBearerToken
-        contextSyncScope.launch {
+        lastBridgeTurnSyncJob = contextSyncScope.launch {
             postFleetContextTurns(
                 sharedHttpClient = app.sharedHttpClient,
                 baseUrl = fleetUrl,
@@ -991,7 +1018,7 @@ class LiveSessionService : Service(), AppLogger {
             "search_phone_transcripts" to LocalTool(
                 definition = McpTool(
                     name = "search_phone_transcripts",
-                    description = "Search past voice conversation transcripts stored directly on this phone using hybrid semantic + trigram vector search. Use whenever the user asks about a prior conversation, decision, topic, or says 'where were we?'.",
+                    description = "Search BOTH the current ongoing call and past voice conversation transcripts stored directly on this phone using hybrid semantic + trigram vector search. Use whenever the user asks about something said earlier in this call or in a prior call.",
                     inputSchema = McpInputSchema(
                         type = "object",
                         properties = mapOf(
@@ -1005,7 +1032,7 @@ class LiveSessionService : Service(), AppLogger {
                             ),
                             "session_id" to McpProperty(
                                 type = "string",
-                                description = "Optional session_id to restrict search to one conversation"
+                                description = "Optional session_id (or 'current' / 'previous') to restrict search to one conversation"
                             )
                         ),
                         required = listOf("query")
@@ -1014,7 +1041,11 @@ class LiveSessionService : Service(), AppLogger {
                 execute = { _, arguments ->
                     val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
                     val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 6).coerceIn(1, 15)
-                    val sessionFilter = arguments["session_id"]?.jsonPrimitive?.contentOrNull?.trim()
+                    val rawSessionFilter = arguments["session_id"]?.jsonPrimitive?.contentOrNull?.trim()
+                    val sessionFilter = when (rawSessionFilter?.lowercase(java.util.Locale.US)) {
+                        "current", "this", "active", "now" -> activeFleetSessionId
+                        else -> rawSessionFilter
+                    }
                     if (query.isEmpty()) {
                         ToolCallResult(
                             isError = true,
@@ -1028,7 +1059,8 @@ class LiveSessionService : Service(), AppLogger {
                                 query = query,
                                 querySemanticVec = querySemVec,
                                 limit = limit,
-                                sessionId = sessionFilter
+                                sessionId = sessionFilter,
+                                activeSessionId = activeFleetSessionId
                             )
                         }
                         val (totalSessions, totalTurns) = withContext(Dispatchers.IO) {
@@ -1109,17 +1141,17 @@ class LiveSessionService : Service(), AppLogger {
             "get_phone_transcript" to LocalTool(
                 definition = McpTool(
                     name = "get_phone_transcript",
-                    description = "Read the full turn-by-turn transcript of a saved conversation stored on this phone. Pass a session_id from list_phone_conversations or search_phone_transcripts, or pass 'previous' / 'latest'.",
+                    description = "Read the exact turn-by-turn transcript from turn 1 onward for THIS ongoing call or any prior saved call on this phone. Pass session_id='current' to read/quote earlier turns of THIS active call verbatim, 'previous' for the prior call, 'latest', or an exact session_id.",
                     inputSchema = McpInputSchema(
                         type = "object",
                         properties = mapOf(
                             "session_id" to McpProperty(
                                 type = "string",
-                                description = "Exact session_id, or 'previous' for the prior call, or 'latest'"
+                                description = "'current' for THIS ongoing call from turn 1, 'previous' for the prior call, 'latest', or an exact session_id"
                             ),
                             "limit" to McpProperty(
                                 type = "integer",
-                                description = "Maximum turns to return (default 40, max 120)"
+                                description = "Maximum turns to return (default 60, max 150)"
                             )
                         ),
                         required = listOf("session_id")
@@ -1127,10 +1159,10 @@ class LiveSessionService : Service(), AppLogger {
                 ),
                 execute = { _, arguments ->
                     val requestedId = arguments["session_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
-                    val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 40).coerceIn(1, 120)
+                    val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 60).coerceIn(1, 150)
                     val (resolvedId, turns) = withContext(Dispatchers.IO) {
                         phoneTranscriptStore.getSessionTranscript(
-                            sessionId = requestedId.ifEmpty { "previous" },
+                            sessionId = requestedId.ifEmpty { "current" },
                             limit = limit,
                             activeSessionId = activeFleetSessionId
                         )

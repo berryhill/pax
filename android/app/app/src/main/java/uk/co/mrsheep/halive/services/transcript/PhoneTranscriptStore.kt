@@ -394,7 +394,8 @@ class PhoneTranscriptStore(context: Context) {
         querySemanticVec: FloatArray? = null,
         limit: Int = 6,
         sessionId: String? = null,
-        excludeSessionId: String? = null
+        excludeSessionId: String? = null,
+        activeSessionId: String? = null
     ): List<TranscriptSearchHit> {
         val cleanQuery = query.trim()
         if (cleanQuery.isEmpty()) return emptyList()
@@ -415,8 +416,9 @@ class PhoneTranscriptStore(context: Context) {
                 val whereClauses = mutableListOf<String>()
                 val args = mutableListOf<String>()
                 if (!sessionId.isNullOrBlank()) {
+                    val resolvedFilter = resolveSessionIdLocked(sessionId, activeSessionId) ?: sessionId.trim()
                     whereClauses.add("session_id = ?")
-                    args.add(sessionId.trim())
+                    args.add(resolvedFilter)
                 } else if (!excludeSessionId.isNullOrBlank()) {
                     whereClauses.add("session_id != ?")
                     args.add(excludeSessionId.trim())
@@ -575,7 +577,15 @@ class PhoneTranscriptStore(context: Context) {
         val raw = requested.trim()
         if (raw.isEmpty()) return null
         val lower = raw.lowercase(Locale.US)
-        if (lower == "latest" || lower == "recent" || lower == "previous" || lower == "last") {
+        if (lower == "current" || lower == "this" || lower == "active" || lower == "now") {
+            if (!activeSessionId.isNullOrBlank()) {
+                return activeSessionId
+            }
+            // Fall through to latest saved session when no active session id is supplied
+        }
+        if (lower == "current" || lower == "this" || lower == "active" || lower == "now" ||
+            lower == "latest" || lower == "recent" || lower == "previous" || lower == "last"
+        ) {
             val db = dbHelper.readableDatabase
             val excludeActive = (lower == "previous" || lower == "last") && !activeSessionId.isNullOrBlank()
             val sql = if (excludeActive) {

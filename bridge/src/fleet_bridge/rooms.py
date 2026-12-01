@@ -119,6 +119,7 @@ class Room:
     next_seq: int = 1
     auto_hops: int = 0
     room_generation: int = 0
+    last_explicit_send_at: float = 0.0
     turns: list[RoomTurn] = field(default_factory=list)
     participants: dict[str, RoomParticipant] = field(default_factory=dict)
     seen_external_ids: set[str] = field(default_factory=set)
@@ -152,17 +153,17 @@ class Room:
 
 def _format_spoken_prompt(turn: RoomTurn) -> str:
     if turn.kind == "system":
-        return f"[Room notice #{turn.seq}]: {turn.text}"
+        return f"Room notice: {turn.text}"
     if turn.addressee and turn.addressee not in ("user", "gemini", "all"):
         return (
-            f"[Room turn #{turn.seq} | {turn.speaker} to {turn.addressee}]: {turn.text} "
-            f"(Relay this attributed turn briefly as {turn.speaker} speaking to {turn.addressee}; "
-            "do not invent an extra reply.)"
+            f"Room update from {turn.speaker} to {turn.addressee}: {turn.text} "
+            f"(Relay this aloud concisely as {turn.speaker} speaking to {turn.addressee} "
+            "using plain natural speech with no brackets, labels, or colon prefixes.)"
         )
     return (
-        f"[Room turn #{turn.seq} | {turn.speaker}]: {turn.text} "
-        f"(Voice this attributed turn clearly as {turn.speaker} without adding extra commentary "
-        "unless the user asks.)"
+        f"Room update from {turn.speaker}: {turn.text} "
+        f"(Speak this update aloud concisely as {turn.speaker} in plain natural speech, "
+        "starting directly with their message — never read brackets, labels, or prefixes like '[From ...]:' aloud.)"
     )
 
 
@@ -365,7 +366,13 @@ class RoomManager:
                     return candidate
         return None
 
-    def list_rooms(self, *, owner_session_id: str | None = None, private: bool = False) -> list[dict[str, Any]]:
+    def list_rooms(
+        self,
+        *,
+        owner_session_id: str | None = None,
+        private: bool = False,
+        include_recent_turns: int = 0,
+    ) -> list[dict[str, Any]]:
         self.expire_idle_rooms()
         result: list[dict[str, Any]] = []
         for room in self._rooms.values():
@@ -373,7 +380,7 @@ class RoomManager:
                 continue
             if private and not room.private:
                 continue
-            result.append(room.to_status_dict())
+            result.append(room.to_status_dict(include_recent_turns=include_recent_turns))
         return result
 
     def join_agents(
@@ -653,6 +660,8 @@ class RoomManager:
 
         triggered: list[str] = []
         if request_reply and room.status == "active":
+            if external_id is None and turn_kind == "human":
+                room.last_explicit_send_at = time.monotonic()
             for agent_name in target_agents:
                 if self._enqueue_agent_trigger(room, agent_name, turn.seq, canonical_speaker):
                     triggered.append(agent_name)
@@ -673,23 +682,39 @@ class RoomManager:
         text: str,
         external_id: str | None = None,
         private: bool = False,
+        turn_ts: float | None = None,
     ) -> dict[str, Any] | None:
         """Fan out a finalized user/Gemini voice turn into the session's active room, if any."""
         room = self.get_active_room_for_session(session_id, private=private)
         if room is None or room.status == "ended":
             return None
 
+        # Ignore spoken turns whose real client timestamp predates the room creation
+        # (e.g. a delayed turn flush from before room_manage(create) ran).
+        if isinstance(turn_ts, (int, float)):
+            now = time.time()
+            if abs(now - float(turn_ts)) <= 300.0 and float(turn_ts) < (room.created_at - 0.25):
+                return None
+
         norm_role = role.strip().lower()
         is_user = norm_role == "user"
         speaker = "user" if is_user else "gemini"
         # Gemini's own voice turns are context-only (request_reply=False) so Gemini
         # narrating an agent reply doesn't accidentally re-trigger agents in a loop.
+        # Likewise, if the voice model JUST sent an explicit room_send within the last
+        # 4 seconds, treat the passive ASR turn flush as context-only so the same user
+        # utterance never double-triggers agents (or triggers an excluded agent).
+        recent_explicit = (
+            room.last_explicit_send_at > 0.0
+            and (time.monotonic() - room.last_explicit_send_at) <= 4.0
+        )
+        should_trigger = is_user and not recent_explicit
         return self.post_turn(
             room.room_id,
             speaker=speaker,
             text=text,
             addressee=None,
-            request_reply=is_user,
+            request_reply=should_trigger,
             external_id=external_id,
             owner_session_id=session_id,
             private=private,
@@ -859,20 +884,51 @@ class RoomManager:
                         targets.append(resolved)
                         break
 
-        # 3. For human voice turns, allow natural mentions like "ask agy and hermes" or "everyone"
+        # 3. For human voice turns, allow natural direct addressing like "Okay, agy." or
+        # "ask agy and hermes", while ignoring negated/exclusionary mentions like
+        # "I never said include hermes" or "don't ask hermes".
         if not targets and allow_all_keywords:
             if _ALL_KEYWORDS_RE.search(text):
                 return joined_agents, "all"
             lowered = text.lower()
+            direct_targets: list[str] = []
+            fallback_targets: list[str] = []
             for p in room.joined_agents():
                 if p.name == exclude_speaker or p.muted:
                     continue
                 names_to_check = [p.name, *p.aliases]
+                matched_direct = False
+                matched_non_negated = False
                 for cand in names_to_check:
-                    if re.search(rf"\b{re.escape(cand.lower())}\b", lowered):
-                        if p.name not in targets:
-                            targets.append(p.name)
+                    esc = re.escape(cand.lower())
+                    if not re.search(rf"\b{esc}\b", lowered):
+                        continue
+                    negated_pat = (
+                        rf"\b(?:never\s+(?:said|asked|told|meant|wanted)\s+(?:to\s+)?"
+                        rf"(?:include|add|invite|bring|ask|ping|call)?\s*"
+                        rf"|didn'?t\s+(?:say|ask|mean|want|tell|invite)\s+(?:to\s+)?"
+                        rf"(?:include|add|invite|bring|ask|ping|call)?\s*"
+                        rf"|don'?t\s+(?:include|add|invite|bring|ask|ping|call)\s+"
+                        rf"|not\s+(?:talking\s+to\s+|asking\s+)?|without\s+|remove\s+|kick\s+|drop\s+)"
+                        rf"{esc}\b"
+                    )
+                    stripped = re.sub(negated_pat, " ", lowered)
+                    if not re.search(rf"\b{esc}\b", stripped):
+                        # Only appeared in a negated/exclusionary phrase — skip completely
+                        continue
+                    direct_pats = (
+                        rf"(?:^|[.!?;]\s+)(?:hey\s+|ok(?:ay)?[,\s]+|alright[,\s]+|yo\s+|so[,\s]+)?{esc}\s*[,:.!?]",
+                        rf"\b(?:ask|tell|have|let|ping|check\s+with|talk\s+to)\s+{esc}\b",
+                    )
+                    if any(re.search(pat, stripped) for pat in direct_pats):
+                        matched_direct = True
                         break
+                    matched_non_negated = True
+                if matched_direct and p.name not in direct_targets:
+                    direct_targets.append(p.name)
+                elif matched_non_negated and p.name not in fallback_targets:
+                    fallback_targets.append(p.name)
+            targets = direct_targets if direct_targets else fallback_targets
 
         if targets:
             label = targets[0] if len(targets) == 1 else ", ".join(targets)

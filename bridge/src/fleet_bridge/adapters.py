@@ -961,6 +961,7 @@ class AgyCliAdapter(AgentAdapter):
             kind="agy",
             description=description,
             available=resolved is not None,
+            aliases=("antigravity", "aggy", "adji", "aji", "edgy") if name.lower() == "agy" else (),
         )
 
     @property

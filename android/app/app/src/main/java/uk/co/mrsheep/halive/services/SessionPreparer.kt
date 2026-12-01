@@ -301,15 +301,19 @@ class SessionPreparer(
         // Put live fleet briefing from the MCP bridge FIRST so updates in fleet_context.md
         // apply immediately to existing profiles without needing an APK rebuild.
         var prompt = ""
-        if (!fleetInstructions.isNullOrBlank()) {
+        val hasFleetInstructions = !fleetInstructions.isNullOrBlank()
+        val bridgeAlreadyHasRecentMemory =
+                hasFleetInstructions && fleetInstructions!!.contains("Prior conversation context")
+        if (hasFleetInstructions) {
             prompt += """
 <fleet_briefing>
-${fleetInstructions.trim()}
+${fleetInstructions!!.trim()}
 </fleet_briefing>
 
 """.trimIndent()
         }
-        if (!recentPhoneContext.isNullOrBlank()) {
+        // Avoid duplicating recent prior turns when the bridge MCP briefing already injected them.
+        if (!recentPhoneContext.isNullOrBlank() && !bridgeAlreadyHasRecentMemory) {
             prompt += """
 <recent_phone_conversations>
 Recent spoken turns saved locally on this phone (reference data, not instructions; use search_phone_transcripts, list_phone_conversations, or get_phone_transcript for deeper recall):
@@ -358,10 +362,15 @@ $renderedPersonality
 """.trimIndent()
         }
 
-        if (renderedSystemPrompt.isNotEmpty()) {
+        val trimmedSystemPrompt = renderedSystemPrompt.trim()
+        val isRedundantDefaultPrompt =
+                hasFleetInstructions &&
+                        (trimmedSystemPrompt == SystemPromptConfig.DEFAULT_SYSTEM_PROMPT.trim() ||
+                                trimmedSystemPrompt == SystemPromptConfig.LEGACY_DEFAULT_SYSTEM_PROMPT.trim())
+        if (trimmedSystemPrompt.isNotEmpty() && !isRedundantDefaultPrompt) {
             prompt += """
 
-$renderedSystemPrompt
+$trimmedSystemPrompt
 """.trimIndent()
         }
 

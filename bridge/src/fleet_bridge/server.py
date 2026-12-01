@@ -60,6 +60,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "description": (
             "Asynchronously start or resume a tracked background session on the exact agent requested "
             "by the user (e.g. 'agy', 'agy_workstation', 'hermes', 'remote_hermes', 'hermes_worker', 'hermes_doer'). "
+            "Ground the prompt strictly in the CURRENT active topic (never copy stale prior-call tasks unless explicitly asked), "
+            "and if the user hasn't stated what to ask yet, clarify briefly instead of guessing. "
             "Returns a short handle (e.g. 'S4') plus all currently active sessions; an automatic fleet "
             "update arrives when finished. Pass session='S4' to resume a prior session, or worktree=true "
             "for coding/editing tasks on agy to run in an isolated git worktree."
@@ -227,8 +229,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "room_manage",
         "description": (
-            "Manage a live multi-agent group conversation room during the voice call. "
-            "Use action='create' with agents=['agy','hermes'] to start a room, 'join'/'leave' to add or remove agents, "
+            "Manage a live group conversation room during the voice call with ONE or MORE agents "
+            "(e.g., action='create' with agents=['agy'] for just you, the user, and agy, or agents=['agy','hermes']). "
+            "NEVER add unrequested agents to a room. Use 'join'/'leave' to add or remove agents, "
             "'interrupt' when the user redirects or cuts off agents, 'mute'/'unmute' to pause/resume agent replies, "
             "'status' or 'sync' (with after_seq) to check turns, or 'end' to close the room."
         ),
@@ -305,9 +308,38 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
 MEMORY_TOOLS = [
     {'name': name, 'description': description, 'inputSchema': {'type':'object','properties':fields,'required':required}}
     for name, description, fields, required in [
-        ('remember_fact','Save a fact to persistent voice memory.',{'content':{'type':'string'}},['content']),
-        ('recall_memory','Search your saved memory.',{'query':{'type':'string'}},[]),
-        ('forget_memory','Forget specified records. Only omit all filters when explicitly asked to forget everything.',{'id':{'type':'string'},'session_id':{'type':'string'},'since':{'type':'number'}},[]),
+        (
+            'remember_fact',
+            (
+                'Save a durable long-term fact or user preference to persistent voice memory. '
+                'ONLY call when the user explicitly asks to save/store something long-term; '
+                'do NOT call for casual conversational "remember that..." framing during a design discussion. '
+                'If the user says "don\'t take a note" or rejects a saved fact, immediately call forget_memory with the returned id.'
+            ),
+            {'content': {'type': 'string', 'description': 'Accurate, concise durable fact to save.'}},
+            ['content'],
+        ),
+        (
+            'recall_memory',
+            (
+                'Search bridge voice memory or read turns from the current or prior call. '
+                'Pass session_id="current" with order="asc" to read THIS ongoing call from turn 1 (including the opening monologue), '
+                'or pass query="..." to keyword-search across saved facts and transcripts.'
+            ),
+            {
+                'query': {'type': 'string', 'description': 'Optional keyword substring filter.'},
+                'session_id': {'type': 'string', 'description': 'Optional session_id, or "current" for THIS active call.'},
+                'order': {'type': 'string', 'enum': ['asc', 'desc'], 'description': 'Chronological order: "asc" (oldest first, best for reading a session from turn 1) or "desc" (newest first).'},
+                'limit': {'type': 'integer', 'description': 'Max records to return (1-80, default 25).'},
+            },
+            [],
+        ),
+        (
+            'forget_memory',
+            'Forget specified memory records (pass id from remember_fact to undo a single mistaken note). Only omit all filters when explicitly asked to forget everything.',
+            {'id': {'type': 'string'}, 'session_id': {'type': 'string'}, 'since': {'type': 'number'}},
+            [],
+        ),
     ]
 ]
 
@@ -773,8 +805,12 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         if target_queue is not None:
                             await target_queue.put(message)
                             delivered_count += 1
-                if delivered_count > 0 and not ephemeral:
-                    memory.mark_sessions_delivered(namespace, [data["job_id"]])
+                if delivered_count > 0:
+                    pool_entry = pools.get(key)
+                    if pool_entry is not None:
+                        pool_entry[0].mark_delivered(data["job_id"])
+                    if not ephemeral:
+                        memory.mark_sessions_delivered(namespace, [data["job_id"]])
 
             async def notify_room(message: dict[str, Any]) -> None:
                 if memory.settings(namespace)[1] != epoch:
@@ -1014,7 +1050,18 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             identifier = str(raw_id).strip() if raw_id is not None else None
             if identifier == "":
                 identifier = None
-            if memory.put(namespace, session_id, "voice_turn", f"{tag} {text}", identifier=identifier):
+            raw_ts = item.get("ts")
+            client_ts: float | None = None
+            if isinstance(raw_ts, (int, float)):
+                client_ts = float(raw_ts)
+            if memory.put(
+                namespace,
+                session_id,
+                "voice_turn",
+                f"{tag} {text}",
+                identifier=identifier,
+                created=client_ts,
+            ):
                 stored += 1
             if active_rooms is not None:
                 try:
@@ -1024,6 +1071,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         text=text,
                         external_id=identifier,
                         private=False,
+                        turn_ts=client_ts,
                     )
                     if routed is not None and not routed.get("duplicate"):
                         routed_to_room += 1
@@ -1432,7 +1480,7 @@ async def _handle_rpc_request(
                 instructions += "\n\n" + session_board
             if undelivered_ids:
                 memory.mark_sessions_delivered(namespace, undelivered_ids)
-            if brief := memory.briefing(namespace):
+            if brief := memory.briefing(namespace, max_chars=1600, max_entry_chars=240):
                 instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
         return {
@@ -1473,7 +1521,10 @@ async def _handle_rpc_request(
                 t_copy = json.loads(json.dumps(t))
                 t_copy["description"] = (
                     f"Asynchronously dispatch a task directly to the exact agent requested by the user "
-                    f"(available: {joined}). Returns immediately while the agent executes in the background; "
+                    f"(available: {joined}). Ground the prompt strictly in the CURRENT active topic "
+                    f"(never copy old prior-call tasks unless asked), clarify briefly if the user hasn't "
+                    f"stated what to ask yet, and pass worktree=true for code edits on local agy. "
+                    f"Returns immediately while the agent executes in the background; "
                     f"an automatic fleet update arrives when finished."
                 )
                 t_copy["inputSchema"]["properties"]["agent"]["description"] = (
@@ -1502,7 +1553,31 @@ async def _handle_rpc_request(
         if tool_name == "remember_fact" and not private and str(arguments.get("content", "")).strip():
             result_obj, is_error = {"id": memory.put(namespace, session_id, "fact", str(arguments["content"]))}, False
         elif tool_name == "recall_memory" and not private:
-            result_obj, is_error = {"records": memory.rows(namespace, str(arguments.get("query", "")), limit=20)}, False
+            raw_sid = str(arguments.get("session_id") or "").strip()
+            target_sid: str | None = None
+            if raw_sid:
+                target_sid = session_id if raw_sid.lower() in ("current", "this", "active", "now") else raw_sid
+            raw_order = str(arguments.get("order") or "").strip().lower()
+            if raw_order not in ("asc", "desc"):
+                raw_order = "asc" if target_sid is not None else "desc"
+            raw_limit = arguments.get("limit")
+            try:
+                rec_limit = max(1, min(80, int(raw_limit))) if raw_limit is not None else (50 if target_sid else 25)
+            except (TypeError, ValueError):
+                rec_limit = 50 if target_sid else 25
+            records = memory.rows(
+                namespace,
+                str(arguments.get("query", "")),
+                session_id=target_sid,
+                order=raw_order,
+                limit=rec_limit,
+            )
+            result_obj, is_error = {
+                "session_id": target_sid,
+                "order": raw_order,
+                "count": len(records),
+                "records": records,
+            }, False
         elif tool_name == "forget_memory" and not private:
             memory.forget(namespace, arguments.get("id"), arguments.get("since"), arguments.get("session_id"))
             result_obj, is_error = {"forgotten": True}, False
@@ -1617,7 +1692,15 @@ async def _handle_rpc_request(
                 if lookup_id and durable and not result_obj.get("found"):
                     result_obj = {"found": True, "job": {"job_id": lookup_id, "summary": durable[0]["content"]}}
                 elif not lookup_id:
-                    result_obj["stored"] = durable
+                    already_listed = {
+                        str(item.get("job_id") or "")
+                        for key in ("running", "undelivered", "recent")
+                        for item in (result_obj.get(key) or [])
+                        if isinstance(item, dict)
+                    }
+                    extra_durable = [row for row in durable if str(row.get("id") or "") not in already_listed]
+                    if extra_durable:
+                        result_obj["stored"] = extra_durable
         elapsed_ms = round((time.monotonic() - t0) * 1000, 1)
         logger.info(
             "TOOL CALL %s -> err=%s in %.1fms",
@@ -1871,13 +1954,39 @@ async def _execute_tool_call(
                 session=str(session_ref) if session_ref else None,
             )
             if rooms is not None and not job_id and not session_ref:
-                active_rooms = [
-                    r
-                    for r in rooms.list_rooms(owner_session_id=session_id, private=private)
-                    if r.get("status") != "ended"
-                ]
+                active_rooms = []
+                busy_room_agents: list[dict[str, Any]] = []
+                for r in rooms.list_rooms(owner_session_id=session_id, private=private, include_recent_turns=3):
+                    if r.get("status") == "ended":
+                        continue
+                    active_rooms.append(r)
+                    for p in r.get("participants") or []:
+                        if p.get("kind") == "agent" and p.get("busy"):
+                            busy_room_agents.append(
+                                {
+                                    "room_id": r.get("room_id"),
+                                    "title": r.get("title"),
+                                    "agent": p.get("name"),
+                                    "status": "replying_in_room",
+                                }
+                            )
                 if active_rooms:
                     res["active_rooms"] = active_rooms
+                if busy_room_agents:
+                    res["active_room_agents"] = busy_room_agents
+                running_jobs_count = int(res.get("running_count") or 0)
+                undelivered_count = len(res.get("undelivered") or [])
+                if running_jobs_count == 0 and not busy_room_agents and undelivered_count == 0:
+                    res["status_note"] = (
+                        "No background jobs or room agents are currently running. "
+                        "Entries in 'recent' are already-delivered past completions; do NOT re-announce them as new."
+                    )
+                elif busy_room_agents:
+                    busy_names = ", ".join(item["agent"] for item in busy_room_agents)
+                    res["status_note"] = (
+                        f"Room agent(s) currently composing a reply: {busy_names}. "
+                        "Do not confuse older completed entries in 'recent' with this active room turn."
+                    )
             return res, False
 
         if tool_name == "cancel_task":

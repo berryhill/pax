@@ -71,6 +71,7 @@ class JobRecord:
     raw_output: str = ""
     spoken_summary: str = ""
     error: str = ""
+    delivered: bool = False
     _task: asyncio.Task[None] | None = field(default=None, repr=False)
 
     def __post_init__(self) -> None:
@@ -131,6 +132,8 @@ class JobRecord:
             data["summary"] = self.spoken_summary
         if self.error:
             data["error"] = self.error
+        if self.status in ("completed", "failed", "interrupted") and self.delivered:
+            data["already_delivered"] = True
         return data
 
 
@@ -168,6 +171,8 @@ def _db_row_to_status_dict(row: dict[str, Any]) -> dict[str, Any]:
         data["error"] = row["error"]
     if row.get("delivered") is None and row.get("status") in ("completed", "failed", "interrupted"):
         data["undelivered"] = True
+    elif row.get("delivered") is not None and row.get("status") in ("completed", "failed", "interrupted"):
+        data["already_delivered"] = True
     return data
 
 
@@ -303,6 +308,9 @@ class JobManager:
             "worker": "hermes_worker",
             "antigravity": "agy",
             "aggy": "agy",
+            "adji": "agy",
+            "aji": "agy",
+            "edgy": "agy",
             "local_agy": "agy",
             "agy_local": "agy",
             "laptop_agy": "agy",
@@ -1069,6 +1077,11 @@ class JobManager:
             "still_running": running_all,
             "message": "Specify session (e.g. 'S2'), job_id, agent, or all=true to cancel.",
         }
+
+    def mark_delivered(self, job_id: str) -> None:
+        rec = self._jobs.get(job_id)
+        if rec is not None:
+            rec.delivered = True
 
     def active_job_count(self) -> int:
         return sum(1 for j in self._jobs.values() if j.status == "running")

@@ -39,9 +39,11 @@ def _format_ts(ts: float) -> str:
         return ""
 
 
-def _format_entry(row: dict) -> str:
+def _format_entry(row: dict, max_entry_chars: int | None = None) -> str:
     kind = row["kind"]
     content = " ".join(str(row["content"]).split())
+    if max_entry_chars is not None and max_entry_chars > 12 and len(content) > max_entry_chars:
+        content = content[: max_entry_chars - 3].rstrip() + "..."
     ts_str = _format_ts(row["created"])
     prefix = f"[{ts_str}] " if ts_str else ""
     if kind == "fact":
@@ -161,6 +163,7 @@ class Memory:
         kind: str,
         text: str,
         identifier: str | None = None,
+        created: float | None = None,
     ) -> str | None:
         if not self.settings(u)[0]:
             return None
@@ -169,6 +172,12 @@ class Memory:
             return None
         ident = identifier or uuid.uuid4().hex
         now = time.time()
+        # Preserve recent client spoken timestamps (within ±5 min) so turn chronology
+        # stays faithful to when speech actually occurred, while guarding against skewed
+        # clocks or synthetic test timestamps.
+        created_ts = now
+        if isinstance(created, (int, float)) and abs(now - float(created)) <= 300.0:
+            created_ts = min(now, float(created))
         with self.db:
             self.db.execute(
                 "INSERT OR IGNORE INTO users(user_id, memory_enabled, epoch) VALUES(?, 1, 0)",
@@ -176,7 +185,7 @@ class Memory:
             )
             self.db.execute(
                 "INSERT OR REPLACE INTO records VALUES(?, ?, ?, ?, ?, ?, ?)",
-                (u, ident, sid, kind, cleaned, now, now + self.days * 86400),
+                (u, ident, sid, kind, cleaned, created_ts, now + self.days * 86400),
             )
         return ident
 
@@ -189,6 +198,8 @@ class Memory:
         limit: int = 100,
         since: float | None = None,
         kinds: tuple[str, ...] | None = None,
+        session_id: str | None = None,
+        order: str = "desc",
     ) -> list[dict]:
         clauses = ["user_id=?", "expires>?"]
         params: list = [u, time.time()]
@@ -205,19 +216,28 @@ class Memory:
         if identifier is not None:
             clauses.append("id=?")
             params.append(identifier)
+        if session_id is not None:
+            clauses.append("session_id=?")
+            params.append(session_id)
         if since is not None:
             clauses.append("created>?")
             params.append(since)
+        direction = "ASC" if str(order).strip().lower() == "asc" else "DESC"
         sql = (
             "SELECT id, session_id, kind, content, created, expires FROM records "
-            f"WHERE {' AND '.join(clauses)} ORDER BY created DESC"
+            f"WHERE {' AND '.join(clauses)} ORDER BY created {direction}"
         )
         if limit >= 0:
             sql += " LIMIT ?"
             params.append(limit)
         return [dict(r) for r in self.db.execute(sql, params)]
 
-    def briefing(self, u: str, max_chars: int | None = None) -> str:
+    def briefing(
+        self,
+        u: str,
+        max_chars: int | None = None,
+        max_entry_chars: int | None = None,
+    ) -> str:
         if not self.settings(u)[0]:
             return ""
         budget = max(1, min(16384, max_chars if max_chars is not None else self.budget))
@@ -240,7 +260,7 @@ class Memory:
             chosen_facts: list[str] = []
             used = len(fact_heading)
             for row in fact_rows:
-                line = _format_entry(row)
+                line = _format_entry(row, max_entry_chars=max_entry_chars)
                 need = 1 + len(line)
                 if used + need > fact_cap:
                     if not chosen_facts and fact_cap > len(fact_heading) + 4:
@@ -261,7 +281,7 @@ class Memory:
             chosen_recent: list[str] = []
             used = len(recent_heading)
             for row in recent_rows:
-                line = _format_entry(row)
+                line = _format_entry(row, max_entry_chars=max_entry_chars)
                 need = 1 + len(line)
                 if used + need > remaining:
                     if not chosen_recent and remaining > len(recent_heading) + 4:
