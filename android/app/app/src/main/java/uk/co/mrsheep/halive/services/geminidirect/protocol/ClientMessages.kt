@@ -46,6 +46,20 @@ data class RealtimeInputConfig(
 )
 
 @Serializable
+data class SessionResumptionConfig(
+    val handle: String? = null
+)
+
+@Serializable
+class SlidingWindow()
+
+@Serializable
+data class ContextWindowCompressionConfig(
+    @SerialName("sliding_window")
+    val slidingWindow: SlidingWindow = SlidingWindow()
+)
+
+@Serializable
 data class SetupMessage(
     val model: String,
     @SerialName("generation_config")
@@ -59,6 +73,10 @@ data class SetupMessage(
     val outputAudioTranscription: AudioTranscriptionConfig? = null,
     @SerialName("realtime_input_config")
     val realtimeInputConfig: RealtimeInputConfig? = null,
+    @SerialName("session_resumption")
+    val sessionResumption: SessionResumptionConfig? = null,
+    @SerialName("context_window_compression")
+    val contextWindowCompression: ContextWindowCompressionConfig? = null,
 )
 
 @Serializable

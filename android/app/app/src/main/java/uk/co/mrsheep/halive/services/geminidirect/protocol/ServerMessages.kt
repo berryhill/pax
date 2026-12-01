@@ -42,10 +42,38 @@ sealed class ServerMessage {
         val toolCallCancellation: CancellationData
     ) : ServerMessage()
 
-    /** Benign control frames (e.g., sessionResumptionUpdate, usageMetadata, goAway). */
+    @Serializable
+    data class SessionResumptionUpdate(
+        val sessionResumptionUpdate: SessionResumptionUpdateData
+    ) : ServerMessage()
+
+    @Serializable
+    data class GoAway(
+        val goAway: GoAwayData
+    ) : ServerMessage()
+
+    /** Local synthetic event emitted when the underlying WebSocket drops unexpectedly. */
+    @Serializable
+    data class Disconnected(
+        val code: Int = -1,
+        val reason: String = ""
+    ) : ServerMessage()
+
+    /** Benign control frames (e.g., usageMetadata). */
     @Serializable
     data class Ignored(val type: String = "") : ServerMessage()
 }
+
+@Serializable
+data class SessionResumptionUpdateData(
+    val newHandle: String? = null,
+    val resumable: Boolean? = null
+)
+
+@Serializable
+data class GoAwayData(
+    val timeLeft: String? = null
+)
 
 // --- ServerContent structure ---
 
@@ -157,13 +185,22 @@ object ServerMessageSerializer : KSerializer<ServerMessage> {
                 ServerMessage.ToolCallCancellation(cancellation)
             }
 
-            jsonElement is JsonObject && (
-                jsonElement.containsKey("sessionResumptionUpdate") ||
-                jsonElement.containsKey("usageMetadata") ||
-                jsonElement.containsKey("goAway")
-            ) -> {
-                val key = jsonElement.keys.firstOrNull() ?: "control"
-                ServerMessage.Ignored(key)
+            jsonElement is JsonObject && jsonElement.containsKey("sessionResumptionUpdate") -> {
+                val update = jsonElement.jsonObject["sessionResumptionUpdate"]?.let { data ->
+                    json.decodeFromJsonElement(SessionResumptionUpdateData.serializer(), data)
+                } ?: SessionResumptionUpdateData()
+                ServerMessage.SessionResumptionUpdate(update)
+            }
+
+            jsonElement is JsonObject && jsonElement.containsKey("goAway") -> {
+                val goAway = jsonElement.jsonObject["goAway"]?.let { data ->
+                    json.decodeFromJsonElement(GoAwayData.serializer(), data)
+                } ?: GoAwayData()
+                ServerMessage.GoAway(goAway)
+            }
+
+            jsonElement is JsonObject && jsonElement.containsKey("usageMetadata") -> {
+                ServerMessage.Ignored("usageMetadata")
             }
 
             else -> {
@@ -195,6 +232,25 @@ object ServerMessageSerializer : KSerializer<ServerMessage> {
                 JsonObject(mapOf(
                     "toolCallCancellation" to json.encodeToJsonElement(CancellationData.serializer(), value.toolCallCancellation)
                 ))
+            }
+
+            is ServerMessage.SessionResumptionUpdate -> {
+                JsonObject(mapOf(
+                    "sessionResumptionUpdate" to json.encodeToJsonElement(
+                        SessionResumptionUpdateData.serializer(),
+                        value.sessionResumptionUpdate
+                    )
+                ))
+            }
+
+            is ServerMessage.GoAway -> {
+                JsonObject(mapOf(
+                    "goAway" to json.encodeToJsonElement(GoAwayData.serializer(), value.goAway)
+                ))
+            }
+
+            is ServerMessage.Disconnected -> {
+                JsonObject(mapOf("disconnected" to JsonPrimitive(value.reason)))
             }
 
             is ServerMessage.Ignored -> {

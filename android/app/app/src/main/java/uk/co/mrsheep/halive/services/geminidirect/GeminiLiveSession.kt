@@ -39,6 +39,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.serialization.ExperimentalSerializationApi
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -46,7 +47,10 @@ import uk.co.mrsheep.halive.services.audio.MicrophoneHelper
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.geminidirect.protocol.AudioTranscriptionConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.AutomaticActivityDetection
+import uk.co.mrsheep.halive.services.geminidirect.protocol.ContextWindowCompressionConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.RealtimeInputConfig
+import uk.co.mrsheep.halive.services.geminidirect.protocol.SessionResumptionConfig
+import uk.co.mrsheep.halive.services.geminidirect.protocol.SlidingWindow
 import java.util.concurrent.TimeoutException
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ClientContent
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ClientMessage
@@ -157,7 +161,33 @@ class GeminiLiveSession(
         prettyPrint = false
     }
 
+    @OptIn(ExperimentalSerializationApi::class)
+    private val setupSerializer = Json {
+        encodeDefaults = true
+        explicitNulls = false
+        ignoreUnknownKeys = true
+        prettyPrint = false
+    }
+
+    @Volatile
     private var isSessionActive = false
+
+    // Session resumption & seamless auto-reconnect state (survives Gemini Live ~10m WebSocket rotation & network blips)
+    private val reconnectMutex = Mutex()
+    @Volatile
+    private var isReconnecting = false
+    @Volatile
+    private var latestResumptionHandle: String? = null
+    @Volatile
+    private var pendingSetupComplete: CompletableDeferred<Boolean>? = null
+
+    private var savedModel: String = ""
+    private var savedSystemPrompt: String = ""
+    private var savedTools: List<ToolDeclaration> = emptyList()
+    private var savedVoiceName: String = ""
+    private var savedInterruptable: Boolean = true
+    private var savedThinkingLevel: String? = null
+    private var savedEnableTranscription: Boolean = false
 
     // Turn-taking & speech tracking so async fleet updates never cut off active speech
     @Volatile
@@ -278,6 +308,16 @@ class GeminiLiveSession(
             Log.d(TAG, "Starting Gemini Live session with model: $model")
             debugLog("Start", "Starting session with model=$model voice=$voiceName thinkingLevel=$thinkingLevel interruptable=$interruptable tools=${tools.size}")
             isSessionActive = true
+            isReconnecting = false
+            latestResumptionHandle = null
+
+            savedModel = model
+            savedSystemPrompt = systemPrompt
+            savedTools = tools
+            savedVoiceName = voiceName
+            savedInterruptable = interruptable
+            savedThinkingLevel = thinkingLevel
+            savedEnableTranscription = onTranscription != null
 
             // Step 1: Connect to Gemini Live API
             if (!client.connect()) {
@@ -293,67 +333,29 @@ class GeminiLiveSession(
             }
             Log.d(TAG, "WebSocket connected")
 
-            // Step 2: Send setup message
-            val thinkingConfig = if (model.contains("3.1") && thinkingLevel != null) {
-                ThinkingConfig(thinkingLevel = thinkingLevel)
-            } else null
+            // Step 2: Start message handling loop BEFORE sending setup so SetupComplete cannot be missed
+            val initialSetupDeferred = CompletableDeferred<Boolean>()
+            pendingSetupComplete = initialSetupDeferred
 
-            val setupMessage = ClientMessage(
-                setup = SetupMessage(
-                    model = "models/$model",
-                    generationConfig = GenerationConfig(
-                        responseModalities = listOf("AUDIO"),
-                        speechConfig = SpeechConfig(
-                            voiceConfig = VoiceConfig(
-                                prebuiltVoiceConfig = PrebuiltVoiceConfig(voiceName),
-                            ),
-                            // TODO: Make language code configurable
-                            languageCode = "en-US"
-                        ),
-                        thinkingConfig = thinkingConfig,
-                    ),
-                    systemInstruction = Content(
-                        role = null,
-                        parts = listOf(TextPart(systemPrompt))
-                    ),
-                    tools = tools.takeIf { it.isNotEmpty() },
-                    inputAudioTranscription = if (onTranscription != null) AudioTranscriptionConfig() else null,
-                    outputAudioTranscription = if (onTranscription != null) AudioTranscriptionConfig() else null,
-                    realtimeInputConfig = RealtimeInputConfig(
-                        automaticActivityDetection = AutomaticActivityDetection(
-                            disabled = false,
-                            startOfSpeechSensitivity = "START_SENSITIVITY_LOW",
-                            endOfSpeechSensitivity = "END_SENSITIVITY_LOW",
-                            prefixPaddingMs = 150,
-                            silenceDurationMs = 1000
-                        ),
-                        activityHandling = if (!interruptable) "NO_INTERRUPTION" else null,
-                        turnCoverage = "TURN_INCLUDES_ONLY_ACTIVITY"
-                    )
-                )
-            )
+            sessionScope.launch {
+                messageHandlingLoop(onToolCall, onTranscription)
+            }
+            Log.d(TAG, "Message handling loop started")
 
-            val setupJson = json.encodeToString(ClientMessage.serializer(), setupMessage)
+            // Step 3: Send setup message (with sessionResumption + sliding-window context compression)
+            val setupMessage = buildSetupMessage(resumptionHandle = null)
+            val setupJson = setupSerializer.encodeToString(ClientMessage.serializer(), setupMessage)
             debugLog("Setup", "Sending setup message (${setupJson.length} chars):\n${setupJson.take(1000)}")
             client.send(setupJson)
             Log.d(TAG, "Setup message sent with ${tools.size} tools")
 
-            // Step 3: Start message handling loop FIRST (before waiting for setup)
-            // This ensures we don't miss any messages
-            val setupCompleteDeferred = CompletableDeferred<Boolean>()
-
-            sessionScope.launch {
-                messageHandlingLoop(onToolCall, onTranscription, setupCompleteDeferred)
-            }
-            Log.d(TAG, "Message handling loop started")
-
             // Step 4: Wait for SetupComplete message (timeout after 10 seconds)
             val setupCompleted = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
-                setupCompleteDeferred.await()
-                true
+                initialSetupDeferred.await()
             }
-            if (setupCompleted == null) {
-                debugLog("Setup", "TIMEOUT: Setup did not complete within ${SETUP_TIMEOUT_MS}ms. Check WS messages above for errors.", success = false)
+            pendingSetupComplete = null
+            if (setupCompleted != true) {
+                debugLog("Setup", "Setup failed or timed out within ${SETUP_TIMEOUT_MS}ms. Check WS messages above for errors.", success = false)
                 throw TimeoutException("Setup did not complete within ${SETUP_TIMEOUT_MS}ms")
             }
             Log.d(TAG, "Setup completed successfully")
@@ -390,6 +392,139 @@ class GeminiLiveSession(
         }
     }
 
+    private fun buildSetupMessage(resumptionHandle: String?): ClientMessage {
+        val thinkingConfig = if (savedModel.contains("3.1") && savedThinkingLevel != null) {
+            ThinkingConfig(thinkingLevel = savedThinkingLevel!!)
+        } else null
+
+        return ClientMessage(
+            setup = SetupMessage(
+                model = "models/$savedModel",
+                generationConfig = GenerationConfig(
+                    responseModalities = listOf("AUDIO"),
+                    speechConfig = SpeechConfig(
+                        voiceConfig = VoiceConfig(
+                            prebuiltVoiceConfig = PrebuiltVoiceConfig(savedVoiceName),
+                        ),
+                        // TODO: Make language code configurable
+                        languageCode = "en-US"
+                    ),
+                    thinkingConfig = thinkingConfig,
+                ),
+                systemInstruction = Content(
+                    role = null,
+                    parts = listOf(TextPart(savedSystemPrompt))
+                ),
+                tools = savedTools.takeIf { it.isNotEmpty() },
+                inputAudioTranscription = if (savedEnableTranscription) AudioTranscriptionConfig() else null,
+                outputAudioTranscription = if (savedEnableTranscription) AudioTranscriptionConfig() else null,
+                realtimeInputConfig = RealtimeInputConfig(
+                    automaticActivityDetection = AutomaticActivityDetection(
+                        disabled = false,
+                        startOfSpeechSensitivity = "START_SENSITIVITY_LOW",
+                        endOfSpeechSensitivity = "END_SENSITIVITY_LOW",
+                        prefixPaddingMs = 150,
+                        silenceDurationMs = 1000
+                    ),
+                    activityHandling = if (!savedInterruptable) "NO_INTERRUPTION" else null,
+                    turnCoverage = "TURN_INCLUDES_ONLY_ACTIVITY"
+                ),
+                sessionResumption = SessionResumptionConfig(handle = resumptionHandle),
+                contextWindowCompression = ContextWindowCompressionConfig(
+                    slidingWindow = SlidingWindow()
+                )
+            )
+        )
+    }
+
+    /**
+     * Seamlessly reconnect the Gemini Live WebSocket using the latest server-issued
+     * sessionResumption handle so long calls survive ~10m server rotations and brief network blips.
+     * Falls back to a fresh session if the saved handle is rejected or expired.
+     */
+    private suspend fun reconnectSession(reason: String, waitForIdleTurn: Boolean) {
+        if (!isSessionActive || isReconnecting) return
+
+        reconnectMutex.withLock {
+            if (!isSessionActive || isReconnecting) return
+            isReconnecting = true
+            try {
+                // On proactive GoAway, wait briefly for the current spoken sentence to finish
+                if (waitForIdleTurn) {
+                    val waitDeadline = SystemClock.elapsedRealtime() + 3_500L
+                    while (isSessionActive && SystemClock.elapsedRealtime() < waitDeadline) {
+                        val bufferedMs = jitterBuffer?.bufferedMs() ?: 0
+                        if (!isModelTurnActive && bufferedMs == 0) break
+                        delay(100)
+                    }
+                }
+
+                val backoffDelaysMs = longArrayOf(0L, 1_000L, 2_000L, 4_000L, 8_000L)
+                for ((idx, delayMs) in backoffDelaysMs.withIndex()) {
+                    if (!isSessionActive) return
+                    if (delayMs > 0L) delay(delayMs)
+
+                    val attempt = idx + 1
+                    val handleToTry = latestResumptionHandle
+                    Log.i(
+                        TAG,
+                        "Reconnecting Gemini Live (attempt $attempt/${backoffDelaysMs.size}, " +
+                            "reason=$reason, hasHandle=${handleToTry != null})"
+                    )
+                    debugLog("Reconnect", "Attempt $attempt (${reason}, resuming=${handleToTry != null})")
+
+                    client.closeForReconnect()
+                    isModelTurnActive = false
+
+                    if (!client.connect()) {
+                        Log.w(TAG, "Reconnect attempt $attempt failed to open WebSocket")
+                        continue
+                    }
+
+                    val deferred = CompletableDeferred<Boolean>()
+                    pendingSetupComplete = deferred
+
+                    val setupMsg = buildSetupMessage(resumptionHandle = handleToTry)
+                    val setupJson = setupSerializer.encodeToString(ClientMessage.serializer(), setupMsg)
+                    client.send(setupJson)
+
+                    val setupOk = withTimeoutOrNull(SETUP_TIMEOUT_MS) {
+                        deferred.await()
+                    }
+                    pendingSetupComplete = null
+
+                    if (setupOk == true) {
+                        Log.i(
+                            TAG,
+                            "Gemini Live reconnected seamlessly on attempt $attempt " +
+                                "(reason=$reason, resumed=${handleToTry != null})"
+                        )
+                        debugLog(
+                            "Reconnect",
+                            "Reconnected seamlessly on attempt $attempt (resumed=${handleToTry != null})"
+                        )
+                        return
+                    }
+
+                    Log.w(
+                        TAG,
+                        "Reconnect attempt $attempt setup did not complete (result=$setupOk, hadHandle=${handleToTry != null})"
+                    )
+                    // If resuming with an expired/rejected handle failed, clear it and immediately retry fresh
+                    if (handleToTry != null) {
+                        latestResumptionHandle = null
+                    }
+                }
+
+                Log.e(TAG, "Exhausted all Gemini Live reconnect attempts ($reason)")
+                debugLog("Reconnect", "Failed to reconnect after ${backoffDelaysMs.size} attempts ($reason)", success = false)
+            } finally {
+                pendingSetupComplete = null
+                isReconnecting = false
+            }
+        }
+    }
+
     /** Listen to the user's microphone and send the data to the model. */
     private fun recordUserAudio() {
         // Buffer the recording so we can keep recording while data is sent to the server.
@@ -407,6 +542,9 @@ class GeminiLiveSession(
     }
 
     private suspend fun sendAudioRealtime(audio: ByteArray) {
+        if (!isSessionActive || isReconnecting || !client.isConnected()) {
+            return
+        }
         val base64Audio = Base64.encodeToString(audio, Base64.NO_WRAP)
         val message = ClientMessage(
             realtimeInput = RealtimeInput(
@@ -430,6 +568,9 @@ class GeminiLiveSession(
      * @param jpegData JPEG-encoded frame data (should be max 1024x1024)
      */
     private suspend fun sendVideoRealtime(jpegData: ByteArray) {
+        if (!isSessionActive || isReconnecting || !client.isConnected()) {
+            return
+        }
         val base64Video = Base64.encodeToString(jpegData, Base64.NO_WRAP)
         val message = ClientMessage(
             realtimeInput = RealtimeInput(
@@ -714,8 +855,7 @@ class GeminiLiveSession(
      */
     private suspend fun messageHandlingLoop(
         onToolCall: suspend (FunctionCall) -> FunctionResponse,
-        onTranscription: ((String?, String?, Boolean) -> Unit)? = null,
-        setupCompleteDeferred: CompletableDeferred<Boolean>? = null
+        onTranscription: ((String?, String?, Boolean) -> Unit)? = null
     ) {
         try {
             Log.d(TAG, "Message handling loop started")
@@ -725,8 +865,6 @@ class GeminiLiveSession(
                     Log.d(TAG, "Session inactive, stopping message handling loop")
                     return@collect
                 }
-
-                Log.d(TAG, "Message received: ${message.javaClass.simpleName}")
 
                 when (message) {
                     is ServerMessage.Content -> {
@@ -739,15 +877,44 @@ class GeminiLiveSession(
 
                     is ServerMessage.SetupComplete -> {
                         Log.d(TAG, "SetupComplete received")
-                        setupCompleteDeferred?.complete(true)
+                        pendingSetupComplete?.complete(true)
                     }
 
                     is ServerMessage.ToolCallCancellation -> {
                         Log.d(TAG, "Tool call cancelled: id=${message.toolCallCancellation.id}")
                     }
 
+                    is ServerMessage.SessionResumptionUpdate -> {
+                        val update = message.sessionResumptionUpdate
+                        if (update.resumable == true && !update.newHandle.isNullOrBlank()) {
+                            latestResumptionHandle = update.newHandle
+                        }
+                    }
+
+                    is ServerMessage.GoAway -> {
+                        val timeLeft = message.goAway.timeLeft ?: "unknown"
+                        Log.w(TAG, "Received GoAway (timeLeft=$timeLeft) — scheduling seamless reconnect")
+                        sessionScope.launch(Dispatchers.IO) {
+                            reconnectSession(reason = "goAway ($timeLeft)", waitForIdleTurn = true)
+                        }
+                    }
+
+                    is ServerMessage.Disconnected -> {
+                        Log.w(TAG, "WebSocket disconnected (code=${message.code}, reason=${message.reason})")
+                        // Immediately unblock any in-flight SetupComplete wait so retry falls back quickly
+                        pendingSetupComplete?.complete(false)
+                        if (!isReconnecting) {
+                            sessionScope.launch(Dispatchers.IO) {
+                                reconnectSession(
+                                    reason = "disconnect (${message.code}: ${message.reason})",
+                                    waitForIdleTurn = false
+                                )
+                            }
+                        }
+                    }
+
                     is ServerMessage.Ignored -> {
-                        // Benign Gemini 3.1 Live control frames (sessionResumptionUpdate, usageMetadata, goAway)
+                        // Benign Gemini Live control frames (e.g., usageMetadata)
                     }
                 }
             }
@@ -901,7 +1068,7 @@ class GeminiLiveSession(
             while (isSessionActive && SystemClock.elapsedRealtime() < deadline) {
                 val bufferedMs = jitterBuffer?.bufferedMs() ?: 0
                 val sinceUserSpeechMs = SystemClock.elapsedRealtime() - lastUserSpeechAtMs
-                val modelBusy = isModelTurnActive || bufferedMs > 0
+                val modelBusy = isReconnecting || !client.isConnected() || isModelTurnActive || bufferedMs > 0
                 val userJustSpoke = lastUserSpeechAtMs > 0L && sinceUserSpeechMs < 1_500L
 
                 if (!modelBusy && !userJustSpoke) {
@@ -910,7 +1077,7 @@ class GeminiLiveSession(
                     val stillBuffered = jitterBuffer?.bufferedMs() ?: 0
                     val stillUserQuiet = lastUserSpeechAtMs == 0L ||
                         (SystemClock.elapsedRealtime() - lastUserSpeechAtMs) >= 1_500L
-                    if (!isModelTurnActive && stillBuffered == 0 && stillUserQuiet) {
+                    if (!isReconnecting && client.isConnected() && !isModelTurnActive && stillBuffered == 0 && stillUserQuiet) {
                         break
                     }
                 } else {

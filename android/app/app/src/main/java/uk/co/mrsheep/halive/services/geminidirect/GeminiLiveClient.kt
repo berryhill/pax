@@ -47,12 +47,15 @@ class GeminiLiveClient(
         prettyPrint = false
     }
 
-    // Derive from shared client to reuse connection pool and thread pool
+    // Derive from shared client to reuse connection pool and thread pool.
+    // 20s WebSocket PING keepalive detects silent NAT/Wi-Fi/cellular drops promptly.
     private val httpClient = sharedHttpClient.newBuilder()
         .readTimeout(0, TimeUnit.SECONDS) // Infinite for bidirectional WebSocket
         .writeTimeout(0, TimeUnit.SECONDS)
+        .pingInterval(20, TimeUnit.SECONDS)
         .build()
 
+    @Volatile
     private var webSocket: WebSocket? = null
     private val messageFlow = MutableSharedFlow<ServerMessage>(
         replay = 0,
@@ -62,7 +65,12 @@ class GeminiLiveClient(
 
     private val timestampFormat = SimpleDateFormat("HH:mm:ss.SSS", Locale.US)
 
+    @Volatile
     private var isConnected = false
+    @Volatile
+    private var intentionalClose = false
+    private val disconnectLock = Any()
+    private var lastNotifiedDisconnectWs: WebSocket? = null
     private val connectionMutex = Mutex()
 
     private fun debugLog(name: String, detail: String, success: Boolean = true) {
@@ -102,6 +110,7 @@ class GeminiLiveClient(
 
                 Log.d(TAG, "Connecting to Gemini Live API...")
                 debugLog("Connect", "Connecting to v1beta endpoint...")
+                intentionalClose = false
 
                 // Create a new deferred for this connection attempt
                 connectionDeferred = CompletableDeferred()
@@ -112,7 +121,8 @@ class GeminiLiveClient(
                     .build()
 
                 // Initiate the WebSocket connection (asynchronous)
-                webSocket = httpClient.newWebSocket(request, this@GeminiLiveClient)
+                val ws = httpClient.newWebSocket(request, this@GeminiLiveClient)
+                webSocket = ws
                 Log.d(TAG, "WebSocket connection initiated, waiting for onOpen...")
 
                 // Wait for onOpen() to complete the deferred, or timeout
@@ -128,13 +138,15 @@ class GeminiLiveClient(
                 } else {
                     Log.e(TAG, "WebSocket connection timed out after ${CONNECTION_TIMEOUT_MS}ms")
                     debugLog("Connect", "WebSocket connection timed out after ${CONNECTION_TIMEOUT_MS}ms", success = false)
-                    webSocket?.close(1000, "Connection timeout")
-                    webSocket = null
+                    intentionalClose = true
+                    ws.close(1000, "Connection timeout")
+                    if (webSocket === ws) webSocket = null
                     isConnected = false
                     false
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Connection failed", e)
+                intentionalClose = true
                 webSocket?.close(1000, "Connection error")
                 webSocket = null
                 isConnected = false
@@ -150,16 +162,42 @@ class GeminiLiveClient(
      */
     suspend fun send(message: String) {
         withContext(Dispatchers.IO) {
-            if (webSocket == null) {
-                Log.e(TAG, "WebSocket not connected, cannot send message")
+            val ws = webSocket
+            if (ws == null || !isConnected) {
+                Log.v(TAG, "WebSocket not connected, skipping send")
                 return@withContext
             }
 
             try {
-                webSocket!!.send(message)
-                Log.d(TAG, "Sent message: ${message.take(100)}...")
+                val enqueued = ws.send(message)
+                if (!enqueued) {
+                    Log.w(TAG, "WebSocket.send returned false — treating socket as disconnected")
+                    notifyUnexpectedDisconnect(ws, -1, "WebSocket send rejected")
+                } else {
+                    Log.v(TAG, "Sent message: ${message.take(100)}...")
+                }
             } catch (e: Exception) {
                 Log.e(TAG, "Failed to send message", e)
+                notifyUnexpectedDisconnect(ws, -1, e.message ?: "Send exception")
+            }
+        }
+    }
+
+    /**
+     * Close the current WebSocket prior to opening a fresh one (keeps client scope alive).
+     */
+    suspend fun closeForReconnect() {
+        withContext(Dispatchers.IO) {
+            connectionMutex.withLock {
+                intentionalClose = true
+                val oldWs = webSocket
+                webSocket = null
+                isConnected = false
+                try {
+                    oldWs?.close(1000, "Reconnecting session")
+                } catch (e: Exception) {
+                    Log.w(TAG, "Error closing old WebSocket during reconnect: ${e.message}")
+                }
             }
         }
     }
@@ -171,6 +209,7 @@ class GeminiLiveClient(
         withContext(Dispatchers.IO) {
             connectionMutex.withLock {
                 try {
+                    intentionalClose = true
                     webSocket?.close(1000, "Client closing")
                     webSocket = null
                     isConnected = false
@@ -196,9 +235,21 @@ class GeminiLiveClient(
      */
     fun isConnected(): Boolean = isConnected
 
+    private fun notifyUnexpectedDisconnect(ws: WebSocket, code: Int, reason: String) {
+        if (ws !== this.webSocket || intentionalClose) return
+        synchronized(disconnectLock) {
+            if (lastNotifiedDisconnectWs === ws) return
+            lastNotifiedDisconnectWs = ws
+        }
+        isConnected = false
+        Log.w(TAG, "WebSocket dropped unexpectedly (code=$code, reason=$reason) — signaling reconnect")
+        messageFlow.tryEmit(ServerMessage.Disconnected(code = code, reason = reason))
+    }
+
     // --- WebSocketListener Implementation ---
 
     override fun onOpen(webSocket: WebSocket, response: Response) {
+        if (webSocket !== this.webSocket) return
         Log.d(TAG, "WebSocket opened")
 
         // Signal that the connection is ready FIRST (before acquiring mutex)
@@ -208,7 +259,7 @@ class GeminiLiveClient(
     }
 
     override fun onMessage(webSocket: WebSocket, text: String) {
-        Log.d(TAG, "Received message: ${text.take(200)}...")
+        if (webSocket !== this.webSocket) return
 
         // Parse the JSON and deserialize to ServerMessage
         try {
@@ -216,6 +267,12 @@ class GeminiLiveClient(
             // Log non-audio messages to in-app debug (audio content is too noisy)
             when (message) {
                 is ServerMessage.Ignored -> return
+                is ServerMessage.SessionResumptionUpdate -> { /* frequent handle refresh; emitted silently */ }
+                is ServerMessage.GoAway -> {
+                    Log.w(TAG, "Server sent GoAway (timeLeft=${message.goAway.timeLeft})")
+                    debugLog("GoAway", "Server rotating connection (timeLeft=${message.goAway.timeLeft})")
+                }
+                is ServerMessage.Disconnected -> return
                 is ServerMessage.SetupComplete -> debugLog("Recv", "SetupComplete received")
                 is ServerMessage.ToolCall -> debugLog("Recv", "ToolCall: ${text.take(300)}")
                 is ServerMessage.ToolCallCancellation -> debugLog("Recv", "ToolCallCancellation")
@@ -244,15 +301,33 @@ class GeminiLiveClient(
     }
 
     override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
-        Log.d(TAG, "Received binary message of size ${bytes.size}")
-        // TODO: Check what type of binary data we've got!
-        // For now, just coerce to string (feels wrong but let's see)
+        if (webSocket !== this.webSocket) return
         try {
             val str = bytes.string(Charset.defaultCharset())
-            Log.d(TAG, "Received bytes: $str")
             val message = json.decodeFromString(ServerMessage.serializer(), str)
-            if (message is ServerMessage.Ignored) return
-            Log.d(TAG, "Received JSON $message")
+            when (message) {
+                is ServerMessage.Ignored, is ServerMessage.Disconnected -> return
+                is ServerMessage.SessionResumptionUpdate -> { /* frequent handle refresh; avoid logcat spam */ }
+                is ServerMessage.GoAway -> {
+                    Log.w(TAG, "Server sent GoAway (timeLeft=${message.goAway.timeLeft})")
+                    debugLog("GoAway", "Server rotating connection (timeLeft=${message.goAway.timeLeft})")
+                }
+                is ServerMessage.SetupComplete -> {
+                    Log.d(TAG, "Received SetupComplete (binary)")
+                    debugLog("Recv", "SetupComplete received")
+                }
+                is ServerMessage.ToolCall -> {
+                    Log.d(TAG, "Received ToolCall (binary)")
+                    debugLog("Recv", "ToolCall: ${str.take(300)}")
+                }
+                is ServerMessage.ToolCallCancellation -> {
+                    Log.d(TAG, "Received ToolCallCancellation (binary)")
+                    debugLog("Recv", "ToolCallCancellation")
+                }
+                is ServerMessage.Content -> {
+                    Log.v(TAG, "Received binary Content (${bytes.size} bytes)")
+                }
+            }
             // Use tryEmit for non-suspending emission - no coroutine overhead
             if (!messageFlow.tryEmit(message)) {
                 Log.w(TAG, "Message flow buffer full, dropping binary message")
@@ -265,42 +340,54 @@ class GeminiLiveClient(
     }
 
     override fun onClosing(webSocket: WebSocket, code: Int, reason: String) {
-        Log.w(TAG, "WebSocket closing:\ncode=$code\nreason=$reason")
+        if (webSocket !== this.webSocket) return
+        Log.w(TAG, "WebSocket closing: code=$code reason=$reason")
         debugLog("Close", "WebSocket closing: code=$code reason=$reason", success = false)
         // If we're still waiting for connection, mark it as failed
         connectionDeferred?.complete(false)
-//        webSocket.close(1000, null)
+        try {
+            webSocket.close(1000, null)
+        } catch (_: Exception) {
+        }
+        notifyUnexpectedDisconnect(webSocket, code, reason)
         super.onClosing(webSocket, code, reason)
     }
 
     override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+        if (webSocket !== this.webSocket) return
         Log.w(TAG, "WebSocket closed: code=$code, reason=$reason")
+        notifyUnexpectedDisconnect(webSocket, code, reason)
         scope.launch {
             connectionMutex.withLock {
-                isConnected = false
+                if (this@GeminiLiveClient.webSocket === webSocket) {
+                    isConnected = false
+                }
             }
         }
         super.onClosed(webSocket, code, reason)
     }
 
     override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+        if (webSocket !== this.webSocket) return
         val responseInfo = response?.let {
             "Response code: ${it.code}, message: ${it.message}, body: ${it.body?.string()}"
         } ?: "No response"
 
         Log.e(TAG, "WebSocket error - $responseInfo", t)
         Log.e(TAG, "Exception details: ${t.javaClass.simpleName}: ${t.message}")
-        Log.e(TAG, "Stack trace: ${t.stackTraceToString()}")
         debugLog("Failure", "WebSocket error: $responseInfo\n${t.javaClass.simpleName}: ${t.message}", success = false)
 
         // Signal connection failure FIRST (before acquiring mutex)
         // This prevents deadlock with connect() which holds the mutex while waiting
         connectionDeferred?.complete(false)
+        notifyUnexpectedDisconnect(webSocket, -1, "${t.javaClass.simpleName}: ${t.message}")
 
         // Then update isConnected under mutex
         scope.launch {
             connectionMutex.withLock {
-                isConnected = false
+                if (this@GeminiLiveClient.webSocket === webSocket) {
+                    isConnected = false
+                }
             }
         }
     }

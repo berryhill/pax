@@ -10,6 +10,7 @@ import android.content.Intent
 import android.os.Binder
 import android.os.Build
 import android.os.IBinder
+import android.os.PowerManager
 import android.util.Log
 import androidx.core.app.NotificationCompat
 import kotlinx.coroutines.CoroutineScope
@@ -80,6 +81,7 @@ class LiveSessionService : Service(), AppLogger {
     private var toolExecutor: ToolExecutor? = null
     private var currentProfile: Profile? = null
     private var allowedModelCameras: Set<String> = emptySet()
+    private var sessionWakeLock: PowerManager.WakeLock? = null
 
     // Buffered spoken turn state for syncing finalized turns to /api/v1/context/turns
     private val turnBufferLock = Any()
@@ -234,6 +236,44 @@ class LiveSessionService : Service(), AppLogger {
         }
     }
 
+    private fun acquireSessionWakeLock() {
+        try {
+            if (sessionWakeLock == null) {
+                val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
+                sessionWakeLock = pm.newWakeLock(
+                    PowerManager.PARTIAL_WAKE_LOCK,
+                    "VoicerrLive::VoiceSession"
+                ).apply {
+                    setReferenceCounted(false)
+                }
+            }
+            sessionWakeLock?.let { wl ->
+                if (!wl.isHeld) {
+                    // 2-hour safety ceiling; explicitly released in stopSession() and onDestroy()
+                    wl.acquire(2 * 60 * 60 * 1000L)
+                    Log.d(TAG, "Acquired PARTIAL_WAKE_LOCK for live voice session")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to acquire WakeLock: ${e.message}")
+        }
+    }
+
+    private fun releaseSessionWakeLock() {
+        try {
+            sessionWakeLock?.let { wl ->
+                if (wl.isHeld) {
+                    wl.release()
+                    Log.d(TAG, "Released PARTIAL_WAKE_LOCK")
+                }
+            }
+        } catch (e: Exception) {
+            Log.w(TAG, "Failed to release WakeLock: ${e.message}")
+        } finally {
+            sessionWakeLock = null
+        }
+    }
+
     /**
      * Starts a conversation session with the given profile.
      *
@@ -349,6 +389,7 @@ class LiveSessionService : Service(), AppLogger {
 
                 _isSessionActive.value = true
                 _connectionState.value = UiState.ChatActive
+                acquireSessionWakeLock()
                 conversationService!!.startSession(microphoneHelper = externalMicrophoneHelper)
 
                 // Play ready beep to indicate session is active
@@ -408,6 +449,7 @@ class LiveSessionService : Service(), AppLogger {
                 )
 
                 // Clean up MCP connection if initialization failed
+                releaseSessionWakeLock()
                 toolExecutor = null
                 mcpClient?.shutdown()
                 mcpClient = null
@@ -423,6 +465,7 @@ class LiveSessionService : Service(), AppLogger {
      */
     fun stopSession() {
         BeepHelper.playEndBeep(this)
+        releaseSessionWakeLock()
 
         // Stop video capture first
         if (_isCameraEnabled.value) {
@@ -663,6 +706,7 @@ class LiveSessionService : Service(), AppLogger {
 
     override fun onDestroy() {
         super.onDestroy()
+        releaseSessionWakeLock()
         flushPendingVoiceTurn()
         // Clean up conversation service
         conversationService?.cleanup()

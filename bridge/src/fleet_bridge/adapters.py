@@ -598,8 +598,10 @@ class RemoteAgyAdapter(AgentAdapter):
         if raw == "~":
             return 'cd "$HOME" && '
         if raw.startswith("~/"):
-            return f'cd "$HOME"/{shlex.quote(raw[2:])} && '
-        return f"cd {shlex.quote(raw)} && "
+            target = f'"$HOME"/{shlex.quote(raw[2:])}'
+            return f'if [ -d {target} ]; then cd {target}; fi && '
+        quoted = shlex.quote(raw)
+        return f'if [ -d {quoted} ]; then cd {quoted}; fi && '
 
     async def run(
         self,
