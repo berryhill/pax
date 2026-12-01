@@ -1,0 +1,23 @@
+{
+  "agents": [
+    {
+      "name": "wren-ashford",
+      "profile": "wren-ashford",
+      "aliases": ["wren"],
+      "description": "Direct remote Hermes specialist profile 'wren-ashford' over SSH."
+    },
+    {
+      "name": "ada-vector",
+      "profile": "ada-vector",
+      "aliases": ["ada"],
+      "description": "Direct remote Hermes specialist profile 'ada-vector' over SSH."
+    },
+    {
+      "name": "elena-mendoza",
+      "profile": "elena-mendoza",
+      "aliases": ["elena"],
+      "requires_approval": true,
+      "description": "Direct remote Hermes specialist profile 'elena-mendoza' over SSH (manual approval mode)."
+    }
+  ]
+}

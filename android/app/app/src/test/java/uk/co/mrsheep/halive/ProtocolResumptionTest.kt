@@ -30,12 +30,16 @@ class ProtocolResumptionTest {
                 model = "models/gemini-3.1-flash-live-preview",
                 generationConfig = GenerationConfig(responseModalities = listOf("AUDIO")),
                 sessionResumption = SessionResumptionConfig(handle = null),
-                contextWindowCompression = ContextWindowCompressionConfig(slidingWindow = SlidingWindow())
+                contextWindowCompression = ContextWindowCompressionConfig(
+                    triggerTokens = 12_000L,
+                    slidingWindow = SlidingWindow(targetTokens = 6_000L)
+                )
             )
         )
         val encodedInitial = setupJson.encodeToString(ClientMessage.serializer(), initial)
         assertTrue(encodedInitial.contains("\"session_resumption\":{}"))
-        assertTrue(encodedInitial.contains("\"context_window_compression\":{\"sliding_window\":{}}"))
+        assertTrue(encodedInitial.contains("\"trigger_tokens\":12000"))
+        assertTrue(encodedInitial.contains("\"target_tokens\":6000"))
         assertFalse(encodedInitial.contains("\"handle\":null"))
 
         val resumed = initial.copy(

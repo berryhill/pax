@@ -11,7 +11,15 @@ fi
 
 DEFAULT_HOST="0.0.0.0"
 DEFAULT_ENABLE_AGY="1"
-DEFAULT_DATA_DIR="${HOME}/.local/share/voicerr"
+PAX_DATA_DIR="${HOME}/.local/share/pax"
+LEGACY_DATA_DIR="${HOME}/.local/share/voicerr"
+if [ -n "${FLEET_DATA_DIR:-}" ]; then
+  DEFAULT_DATA_DIR="${FLEET_DATA_DIR}"
+elif [ ! -d "$PAX_DATA_DIR" ] && [ -f "${LEGACY_DATA_DIR}/memory.sqlite3" ]; then
+  DEFAULT_DATA_DIR="$LEGACY_DATA_DIR"
+else
+  DEFAULT_DATA_DIR="$PAX_DATA_DIR"
+fi
 if [ "$IS_TERMUX" -eq 1 ]; then
   DEFAULT_HOST="127.0.0.1"
   if ! command -v agy >/dev/null 2>&1; then
@@ -56,7 +64,7 @@ HOST="${HOST:-$DEFAULT_HOST}"
 PORT="$(grep -E '^FLEET_BRIDGE_PORT=' .env | tail -1 | cut -d= -f2 || echo 8765)"
 PORT="${PORT:-8765}"
 
-echo "Starting Voicerr Fleet MCP SSE Bridge on ${HOST}:${PORT}"
+echo "Starting Pax Fleet MCP SSE Bridge on ${HOST}:${PORT}"
 if [ "$IS_TERMUX" -eq 1 ]; then
   echo "Local Termux URL for Pixel app: http://127.0.0.1:${PORT}"
 else

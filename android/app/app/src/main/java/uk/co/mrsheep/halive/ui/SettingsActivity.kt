@@ -841,8 +841,8 @@ class SettingsActivity : AppCompatActivity() {
             val shareIntent = Intent(Intent.ACTION_SEND).apply {
                 type = "text/plain"
                 putExtra(Intent.EXTRA_STREAM, uri)
-                putExtra(Intent.EXTRA_SUBJECT, "HA Live Crash Logs")
-                putExtra(Intent.EXTRA_TEXT, "Attached are the crash logs from HA Live")
+                putExtra(Intent.EXTRA_SUBJECT, "Pax Crash Logs")
+                putExtra(Intent.EXTRA_TEXT, "Attached are the crash logs from Pax")
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
 

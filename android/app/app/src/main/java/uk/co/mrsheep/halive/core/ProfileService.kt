@@ -322,7 +322,27 @@ class ProfileService(
      * Call this on app startup before HA authentication.
      */
     suspend fun initialize() {
-        val local = localRepo.getAll()
+        var local = localRepo.getAll()
+        val hasPax = local.any { it.name.equals("Pax", ignoreCase = true) }
+        val legacyDefault = local.firstOrNull { it.name == "Fleet Assistant" }
+        if (!hasPax && legacyDefault != null) {
+            val upgradedPrompt = if (legacyDefault.systemPrompt.trim() == SystemPromptConfig.LEGACY_DEFAULT_SYSTEM_PROMPT.trim()) {
+                SystemPromptConfig.DEFAULT_SYSTEM_PROMPT
+            } else {
+                legacyDefault.systemPrompt
+            }
+            val migrated = legacyDefault.copy(
+                name = "Pax",
+                systemPrompt = upgradedPrompt
+            )
+            try {
+                localRepo.update(migrated)
+                local = localRepo.getAll()
+                Log.i(TAG, "Migrated default local profile 'Fleet Assistant' -> 'Pax'")
+            } catch (e: Exception) {
+                Log.w(TAG, "Could not migrate legacy 'Fleet Assistant' profile: ${e.message}")
+            }
+        }
         _profiles.value = local
         Log.d(TAG, "Initialized with ${local.size} local profiles")
     }

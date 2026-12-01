@@ -16,7 +16,7 @@ import uk.co.mrsheep.halive.ui.UiState
 
 data class LocalTool(
     val definition: McpTool,
-    val execute: ((name: String,
+    val execute: (suspend (name: String,
                   arguments: Map<String, JsonElement>
     ) -> ToolCallResult)
 )

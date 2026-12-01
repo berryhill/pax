@@ -133,7 +133,7 @@ class OnboardingActivity : AppCompatActivity() {
                         statusText.visibility = View.VISIBLE
                         val currentUrl = fleetUrlInput.text?.toString()?.trim().orEmpty()
                         statusText.text = if (FleetConfig.isLoopbackUrl(currentUrl)) {
-                            "Termux bridge stopped (open Termux and run sv up voicerr-bridge)\n\nDetails: ${state.error}"
+                            "Termux bridge stopped (open Termux and run sv up pax-bridge)\n\nDetails: ${state.error}"
                         } else {
                             "Connection failed: ${state.error}\n\nCheck that the bridge is running and reachable over Tailscale/LAN, or tap 'Save Without Testing'."
                         }

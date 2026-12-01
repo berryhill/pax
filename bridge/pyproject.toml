@@ -1,7 +1,7 @@
 [project]
-name = "voicerr-fleet-bridge"
+name = "pax-fleet-bridge"
 version = "0.1.0"
-description = "Lightweight MCP SSE bridge connecting Gemini Live (ha-live fork) to Hermes and agy agent fleet"
+description = "Lightweight MCP SSE bridge for Pax (Gemini Live Android voice agent) connecting on-device tools, Hermes, and agy"
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -21,7 +21,9 @@ dev = ["pytest>=8", "pytest-asyncio>=0.24"]
 asyncio_default_fixture_loop_scope = "function"
 
 [project.scripts]
+pax-bridge = "fleet_bridge.cli:main"
 fleet-bridge = "fleet_bridge.cli:main"
+hermes-dispatch-pump = "fleet_bridge.dispatch_pump:main"
 
 [build-system]
 requires = ["hatchling"]

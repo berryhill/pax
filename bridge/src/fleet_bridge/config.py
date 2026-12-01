@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import json
+import logging
 import os
+import re
 import shutil
 from dataclasses import dataclass, field
 from pathlib import Path
 
+logger = logging.getLogger(__name__)
+
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+SAFE_REMOTE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
 def is_termux() -> bool:
@@ -14,6 +20,223 @@ def is_termux() -> bool:
         return True
     prefix = os.environ.get("PREFIX", "")
     return prefix == TERMUX_PREFIX or prefix.startswith(TERMUX_PREFIX + "/")
+
+
+def validate_remote_identifier(value: str, *, kind: str = "identifier") -> str:
+    """Validate a safe agent or Hermes profile identifier."""
+    cleaned = str(value).strip()
+    if not cleaned or not SAFE_REMOTE_IDENTIFIER_RE.match(cleaned):
+        raise ValueError(f"Invalid {kind}: {value!r}")
+    return cleaned
+
+
+@dataclass(frozen=True)
+class RemoteAgentSpec:
+    name: str
+    profile: str | None = None
+    ssh_host: str = ""
+    remote_bin: str = ""
+    aliases: tuple[str, ...] = ()
+    description: str = ""
+    workdir: str = ""
+    session_prefix: str | None = None
+    rotate_daily: bool = True
+    requires_approval: bool = False
+    gateway_only: bool = False
+    timeout_sec: int | None = None
+
+
+def _attach_unambiguous_short_aliases(
+    specs: list[RemoteAgentSpec],
+) -> tuple[RemoteAgentSpec, ...]:
+    """Add unambiguous first-segment short aliases (e.g. 'wren' -> 'wren-ashford')."""
+    canonical_names = {s.name.lower() for s in specs}
+    explicit_aliases = {a.lower() for s in specs for a in s.aliases}
+    first_token_counts: dict[str, int] = {}
+    candidates: dict[int, str] = {}
+
+    for idx, spec in enumerate(specs):
+        parts = re.split(r"[-_]", spec.name)
+        if len(parts) < 2:
+            continue
+        short = parts[0].strip().lower()
+        if len(short) < 2 or not SAFE_REMOTE_IDENTIFIER_RE.match(short):
+            continue
+        first_token_counts[short] = first_token_counts.get(short, 0) + 1
+        candidates[idx] = short
+
+    result: list[RemoteAgentSpec] = []
+    for idx, spec in enumerate(specs):
+        short = candidates.get(idx)
+        if (
+            short
+            and first_token_counts.get(short, 0) == 1
+            and short not in canonical_names
+            and short not in explicit_aliases
+        ):
+            merged_aliases = tuple(dict.fromkeys([*spec.aliases, short]))
+            result.append(
+                RemoteAgentSpec(
+                    name=spec.name,
+                    profile=spec.profile,
+                    ssh_host=spec.ssh_host,
+                    remote_bin=spec.remote_bin,
+                    aliases=merged_aliases,
+                    description=spec.description,
+                    workdir=spec.workdir,
+                    session_prefix=spec.session_prefix,
+                    rotate_daily=spec.rotate_daily,
+                    requires_approval=spec.requires_approval,
+                    gateway_only=spec.gateway_only,
+                    timeout_sec=spec.timeout_sec,
+                )
+            )
+        else:
+            result.append(spec)
+    return tuple(result)
+
+
+def parse_remote_profiles_env(
+    raw: str,
+    *,
+    default_ssh_host: str = "",
+    default_remote_bin: str = "~/.local/bin/hermes",
+) -> tuple[RemoteAgentSpec, ...]:
+    """Parse FLEET_REMOTE_PROFILES env var into RemoteAgentSpec entries.
+
+    Supports comma-separated profile names or 'alias=profile' / 'alias:profile' pairs:
+      FLEET_REMOTE_PROFILES="wren-ashford,ada-vector,xander"
+      FLEET_REMOTE_PROFILES="wren=wren-ashford,elena=elena-mendoza"
+    """
+    specs: list[RemoteAgentSpec] = []
+    for token in (raw or "").split(","):
+        item = token.strip()
+        if not item:
+            continue
+        explicit_alias: str | None = None
+        if "=" in item:
+            alias_part, profile_part = item.split("=", 1)
+            explicit_alias = validate_remote_identifier(alias_part, kind="agent alias").lower()
+            profile = validate_remote_identifier(profile_part, kind="Hermes profile")
+        elif ":" in item:
+            alias_part, profile_part = item.split(":", 1)
+            explicit_alias = validate_remote_identifier(alias_part, kind="agent alias").lower()
+            profile = validate_remote_identifier(profile_part, kind="Hermes profile")
+        else:
+            profile = validate_remote_identifier(item, kind="Hermes profile")
+
+        aliases = (explicit_alias,) if explicit_alias and explicit_alias != profile.lower() else ()
+        specs.append(
+            RemoteAgentSpec(
+                name=profile,
+                profile=profile,
+                ssh_host=default_ssh_host,
+                remote_bin=default_remote_bin,
+                aliases=aliases,
+            )
+        )
+    return _attach_unambiguous_short_aliases(specs)
+
+
+def load_remote_agents_file(
+    path: Path,
+    *,
+    default_ssh_host: str = "",
+    default_remote_bin: str = "~/.local/bin/hermes",
+) -> tuple[RemoteAgentSpec, ...]:
+    """Load structured remote fleet agent definitions from a JSON file."""
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(payload, dict):
+        raw_agents = payload.get("agents", [])
+    elif isinstance(payload, list):
+        raw_agents = payload
+    else:
+        raise ValueError(f"Expected JSON object with 'agents' list or JSON array in {path}")
+
+    if not isinstance(raw_agents, list):
+        raise ValueError(f"'agents' in {path} must be a JSON array")
+
+    specs: list[RemoteAgentSpec] = []
+    for entry in raw_agents:
+        if not isinstance(entry, dict):
+            raise ValueError(f"Each remote agent entry in {path} must be a JSON object")
+        if entry.get("enabled", True) is False:
+            continue
+
+        raw_name = entry.get("name") or entry.get("profile")
+        if not raw_name:
+            raise ValueError(f"Remote agent entry in {path} requires 'name' or 'profile'")
+        name = validate_remote_identifier(str(raw_name), kind="agent name")
+
+        if "profile" in entry:
+            raw_profile = entry["profile"]
+            profile = (
+                validate_remote_identifier(str(raw_profile), kind="Hermes profile")
+                if raw_profile not in (None, "")
+                else None
+            )
+        else:
+            profile = name
+
+        raw_aliases = entry.get("aliases") or []
+        if isinstance(raw_aliases, str):
+            raw_aliases = [raw_aliases]
+        aliases_list: list[str] = []
+        for a in raw_aliases:
+            cleaned_alias = validate_remote_identifier(str(a), kind="agent alias").lower()
+            if cleaned_alias != name.lower() and cleaned_alias not in aliases_list:
+                aliases_list.append(cleaned_alias)
+
+        ssh_host = str(entry.get("ssh_host") or default_ssh_host).strip()
+        remote_bin = str(
+            entry.get("remote_bin") or entry.get("remote_hermes_bin") or default_remote_bin
+        ).strip()
+        description = str(entry.get("description") or "").strip()
+        workdir = str(entry.get("workdir") or "").strip()
+
+        raw_session = entry.get("session_prefix")
+        session_prefix = (
+            validate_remote_identifier(str(raw_session), kind="session prefix")
+            if raw_session not in (None, "")
+            else None
+        )
+        rotate_daily = bool(entry.get("rotate_daily", True))
+        requires_approval = bool(entry.get("requires_approval", False))
+        gateway_only = bool(entry.get("gateway_only", False))
+        raw_timeout = entry.get("timeout_sec")
+        timeout_sec = int(raw_timeout) if raw_timeout is not None else None
+
+        specs.append(
+            RemoteAgentSpec(
+                name=name,
+                profile=profile,
+                ssh_host=ssh_host,
+                remote_bin=remote_bin,
+                aliases=tuple(aliases_list),
+                description=description,
+                workdir=workdir,
+                session_prefix=session_prefix,
+                rotate_daily=rotate_daily,
+                requires_approval=requires_approval,
+                gateway_only=gateway_only,
+                timeout_sec=timeout_sec,
+            )
+        )
+    return _attach_unambiguous_short_aliases(specs)
+
+
+def merge_remote_agent_specs(*groups: tuple[RemoteAgentSpec, ...]) -> tuple[RemoteAgentSpec, ...]:
+    """Merge multiple RemoteAgentSpec groups, keeping the first definition per lowercase name."""
+    merged: list[RemoteAgentSpec] = []
+    seen: set[str] = set()
+    for group in groups:
+        for spec in group:
+            key = spec.name.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            merged.append(spec)
+    return _attach_unambiguous_short_aliases(merged)
 
 
 @dataclass(frozen=True)
@@ -40,6 +263,9 @@ class BridgeConfig:
     remote_agy_bin: str = ""
     remote_agy_workdir: str = ""
     remote_agy_skip_permissions: bool = False
+    fleet_agents_file: Path | None = None
+    remote_agents: tuple[RemoteAgentSpec, ...] = field(default_factory=tuple)
+    remote_discover_profiles: bool = False
     skill_dirs: tuple[tuple[str, Path], ...] = field(default_factory=tuple)
     mcp_servers_file: Path | None = None
     data_dir: Path | None = None
@@ -48,6 +274,9 @@ class BridgeConfig:
     max_job_history: int = 50
     enable_doer: bool = True
     enable_agy: bool = True
+    gemini_api_key: str = ""
+    voice_preview_model: str = "gemini-2.5-flash-preview-tts"
+    voice_preview_text: str = ""
     extra_env_paths: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -85,12 +314,52 @@ class BridgeConfig:
         data_dir = (
             Path(raw_data_dir).expanduser()
             if raw_data_dir
-            else Path.home() / ".local" / "share" / "voicerr"
+            else resolve_default_data_dir()
         )
 
         default_host = "127.0.0.1" if termux else "0.0.0.0"
         agy_bin = os.environ.get("AGY_BIN", "agy")
         default_enable_agy = "1" if (not termux or shutil.which(agy_bin)) else "0"
+
+        remote_ssh_host = os.environ.get("FLEET_REMOTE_SSH_HOST", "").strip()
+        remote_hermes_bin = os.environ.get(
+            "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
+        ).strip()
+
+        raw_agents_file = os.environ.get("FLEET_AGENTS_FILE", "").strip()
+        if raw_agents_file:
+            fleet_agents_file: Path | None = Path(raw_agents_file).expanduser()
+        else:
+            default_agents_file = bridge_root / "fleet_agents.json"
+            fleet_agents_file = default_agents_file if default_agents_file.is_file() else None
+
+        file_specs: tuple[RemoteAgentSpec, ...] = ()
+        if fleet_agents_file is not None and fleet_agents_file.is_file():
+            try:
+                file_specs = load_remote_agents_file(
+                    fleet_agents_file,
+                    default_ssh_host=remote_ssh_host,
+                    default_remote_bin=remote_hermes_bin,
+                )
+            except Exception as exc:
+                logger.warning("Failed to load %s: %s", fleet_agents_file, exc)
+
+        env_profiles_raw = os.environ.get("FLEET_REMOTE_PROFILES", "").strip()
+        env_specs: tuple[RemoteAgentSpec, ...] = ()
+        if env_profiles_raw:
+            try:
+                env_specs = parse_remote_profiles_env(
+                    env_profiles_raw,
+                    default_ssh_host=remote_ssh_host,
+                    default_remote_bin=remote_hermes_bin,
+                )
+            except Exception as exc:
+                logger.warning("Failed to parse FLEET_REMOTE_PROFILES: %s", exc)
+
+        remote_agents = merge_remote_agent_specs(file_specs, env_specs)
+        remote_discover_profiles = os.environ.get(
+            "FLEET_REMOTE_DISCOVER_PROFILES", "0"
+        ).lower() in ("1", "true", "yes")
 
         return cls(
             host=os.environ.get("FLEET_BRIDGE_HOST", default_host),
@@ -111,12 +380,10 @@ class BridgeConfig:
             agy_effort=os.environ.get("AGY_EFFORT", "low").strip(),
             agy_skip_permissions=os.environ.get("AGY_SKIP_PERMISSIONS", "0").lower()
             in ("1", "true", "yes"),
-            remote_ssh_host=os.environ.get("FLEET_REMOTE_SSH_HOST", "").strip(),
+            remote_ssh_host=remote_ssh_host,
             remote_agent_name=os.environ.get("FLEET_REMOTE_AGENT_NAME", "remote_hermes").strip()
             or "remote_hermes",
-            remote_hermes_bin=os.environ.get(
-                "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
-            ).strip(),
+            remote_hermes_bin=remote_hermes_bin,
             remote_agy_name=os.environ.get("FLEET_REMOTE_AGY_NAME", "agy_workstation").strip()
             or "agy_workstation",
             remote_agy_bin=os.environ.get("FLEET_REMOTE_AGY_BIN", "").strip(),
@@ -126,6 +393,9 @@ class BridgeConfig:
                 os.environ.get("AGY_SKIP_PERMISSIONS", "0"),
             ).lower()
             in ("1", "true", "yes"),
+            fleet_agents_file=fleet_agents_file,
+            remote_agents=remote_agents,
+            remote_discover_profiles=remote_discover_profiles,
             skill_dirs=parsed_skill_dirs,
             mcp_servers_file=mcp_servers_file,
             data_dir=data_dir,
@@ -138,7 +408,32 @@ class BridgeConfig:
             in ("1", "true", "yes"),
             enable_agy=os.environ.get("FLEET_ENABLE_AGY", default_enable_agy).lower()
             in ("1", "true", "yes"),
+            gemini_api_key=(
+                os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or ""
+            ).strip(),
+            voice_preview_model=os.environ.get(
+                "FLEET_VOICE_PREVIEW_MODEL", "gemini-2.5-flash-preview-tts"
+            ).strip()
+            or "gemini-2.5-flash-preview-tts",
+            voice_preview_text=os.environ.get("FLEET_VOICE_PREVIEW_TEXT", "").strip(),
         )
+
+
+def resolve_default_data_dir(home: Path | None = None) -> Path:
+    """Resolve default bridge data dir (`~/.local/share/pax`), preserving existing legacy `~/.local/share/voicerr`."""
+    base = (home or Path.home()) / ".local" / "share"
+    pax_dir = base / "pax"
+    legacy_dir = base / "voicerr"
+    if not pax_dir.exists() and legacy_dir.is_dir():
+        try:
+            if (legacy_dir / "memory.sqlite3").is_file() or any(legacy_dir.iterdir()):
+                logger.info("Preserving existing legacy bridge data directory: %s", legacy_dir)
+                return legacy_dir
+        except OSError:
+            pass
+    return pax_dir
 
 
 def _load_dotenv_if_present() -> None:

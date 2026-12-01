@@ -9,6 +9,7 @@ import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.LocalProfileRepository
 import uk.co.mrsheep.halive.core.ProfileService
+import uk.co.mrsheep.halive.core.control.UiCommandBus
 import uk.co.mrsheep.halive.services.SharedConfig
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import java.util.concurrent.TimeUnit
@@ -37,6 +38,8 @@ class HAGeminiApp : Application() {
 
     lateinit var profileService: ProfileService
         private set
+
+    val uiCommandBus: UiCommandBus = UiCommandBus()
 
     override fun onCreate() {
         super.onCreate()

@@ -26,7 +26,8 @@ class McpClientManager(
     private val bearerToken: String?,
     sharedHttpClient: OkHttpClient,
     private val incognito: Boolean = false,
-    private val onServerNotification: ((String) -> Unit)? = null
+    private val onServerNotification: ((String) -> Unit)? = null,
+    private val onRoomTurn: ((RoomTurnNotification) -> Unit)? = null
 ) : ToolExecutor {
 
     private val baseUrl: String = baseUrl.trim().trimEnd('/')
@@ -69,6 +70,7 @@ class McpClientManager(
         }
     private val nextRequestId = AtomicInteger(1)
     private val pendingRequests = ConcurrentHashMap<Int, CompletableDeferred<JsonRpcResponse>>()
+    private val lastRoomSeqByRoom = ConcurrentHashMap<String, Int>()
 
     // Coroutine scope for background processing
     private val scope = CoroutineScope(Dispatchers.IO + SupervisorJob())
@@ -123,7 +125,7 @@ class McpClientManager(
         val initParams = InitializeParams(
             capabilities = ClientCapabilities(),
             clientInfo = ClientInfo(
-                name = "VoicerrLiveAndroid",
+                name = "PaxAndroid",
                 version = "1.0.0"
             )
         )
@@ -415,20 +417,62 @@ class McpClientManager(
     }
 
     /**
-     * Handle server-initiated JSON-RPC notifications (e.g., notifications/fleet_update).
+     * Handle server-initiated JSON-RPC notifications (e.g., notifications/fleet_update,
+     * notifications/room_turn, notifications/room_event).
      */
     private fun handleServerMessage(data: String) {
         Log.d(TAG, "Received server notification")
         try {
             val obj = json.parseToJsonElement(data).jsonObject
             val method = obj["method"]?.jsonPrimitive?.content ?: return
-            if (method == "notifications/fleet_update") {
-                val params = obj["params"]?.jsonObject
-                val summary = params?.get("summary")?.jsonPrimitive?.content
-                    ?: params?.toString()
-                    ?: return
-                Log.i(TAG, "Fleet update notification")
-                onServerNotification?.invoke(summary)
+            when (method) {
+                "notifications/fleet_update" -> {
+                    val params = obj["params"]?.jsonObject
+                    val summary = params?.get("summary")?.jsonPrimitive?.content
+                        ?: params?.toString()
+                        ?: return
+                    Log.i(TAG, "Fleet update notification")
+                    onServerNotification?.invoke(summary)
+                }
+                "notifications/room_turn" -> {
+                    val params = obj["params"]?.jsonObject ?: return
+                    val roomId = params["room_id"]?.jsonPrimitive?.content ?: return
+                    val seq = params["seq"]?.jsonPrimitive?.content?.toIntOrNull() ?: return
+                    val prevSeq = lastRoomSeqByRoom[roomId] ?: 0
+                    if (seq <= prevSeq) {
+                        Log.d(TAG, "Skipping duplicate/stale room turn $roomId #$seq (last=$prevSeq)")
+                        return
+                    }
+                    lastRoomSeqByRoom[roomId] = seq
+                    val speaker = params["speaker"]?.jsonPrimitive?.content ?: "agent"
+                    val addressee = params["addressee"]?.jsonPrimitive?.content
+                    val text = params["text"]?.jsonPrimitive?.content ?: ""
+                    val spokenPrompt = params["spoken_prompt"]?.jsonPrimitive?.content
+                        ?: "[Room turn #$seq | $speaker]: $text"
+                    val notification = RoomTurnNotification(
+                        roomId = roomId,
+                        seq = seq,
+                        speaker = speaker,
+                        addressee = addressee,
+                        text = text,
+                        spokenPrompt = spokenPrompt
+                    )
+                    Log.i(TAG, "Room turn notification: $roomId #$seq from $speaker")
+                    if (onRoomTurn != null) {
+                        onRoomTurn.invoke(notification)
+                    } else {
+                        onServerNotification?.invoke(spokenPrompt)
+                    }
+                }
+                "notifications/room_event" -> {
+                    val params = obj["params"]?.jsonObject ?: return
+                    val roomId = params["room_id"]?.jsonPrimitive?.content ?: return
+                    val event = params["event"]?.jsonPrimitive?.content ?: return
+                    if (event == "ended") {
+                        lastRoomSeqByRoom.remove(roomId)
+                    }
+                    Log.i(TAG, "Room event notification: $roomId ($event)")
+                }
             }
         } catch (e: Exception) {
             Log.w(TAG, "Failed to handle server message: ${e.message}", e)
@@ -439,6 +483,15 @@ class McpClientManager(
         private const val TAG = "McpClientManager"
     }
 }
+
+data class RoomTurnNotification(
+    val roomId: String,
+    val seq: Int,
+    val speaker: String,
+    val addressee: String?,
+    val text: String,
+    val spokenPrompt: String
+)
 
 data class VoiceContextTurn(
     val id: String,

@@ -1,14 +1,14 @@
 <resources>
-    <string name="app_name">Voicerr Live</string>
+    <string name="app_name">Pax</string>
 
     <!-- Onboarding -->
-    <string name="onboarding_title">Voicerr Fleet Setup</string>
+    <string name="onboarding_title">Pax Setup</string>
     <string name="onboarding_step_1_title">Connect Gemini Live + Fleet MCP</string>
     <string name="onboarding_step_1_desc">Enter your Gemini API key and Fleet MCP bridge URL.</string>
     <string name="onboarding_step_2_title">Fleet MCP Bridge</string>
     <string name="onboarding_step_2_desc">Enter your Fleet MCP bridge URL and optional bearer token.</string>
     <string name="onboarding_step_3_title">Setup Complete!</string>
-    <string name="onboarding_step_3_desc">Your app is now configured and ready to use.\n\nA default Fleet Assistant profile has been created.</string>
+    <string name="onboarding_step_3_desc">Your app is now configured and ready to use.\n\nA default Pax profile has been created.</string>
 
     <!-- Settings -->
     <string name="settings_title">Settings</string>

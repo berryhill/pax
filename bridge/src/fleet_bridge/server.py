@@ -15,17 +15,25 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
 
-from .adapters import build_default_registry
-from .config import BridgeConfig
+from .adapters import build_default_registry, discover_remote_hermes_profiles
+from .config import BridgeConfig, resolve_default_data_dir
 from .jobs import JobManager
 from .mcp_proxy import McpProxyManager
 from .memory import Memory
+from .rooms import RoomManager
 from .skills import SkillRegistry
+from .voices import (
+    DEFAULT_VOICE,
+    VoiceNotFoundError,
+    VoicePreviewNotConfiguredError,
+    VoicePreviewService,
+    VoiceSynthesisError,
+)
 
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "voicerr-fleet-bridge", "version": "0.3.1"}
+SERVER_INFO = {"name": "pax-fleet-bridge", "version": "0.3.1"}
 BRIDGE_ROOT = Path(__file__).resolve().parents[2]
 FLEET_CONTEXT_PATH = BRIDGE_ROOT / "fleet_context.md"
 AUDIT_LOG_PATH = BRIDGE_ROOT / "logs" / "events.jsonl"
@@ -68,7 +76,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "workdir": {
                     "type": "string",
-                    "description": "Optional project/repo directory name or path (e.g. 'voicerr' or '~/code/voicerr') to run the agent in.",
+                    "description": "Optional project/repo directory name or path (e.g. 'pax' or '~/code/pax') to run the agent in.",
                 },
                 "conversation_id": {
                     "type": "string",
@@ -134,6 +142,81 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["job_id"],
         },
     },
+    {
+        "name": "room_manage",
+        "description": (
+            "Manage a live multi-agent group conversation room during the voice call. "
+            "Use action='create' with agents=['agy','hermes'] to start a room, 'join'/'leave' to add or remove agents, "
+            "'interrupt' when the user redirects or cuts off agents, 'mute'/'unmute' to pause/resume agent replies, "
+            "'status' or 'sync' (with after_seq) to check turns, or 'end' to close the room."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "join", "leave", "status", "mute", "unmute", "interrupt", "end", "sync", "list"],
+                    "description": "Room lifecycle operation.",
+                },
+                "room_id": {
+                    "type": "string",
+                    "description": "Optional room ID; omit to target the active room for this call.",
+                },
+                "agents": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Agent names or aliases to invite (for create/join) or remove (for leave).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional short topic title when creating a room.",
+                },
+                "after_seq": {
+                    "type": "integer",
+                    "description": "Sequence number to resume from (for action='sync').",
+                },
+                "max_auto_hops": {
+                    "type": "integer",
+                    "description": "Optional max consecutive agent-to-agent turns without human input (default 3).",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "room_send",
+        "description": (
+            "Post a turn into the active live group conversation room. All joined agents receive the turn "
+            "as shared context; specify addressee (e.g. 'agy', 'hermes', or 'all') or use @mentions to "
+            "trigger replies concurrently."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {
+                    "type": "string",
+                    "description": "The message or question to post to the room.",
+                },
+                "addressee": {
+                    "type": "string",
+                    "description": "Optional target agent name/alias, 'all', or comma-separated list (e.g. 'agy,hermes').",
+                },
+                "room_id": {
+                    "type": "string",
+                    "description": "Optional room ID; omit to target the active room.",
+                },
+                "request_reply": {
+                    "type": "boolean",
+                    "description": "Whether addressed agents should compose a reply (default true; false for context-only).",
+                },
+                "reply_to": {
+                    "type": "integer",
+                    "description": "Optional sequence number of the turn being replied to.",
+                },
+            },
+            "required": ["message"],
+        },
+    },
 ]
 
 
@@ -150,8 +233,8 @@ WEB_TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_search",
         "description": (
-            "Search the web directly via DuckDuckGo (fast, on-device). Use for up-to-date facts, "
-            "documentation, news, and quick research before escalating to remote agents."
+            "Search the web directly on-device (DuckDuckGo with automatic resilient fallback). "
+            "Use for up-to-date facts, documentation, news, and quick research before escalating to remote agents."
         ),
         "inputSchema": {
             "type": "object",
@@ -180,8 +263,8 @@ WEB_TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_fetch",
         "description": (
-            "Fetch and extract readable page text from a public http(s) URL via DuckDuckGo MCP. "
-            "Use after web_search to verify details directly from primary sources."
+            "Fetch and extract readable page text from a public http(s) URL (with direct HTTP readability "
+            "and Reddit-aware fallbacks). Use after web_search to verify details from primary sources."
         ),
         "inputSchema": {
             "type": "object",
@@ -192,6 +275,96 @@ WEB_TOOLS: list[dict[str, Any]] = [
                 },
             },
             "required": ["url"],
+        },
+    },
+]
+
+REDDIT_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "reddit_search",
+        "description": (
+            "Search Reddit posts directly by keyword, optionally scoped to a subreddit. "
+            "Use for community discussions, hardware/software feedback, troubleshooting, or breaking news on Reddit."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords (e.g. 'Pixel 9 battery life' or 'Termux wake lock').",
+                },
+                "subreddit": {
+                    "type": "string",
+                    "description": "Optional subreddit name without r/ (e.g. 'LocalLLaMA', 'termux', 'android').",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["relevance", "hot", "top", "new", "comments"],
+                    "description": "Optional sort order (default 'relevance').",
+                },
+                "time_filter": {
+                    "type": "string",
+                    "enum": ["hour", "day", "week", "month", "year", "all"],
+                    "description": "Optional time window (default 'all').",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Optional maximum posts to return (1-10, default 5).",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "reddit_browse",
+        "description": (
+            "Browse a subreddit's post feed directly (hot, new, top, or rising). "
+            "Returns concise post titles, scores, comment counts, and post IDs for voice summaries."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "subreddit": {
+                    "type": "string",
+                    "description": "Subreddit name with or without r/ (e.g. 'LocalLLaMA', 'worldnews').",
+                },
+                "sort": {
+                    "type": "string",
+                    "enum": ["hot", "new", "top", "rising"],
+                    "description": "Optional feed sort (default 'hot').",
+                },
+                "time_filter": {
+                    "type": "string",
+                    "enum": ["hour", "day", "week", "month", "year", "all"],
+                    "description": "Optional time window for sort='top' (default 'day').",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Optional maximum posts to return (1-10, default 5).",
+                },
+            },
+            "required": ["subreddit"],
+        },
+    },
+    {
+        "name": "reddit_fetch_post",
+        "description": (
+            "Read a Reddit post and its top comments directly by Reddit post URL or post ID "
+            "(from reddit_search or reddit_browse)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "url_or_id": {
+                    "type": "string",
+                    "description": "Public Reddit post URL (https://www.reddit.com/r/.../comments/...) or post ID.",
+                },
+                "comment_limit": {
+                    "type": "integer",
+                    "description": "Optional maximum top comments to include (1-12, default 5).",
+                },
+            },
+            "required": ["url_or_id"],
         },
     },
 ]
@@ -314,31 +487,59 @@ def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> None:
 def create_app(config: BridgeConfig | None = None) -> FastAPI:
     cfg = config or BridgeConfig.from_env()
     namespace = cfg.context_namespace
-    data_dir = cfg.data_dir or Path(os.getenv("FLEET_DATA_DIR", Path.home() / ".local/share/voicerr"))
+    raw_env_data_dir = os.getenv("FLEET_DATA_DIR", "").strip()
+    data_dir = cfg.data_dir or (
+        Path(raw_env_data_dir).expanduser() if raw_env_data_dir else resolve_default_data_dir()
+    )
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
     session_incognito: dict[str, bool] = {}
-    pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str]]] = {}
+    pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str], RoomManager]] = {}
     warm_sessions: dict[tuple[str, int], tuple[str, float]] = {}
 
     sessions = SseSessionRegistry()
     skills = SkillRegistry(list(cfg.skill_dirs))
     mcp_proxy = McpProxyManager.from_file(cfg.mcp_servers_file, BRIDGE_ROOT)
+    voice_previews = VoicePreviewService(
+        data_dir / "voice_previews",
+        api_key=cfg.gemini_api_key,
+        model=cfg.voice_preview_model,
+        default_text=cfg.voice_preview_text,
+    )
+    discovered_remote_agents = (
+        discover_remote_hermes_profiles(cfg.remote_ssh_host, cfg.remote_hermes_bin)
+        if cfg.remote_discover_profiles and cfg.remote_ssh_host
+        else ()
+    )
 
     def _agent_metadata() -> list[dict[str, Any]]:
         if pools:
             return next(iter(pools.values()))[0].list_agents()
-        return [
-            {
+        registry = build_default_registry(
+            cfg,
+            skill_loader=skills.load,
+            discovered_remote_agents=discovered_remote_agents,
+        )
+        result: list[dict[str, Any]] = []
+        for adapter in registry.values():
+            entry: dict[str, Any] = {
                 "name": adapter.info.name,
                 "kind": adapter.info.kind,
                 "available": adapter.info.available,
                 "busy": adapter.is_busy,
                 "description": adapter.info.description,
             }
-            for adapter in build_default_registry(cfg, skill_loader=skills.load).values()
-        ]
+            if adapter.info.aliases:
+                entry["aliases"] = list(adapter.info.aliases)
+            if adapter.info.profile:
+                entry["profile"] = adapter.info.profile
+            if adapter.info.requires_approval:
+                entry["requires_approval"] = True
+            if adapter.info.gateway_only:
+                entry["gateway_only"] = True
+            result.append(entry)
+        return result
 
-    def manager(sid: str, private: bool) -> tuple[JobManager, dict[str, str], int]:
+    def _get_pool(sid: str, private: bool) -> tuple[JobManager, dict[str, str], RoomManager, int]:
         enabled, epoch = memory.settings(namespace)
         ephemeral = private or not enabled
         key = (namespace, epoch, sid if ephemeral else None)
@@ -381,16 +582,60 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                         if target_queue is not None:
                             await target_queue.put(message)
 
-            pools[key] = (
-                JobManager(
-                    build_default_registry(scoped, skill_loader=skills.load),
-                    notify,
-                    cfg.max_job_history,
+            async def notify_room(message: dict[str, Any]) -> None:
+                if memory.settings(namespace)[1] != epoch:
+                    return
+                raw_params = dict(message.get("params") or {})
+                is_private_room = bool(raw_params.pop("private", ephemeral))
+                owner_sid = str(raw_params.pop("owner_session_id", sid) or sid)
+                outgoing = {
+                    "jsonrpc": "2.0",
+                    "method": message.get("method"),
+                    "params": raw_params,
+                }
+                if (
+                    not ephemeral
+                    and not is_private_room
+                    and message.get("method") == "notifications/room_turn"
+                    and raw_params.get("kind") == "agent"
+                ):
+                    memory.put(
+                        namespace,
+                        owner_sid,
+                        "agent_summary",
+                        f"[Room {raw_params.get('room_id')} #{raw_params.get('seq')} <- {raw_params.get('speaker')}] {raw_params.get('text', '')}",
+                    )
+                for target, is_incog in list(session_incognito.items()):
+                    if (ephemeral or is_private_room) and target == owner_sid:
+                        target_queue = sessions.get(target)
+                        if target_queue is not None:
+                            await target_queue.put(outgoing)
+                    elif not ephemeral and not is_private_room and not is_incog:
+                        target_queue = sessions.get(target)
+                        if target_queue is not None:
+                            await target_queue.put(outgoing)
+
+            pool_jobs_inst = JobManager(
+                build_default_registry(
+                    scoped,
+                    skill_loader=skills.load,
+                    discovered_remote_agents=discovered_remote_agents,
                 ),
-                origins,
+                notify,
+                cfg.max_job_history,
             )
-        pool_jobs, pool_origins = pools[key]
+            pool_rooms_inst = RoomManager(pool_jobs_inst, notify_room)
+            pools[key] = (pool_jobs_inst, origins, pool_rooms_inst)
+        pool_jobs, pool_origins, pool_rooms = pools[key]
+        return pool_jobs, pool_origins, pool_rooms, epoch
+
+    def manager(sid: str, private: bool) -> tuple[JobManager, dict[str, str], int]:
+        pool_jobs, pool_origins, _, epoch = _get_pool(sid, private)
         return pool_jobs, pool_origins, epoch
+
+    def room_manager(sid: str, private: bool) -> RoomManager:
+        _, _, pool_rooms, _ = _get_pool(sid, private)
+        return pool_rooms
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -420,18 +665,79 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         finally:
             cleaner.cancel()
             await asyncio.gather(cleaner, return_exceptions=True)
-            for pool, _ in pools.values():
+            for pool, _, pool_rooms in pools.values():
+                await pool_rooms.shutdown()
                 await pool.shutdown()
             await mcp_proxy.shutdown()
             memory.db.close()
 
-    app = FastAPI(title="Voicerr Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
+    app = FastAPI(title="Pax Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
     app.state.config = cfg
     app.state.sessions = sessions
     app.state.skills = skills
     app.state.mcp_proxy = mcp_proxy
     app.state.memory = memory
+    app.state.voice_previews = voice_previews
     app.state.get_manager = manager
+    app.state.get_room_manager = room_manager
+
+    @app.get("/api/v1/voices")
+    async def list_voices(request: Request) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        req_key = request.headers.get("x-gemini-api-key", "")
+        return JSONResponse(
+            {
+                "voices": voice_previews.list_voices(),
+                "default_voice": DEFAULT_VOICE,
+                "model": voice_previews.model,
+                "synthesis_configured": voice_previews.is_configured(req_key),
+            }
+        )
+
+    @app.get("/api/v1/voices/{voice_name}/preview")
+    async def voice_preview(
+        request: Request,
+        voice_name: str,
+        text: str | None = None,
+        refresh: bool = False,
+    ) -> Response:
+        verify_bridge_auth(request, cfg)
+        req_key = request.headers.get("x-gemini-api-key", "")
+        try:
+            voice, wav_bytes, cache_hit = await voice_previews.get_preview(
+                voice_name,
+                text=text,
+                api_key=req_key,
+                refresh=refresh,
+            )
+        except VoiceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except VoicePreviewNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        except VoiceSynthesisError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+        return Response(
+            content=wav_bytes,
+            media_type="audio/wav",
+            headers={
+                "Cache-Control": "public, max-age=86400",
+                "X-Voice-Name": voice.name,
+                "X-Voice-Cache": "hit" if cache_hit else "miss",
+            },
+        )
+
+    @app.delete("/api/v1/voices/cache")
+    async def clear_voice_preview_cache(
+        request: Request,
+        voice: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        try:
+            cleared = voice_previews.clear_cache(voice)
+        except VoiceNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return JSONResponse({"cleared": cleared})
 
     @app.get("/api/v1/memory/settings")
     async def settings(request: Request):
@@ -484,6 +790,14 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
 
         session_id = str(body.get("session_id") or "").strip() or "voice"
         stored = 0
+        routed_to_room = 0
+        enabled, epoch = memory.settings(namespace)
+        active_rooms: RoomManager | None = None
+        if enabled:
+            pool_entry = pools.get((namespace, epoch, None))
+            if pool_entry is not None:
+                active_rooms = pool_entry[2]
+
         for item in raw_turns:
             if not isinstance(item, dict):
                 continue
@@ -498,7 +812,76 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 identifier = None
             if memory.put(namespace, session_id, "voice_turn", f"{tag} {text}", identifier=identifier):
                 stored += 1
-        return JSONResponse({"stored": stored})
+            if active_rooms is not None:
+                try:
+                    routed = active_rooms.ingest_voice_turn(
+                        session_id=session_id,
+                        role=role,
+                        text=text,
+                        external_id=identifier,
+                        private=False,
+                    )
+                    if routed is not None and not routed.get("duplicate"):
+                        routed_to_room += 1
+                except Exception:
+                    logger.debug("Room turn fan-out skipped", exc_info=True)
+        payload: dict[str, Any] = {"stored": stored}
+        if routed_to_room > 0:
+            payload["room_routed"] = routed_to_room
+        return JSONResponse(payload)
+
+    @app.get("/api/v1/rooms")
+    async def api_list_rooms(request: Request, session_id: str | None = None) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        if private and not session_id:
+            return JSONResponse({"rooms": []})
+        pool_rooms = room_manager(session_id or "rest", private)
+        return JSONResponse({"rooms": pool_rooms.list_rooms(owner_session_id=session_id, private=private)})
+
+    @app.get("/api/v1/rooms/{room_id}/turns")
+    async def api_room_turns(
+        request: Request,
+        room_id: str,
+        after_seq: int = Query(0, ge=0),
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        pool_rooms = room_manager(session_id or "rest", private)
+        try:
+            data = pool_rooms.get_turns_since(
+                room_id,
+                after_seq=after_seq,
+                owner_session_id=session_id,
+                private=private,
+            )
+            return JSONResponse(data)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+    @app.post("/api/v1/rooms/{room_id}/interrupt")
+    async def api_room_interrupt(
+        request: Request,
+        room_id: str,
+        session_id: str | None = None,
+    ) -> JSONResponse:
+        verify_bridge_auth(request, cfg)
+        private = request.headers.get("x-fleet-incognito") == "1"
+        pool_rooms = room_manager(session_id or "rest", private)
+        try:
+            data = pool_rooms.interrupt_room(
+                room_id,
+                owner_session_id=session_id,
+                private=private,
+            )
+            return JSONResponse(data)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except PermissionError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
     @app.get("/health")
     async def health() -> JSONResponse:
@@ -512,7 +895,11 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
                 "fleet_context_chars": len(_load_fleet_instructions()),
                 "skills_indexed": skills.count(),
                 "active_sse_sessions": sessions.count(),
-                "active_jobs": sum(pool.active_job_count() for pool, _ in pools.values()),
+                "active_jobs": sum(pool.active_job_count() for pool, _, _ in pools.values()),
+                "active_rooms": sum(
+                    sum(1 for r in pool_rooms.list_rooms() if r.get("status") != "ended")
+                    for _, _, pool_rooms in pools.values()
+                ),
                 "mcp_servers": mcp_proxy.health(),
                 "agents": _agent_metadata(),
             }
@@ -585,7 +972,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             return Response(status_code=202)
 
         private = session_incognito[session_id] or (not memory.settings(namespace)[0])
-        scoped_jobs, origins, epoch = manager(session_id, private)
+        scoped_jobs, origins, scoped_rooms, epoch = _get_pool(session_id, private)
         response_payload = await _handle_rpc_request(
             msg_id,
             method,
@@ -600,6 +987,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             origins,
             epoch,
             warm_sessions,
+            rooms=scoped_rooms,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -621,11 +1009,15 @@ async def _handle_rpc_request(
     origins: dict[str, str],
     epoch: int = 0,
     warm_sessions: dict[tuple[str, int], tuple[str, float]] | None = None,
+    rooms: RoomManager | None = None,
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
     if method == "initialize":
         instructions = _load_fleet_instructions()
+        default_skills_prompt = skills.build_default_startup_prompt(max_chars=2600)
+        if default_skills_prompt:
+            instructions += "\n\n" + default_skills_prompt
         if not private and (brief := memory.briefing(namespace)):
             instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
@@ -647,11 +1039,23 @@ async def _handle_rpc_request(
         return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
 
     if method == "tools/list":
-        agent_names = [a["name"] for a in jobs.list_agents() if a.get("available")]
+        agent_names = [
+            a["name"]
+            for a in jobs.list_agents()
+            if a.get("available") and not a.get("gateway_only")
+        ]
+        max_schema_agents = 12
+        if len(agent_names) <= max_schema_agents:
+            joined = ", ".join(f"'{n}'" for n in agent_names)
+        else:
+            shown = ", ".join(f"'{n}'" for n in agent_names[:max_schema_agents])
+            joined = (
+                f"{shown}, ... (+{len(agent_names) - max_schema_agents} more; "
+                "call list_agents to see all)"
+            )
         tools_payload: list[dict[str, Any]] = []
         for t in TOOL_DEFINITIONS:
             if t["name"] == "dispatch_task" and agent_names:
-                joined = ", ".join(f"'{n}'" for n in agent_names)
                 t_copy = json.loads(json.dumps(t))
                 t_copy["description"] = (
                     f"Asynchronously dispatch a task directly to the exact agent requested by the user "
@@ -659,13 +1063,14 @@ async def _handle_rpc_request(
                     f"an automatic fleet update arrives when finished."
                 )
                 t_copy["inputSchema"]["properties"]["agent"]["description"] = (
-                    f"Exact target agent name ({joined}). Match the exact agent and host the user asked for."
+                    f"Exact target agent name or alias ({joined}). "
+                    "Match the exact agent and host the user asked for."
                 )
                 tools_payload.append(t_copy)
             else:
                 tools_payload.append(t)
-        if mcp_proxy.has_enabled_server("ddg-search"):
-            tools_payload.extend(WEB_TOOLS)
+        tools_payload.extend(WEB_TOOLS)
+        tools_payload.extend(REDDIT_TOOLS)
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -701,6 +1106,41 @@ async def _handle_rpc_request(
             result_obj, is_error = await mcp_proxy.web_fetch(
                 url=str(arguments.get("url") or ""),
             )
+        elif tool_name == "reddit_search":
+            raw_limit = arguments.get("limit")
+            try:
+                limit = int(raw_limit) if raw_limit is not None else 5
+            except (TypeError, ValueError):
+                limit = 5
+            result_obj, is_error = await mcp_proxy.reddit_search(
+                query=str(arguments.get("query") or ""),
+                subreddit=str(arguments.get("subreddit")) if arguments.get("subreddit") else None,
+                sort=str(arguments.get("sort") or "relevance"),
+                time_filter=str(arguments.get("time_filter") or "all"),
+                limit=limit,
+            )
+        elif tool_name == "reddit_browse":
+            raw_limit = arguments.get("limit")
+            try:
+                limit = int(raw_limit) if raw_limit is not None else 5
+            except (TypeError, ValueError):
+                limit = 5
+            result_obj, is_error = await mcp_proxy.reddit_browse(
+                subreddit=str(arguments.get("subreddit") or ""),
+                sort=str(arguments.get("sort") or "hot"),
+                time_filter=str(arguments.get("time_filter") or "day"),
+                limit=limit,
+            )
+        elif tool_name == "reddit_fetch_post":
+            raw_climit = arguments.get("comment_limit")
+            try:
+                comment_limit = int(raw_climit) if raw_climit is not None else 5
+            except (TypeError, ValueError):
+                comment_limit = 5
+            result_obj, is_error = await mcp_proxy.reddit_fetch_post(
+                url_or_id=str(arguments.get("url_or_id") or ""),
+                comment_limit=comment_limit,
+            )
         else:
             original = str(arguments.get("prompt", ""))
             effective_agent: str | None = None
@@ -723,7 +1163,15 @@ async def _handle_rpc_request(
                     brief = memory.briefing(namespace)
                 if brief:
                     arguments = {**arguments, "prompt": original + "\n\n" + brief}
-            result_obj, is_error = _execute_tool_call(tool_name, arguments, jobs, skills)
+            result_obj, is_error = _execute_tool_call(
+                tool_name,
+                arguments,
+                jobs,
+                skills,
+                rooms=rooms,
+                session_id=session_id,
+                private=private,
+            )
             if tool_name == "dispatch_task" and not is_error and not private:
                 origins[result_obj["job_id"]] = session_id
                 memory.put(
@@ -787,6 +1235,9 @@ def _execute_tool_call(
     arguments: dict[str, Any],
     jobs: JobManager,
     skills: SkillRegistry,
+    rooms: RoomManager | None = None,
+    session_id: str = "",
+    private: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     try:
         if tool_name == "list_agents":
@@ -848,6 +1299,132 @@ def _execute_tool_call(
             if not job_id:
                 return {"error": "job_id is required"}, True
             return jobs.cancel(job_id), False
+
+        if tool_name == "room_manage":
+            if rooms is None:
+                return {"error": "Room manager is unavailable"}, True
+            action = str(arguments.get("action") or "status").strip().lower()
+            room_id = arguments.get("room_id")
+            rid = str(room_id).strip() if room_id is not None and str(room_id).strip() else None
+            raw_agents = arguments.get("agents")
+            agent_list = (
+                [str(a).strip() for a in raw_agents if str(a).strip()]
+                if isinstance(raw_agents, list)
+                else ([str(raw_agents).strip()] if isinstance(raw_agents, str) and raw_agents.strip() else [])
+            )
+            if action == "create":
+                raw_hops = arguments.get("max_auto_hops")
+                max_hops = int(raw_hops) if raw_hops is not None else None
+                return (
+                    rooms.create_room(
+                        owner_session_id=session_id or "mcp",
+                        private=private,
+                        agents=agent_list,
+                        title=str(arguments.get("title") or ""),
+                        max_auto_hops=max_hops,
+                    ),
+                    False,
+                )
+            if action == "join":
+                if not agent_list:
+                    return {"error": "agents list is required for action='join'"}, True
+                return (
+                    rooms.join_agents(
+                        rid,
+                        agent_list,
+                        owner_session_id=session_id,
+                        private=private,
+                    ),
+                    False,
+                )
+            if action == "leave":
+                if not agent_list:
+                    return {"error": "agents list is required for action='leave'"}, True
+                return (
+                    rooms.leave_agents(
+                        rid,
+                        agent_list,
+                        owner_session_id=session_id,
+                        private=private,
+                    ),
+                    False,
+                )
+            if action == "mute":
+                return (
+                    rooms.set_muted(rid, True, owner_session_id=session_id, private=private),
+                    False,
+                )
+            if action == "unmute":
+                return (
+                    rooms.set_muted(rid, False, owner_session_id=session_id, private=private),
+                    False,
+                )
+            if action == "interrupt":
+                return (
+                    rooms.interrupt_room(rid, owner_session_id=session_id, private=private),
+                    False,
+                )
+            if action == "end":
+                return (
+                    rooms.end_room(rid, owner_session_id=session_id, private=private),
+                    False,
+                )
+            if action == "sync":
+                after_seq = int(arguments.get("after_seq") or 0)
+                return (
+                    rooms.get_turns_since(
+                        rid,
+                        after_seq=after_seq,
+                        owner_session_id=session_id,
+                        private=private,
+                    ),
+                    False,
+                )
+            if action == "list":
+                return (
+                    {"rooms": rooms.list_rooms(owner_session_id=session_id, private=private)},
+                    False,
+                )
+            if action == "status":
+                room = rooms.get_room(rid, owner_session_id=session_id, private=private)
+                return room.to_status_dict(include_recent_turns=8), False
+            return {"error": f"Unknown room_manage action '{action}'."}, True
+
+        if tool_name == "room_send":
+            if rooms is None:
+                return {"error": "Room manager is unavailable"}, True
+            message = str(arguments.get("message") or "").strip()
+            if not message:
+                return {"error": "message is required"}, True
+            room_id = arguments.get("room_id")
+            rid = str(room_id).strip() if room_id is not None and str(room_id).strip() else None
+            raw_addr = arguments.get("addressee")
+            addressee: str | list[str] | None = None
+            if isinstance(raw_addr, list):
+                addressee = [str(x).strip() for x in raw_addr if str(x).strip()]
+            elif isinstance(raw_addr, str) and raw_addr.strip():
+                if "," in raw_addr:
+                    addressee = [x.strip() for x in raw_addr.split(",") if x.strip()]
+                else:
+                    addressee = raw_addr.strip()
+            request_reply = arguments.get("request_reply")
+            req_reply_bool = True if request_reply is None else bool(request_reply)
+            raw_reply_to = arguments.get("reply_to")
+            reply_to = int(raw_reply_to) if raw_reply_to is not None else None
+            speaker = str(arguments.get("speaker") or "user").strip() or "user"
+            return (
+                rooms.post_turn(
+                    rid,
+                    speaker=speaker,
+                    text=message,
+                    addressee=addressee,
+                    reply_to=reply_to,
+                    request_reply=req_reply_bool,
+                    owner_session_id=session_id,
+                    private=private,
+                ),
+                False,
+            )
 
         return {"error": f"Unknown tool: {tool_name}"}, True
     except Exception as exc:

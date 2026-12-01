@@ -14,10 +14,17 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from .web_retrieval import (
+    DirectWebRetriever,
+    RedditRetriever,
+    is_empty_ddg_result,
+    parse_reddit_target,
+)
+
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "voicerr-fleet-bridge", "version": "0.3.1"}
+CLIENT_INFO = {"name": "pax-fleet-bridge", "version": "0.3.1"}
 
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
@@ -465,12 +472,24 @@ def _extract_tool_result(result: Any, *, max_chars: int) -> dict[str, Any]:
 
 
 class McpProxyManager:
-    """Manages configured upstream stdio MCP servers and exposes voice-safe helpers."""
+    """Manages configured upstream stdio MCP servers and exposes voice-safe retrieval helpers."""
 
-    def __init__(self, specs: dict[str, McpServerSpec], base_dir: Path) -> None:
+    def __init__(
+        self,
+        specs: dict[str, McpServerSpec],
+        base_dir: Path,
+        *,
+        web_retriever: DirectWebRetriever | None = None,
+        reddit_retriever: RedditRetriever | None = None,
+    ) -> None:
         self._clients: dict[str, StdioMcpClient] = {
             name: StdioMcpClient(spec, base_dir) for name, spec in specs.items()
         }
+        self._web_retriever = web_retriever or DirectWebRetriever()
+        self._reddit_retriever = reddit_retriever or RedditRetriever(
+            web_retriever=self._web_retriever
+        )
+        self._ddg_fetch_supported: bool = True
 
     @classmethod
     def from_file(cls, config_path: Path | None, base_dir: Path) -> "McpProxyManager":
@@ -492,45 +511,57 @@ class McpProxyManager:
         region: str | None = None,
         safesearch: str | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        client = self._clients.get("ddg-search")
-        if client is None or not client.spec.enabled:
-            return {
-                "error": "Web search is currently disabled on this bridge.",
-                "spoken_hint": "Tell the user on-device web search is not enabled right now.",
-            }, True
-
         q = (query or "").strip()
         if not q:
             return {"error": "query is required for web_search."}, True
 
-        args: dict[str, Any] = {"query": q}
-        if max_results is not None:
-            args["maxResults"] = max(1, min(10, int(max_results)))
-        if region:
-            args["region"] = str(region).strip()
-        if safesearch:
-            args["safeSearch"] = str(safesearch).strip()
+        eff_max = max(1, min(10, int(max_results))) if max_results is not None else 5
+        ddg_error: str | None = None
+        client = self._clients.get("ddg-search")
+
+        if client is not None and client.spec.enabled:
+            args: dict[str, Any] = {"query": q, "maxResults": eff_max}
+            if region:
+                args["region"] = str(region).strip()
+            if safesearch:
+                args["safeSearch"] = str(safesearch).strip()
+            try:
+                res = await client.call_tool("search", args)
+                if not res["is_error"] and not is_empty_ddg_result(res["text"]):
+                    return {
+                        "query": q,
+                        "provider": "ddg-search",
+                        "results": res["text"],
+                    }, False
+                ddg_error = res["text"] or "DuckDuckGo returned no results."
+                logger.info("ddg-search returned empty/throttled response; trying fallback for %r", q)
+            except McpProxyError as exc:
+                ddg_error = str(exc)
+                logger.warning("ddg-search failed (%s); trying fallback for %r", exc, q)
 
         try:
-            res = await client.call_tool("search", args)
-            if res["is_error"] or not res["text"]:
+            fb_text, fb_items = await self._web_retriever.fallback_search(
+                q,
+                max_results=eff_max,
+                normalizer=normalize_voice_text,
+            )
+            if fb_text:
                 return {
                     "query": q,
-                    "error": res["text"] or "DuckDuckGo returned no results.",
-                    "spoken_hint": "Let the user know the web search came back empty or rate-limited and offer to retry or narrow the query.",
-                }, True
-            return {
-                "query": q,
-                "provider": "ddg-search",
-                "results": res["text"],
-            }, False
-        except McpProxyError as exc:
-            logger.warning("web_search failed: %s", exc)
-            return {
-                "query": q,
-                "error": str(exc),
-                "spoken_hint": "Tell the user web search hit a temporary error or timeout and offer to try again.",
-            }, True
+                    "provider": "bing-rss-fallback",
+                    "results": fb_text,
+                    "items": fb_items,
+                }, False
+        except Exception as exc:
+            logger.warning("web_search fallback failed: %s", exc)
+            if not ddg_error:
+                ddg_error = str(exc)
+
+        return {
+            "query": q,
+            "error": ddg_error or "Web search returned no results.",
+            "spoken_hint": "Let the user know the web search came back empty or rate-limited and offer to retry or narrow the query.",
+        }, True
 
     async def web_fetch(
         self,
@@ -538,13 +569,6 @@ class McpProxyManager:
         url: str,
         resolver: Callable[[str, int], list[Any]] | None = None,
     ) -> tuple[dict[str, Any], bool]:
-        client = self._clients.get("ddg-search")
-        if client is None or not client.spec.enabled:
-            return {
-                "error": "Web fetch is currently disabled on this bridge.",
-                "spoken_hint": "Tell the user on-device web fetching is not enabled right now.",
-            }, True
-
         try:
             safe_url = validate_fetch_url(url, resolver=resolver)
         except ValueError as exc:
@@ -554,26 +578,124 @@ class McpProxyManager:
                 "spoken_hint": "Explain briefly that fetching local or private network addresses is not permitted.",
             }, True
 
+        # Reddit-aware routing: avoid JS/bot-blocked HTML scraping on Reddit pages
+        reddit_target = parse_reddit_target(safe_url)
+        if reddit_target is not None:
+            if reddit_target.get("kind") == "post":
+                payload, is_err = await self._reddit_retriever.fetch_post(
+                    url_or_id=reddit_target["post_id"],
+                    validator=lambda u: validate_fetch_url(u, resolver=resolver),
+                    normalizer=normalize_voice_text,
+                )
+                payload["url"] = safe_url
+                return payload, is_err
+            if reddit_target.get("kind") == "subreddit":
+                payload, is_err = await self._reddit_retriever.browse_subreddit(
+                    subreddit=reddit_target["subreddit"],
+                    sort=reddit_target.get("sort", "hot"),
+                    normalizer=normalize_voice_text,
+                )
+                payload["url"] = safe_url
+                if not is_err and "results" in payload:
+                    payload["content"] = payload["results"]
+                return payload, is_err
+
+        ddg_error: str | None = None
+        client = self._clients.get("ddg-search")
+        if client is not None and client.spec.enabled and self._ddg_fetch_supported:
+            try:
+                res = await client.call_tool("fetchcontent", {"url": safe_url})
+                if not res["is_error"] and not is_empty_ddg_result(res["text"]):
+                    return {
+                        "url": safe_url,
+                        "provider": "ddg-search",
+                        "content": res["text"],
+                    }, False
+                ddg_error = res["text"] or "Could not extract readable text from that page."
+                logger.info("ddg-search fetchcontent empty/errored for %s; trying direct HTTP fallback", safe_url)
+            except McpProxyError as exc:
+                ddg_error = str(exc)
+                if "未知工具" in ddg_error or "unknown tool" in ddg_error.lower():
+                    self._ddg_fetch_supported = False
+                logger.warning("ddg-search fetchcontent failed (%s); trying direct HTTP fallback", exc)
+
         try:
-            res = await client.call_tool("fetchcontent", {"url": safe_url})
-            if res["is_error"] or not res["text"]:
+            direct = await self._web_retriever.direct_fetch(
+                safe_url,
+                validator=lambda u: validate_fetch_url(u, resolver=resolver),
+                normalizer=normalize_voice_text,
+            )
+            if direct.get("content"):
                 return {
-                    "url": safe_url,
-                    "error": res["text"] or "Could not extract readable text from that page.",
-                    "spoken_hint": "Let the user know that page could not be fetched or had no readable text.",
-                }, True
+                    "url": direct["url"],
+                    "title": direct.get("title") or "",
+                    "provider": "direct-http-fallback",
+                    "content": direct["content"],
+                }, False
+        except ValueError as exc:
             return {
                 "url": safe_url,
-                "provider": "ddg-search",
-                "content": res["text"],
-            }, False
-        except McpProxyError as exc:
-            logger.warning("web_fetch failed: %s", exc)
-            return {
-                "url": safe_url,
-                "error": str(exc),
-                "spoken_hint": "Tell the user fetching that page timed out or failed.",
+                "error": f"Blocked redirect URL: {exc}",
+                "spoken_hint": "Explain briefly that the page redirected to a private or blocked network address.",
             }, True
+        except Exception as exc:
+            logger.warning("web_fetch direct HTTP fallback failed for %s: %s", safe_url, exc)
+            if not ddg_error:
+                ddg_error = str(exc)
+
+        return {
+            "url": safe_url,
+            "error": ddg_error or "Could not extract readable text from that page.",
+            "spoken_hint": "Let the user know that page could not be fetched or had no readable text.",
+        }, True
+
+    async def reddit_search(
+        self,
+        *,
+        query: str,
+        subreddit: str | None = None,
+        sort: str = "relevance",
+        time_filter: str = "all",
+        limit: int = 5,
+    ) -> tuple[dict[str, Any], bool]:
+        return await self._reddit_retriever.search(
+            query=query,
+            subreddit=subreddit,
+            sort=sort,
+            time_filter=time_filter,
+            limit=limit,
+            normalizer=normalize_voice_text,
+        )
+
+    async def reddit_browse(
+        self,
+        *,
+        subreddit: str,
+        sort: str = "hot",
+        time_filter: str = "day",
+        limit: int = 5,
+    ) -> tuple[dict[str, Any], bool]:
+        return await self._reddit_retriever.browse_subreddit(
+            subreddit=subreddit,
+            sort=sort,
+            time_filter=time_filter,
+            limit=limit,
+            normalizer=normalize_voice_text,
+        )
+
+    async def reddit_fetch_post(
+        self,
+        *,
+        url_or_id: str,
+        comment_limit: int = 5,
+        resolver: Callable[[str, int], list[Any]] | None = None,
+    ) -> tuple[dict[str, Any], bool]:
+        return await self._reddit_retriever.fetch_post(
+            url_or_id=url_or_id,
+            comment_limit=comment_limit,
+            validator=lambda u: validate_fetch_url(u, resolver=resolver),
+            normalizer=normalize_voice_text,
+        )
 
     def health(self) -> dict[str, Any]:
         return {name: client.health_snapshot() for name, client in self._clients.items()}

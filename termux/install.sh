@@ -1,24 +1,36 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Termux-on-Android bootstrap & runit daemon installer for Voicerr.
+# Idempotent Termux-on-Android bootstrap & runit daemon installer for Pax.
 # Usage:
 #   bash termux/install.sh
 # Env overrides:
-#   VOICERR_DIR=~/voicerr
-#   VOICERR_REPO_URL=https://github.com/berryhill/voicerr.git
-#   VOICERR_SKIP_CLIPBOARD=1
+#   PAX_DIR=~/pax          (legacy fallback: VOICERR_DIR)
+#   PAX_REPO_URL=...       (legacy fallback: VOICERR_REPO_URL)
+#   PAX_SKIP_CLIPBOARD=1   (legacy fallback: VOICERR_SKIP_CLIPBOARD)
 
-VOICERR_DIR="${VOICERR_DIR:-$HOME/voicerr}"
-VOICERR_REPO_URL="${VOICERR_REPO_URL:-https://github.com/berryhill/voicerr.git}"
-DATA_DIR="${FLEET_DATA_DIR:-$HOME/.local/share/voicerr}"
+PAX_DIR_EXPLICIT=0
+if [ -n "${PAX_DIR:-}" ] || [ -n "${VOICERR_DIR:-}" ]; then
+  PAX_DIR_EXPLICIT=1
+fi
+PAX_DIR="${PAX_DIR:-${VOICERR_DIR:-$HOME/pax}}"
+PAX_REPO_URL="${PAX_REPO_URL:-${VOICERR_REPO_URL:-https://github.com/berryhill/voicerr.git}}"
+PAX_SKIP_CLIPBOARD="${PAX_SKIP_CLIPBOARD:-${VOICERR_SKIP_CLIPBOARD:-0}}"
+
+if [ -n "${FLEET_DATA_DIR:-}" ]; then
+  DATA_DIR="$FLEET_DATA_DIR"
+elif [ ! -d "$HOME/.local/share/pax" ] && [ -f "$HOME/.local/share/voicerr/memory.sqlite3" ]; then
+  DATA_DIR="$HOME/.local/share/voicerr"
+else
+  DATA_DIR="$HOME/.local/share/pax"
+fi
 
 IS_TERMUX=0
 if [ -n "${TERMUX_VERSION:-}" ] || [ "${PREFIX:-}" = "/data/data/com.termux/files/usr" ]; then
   IS_TERMUX=1
 fi
 
-echo "==> Voicerr Termux Installer"
+echo "==> Pax Termux Installer"
 if [ "$IS_TERMUX" -eq 1 ]; then
   echo "--> Installing Termux packages (pure-Python + prebuilt pydantic-core + Node LTS)..."
   pkg update -y
@@ -27,23 +39,26 @@ else
   echo "--> Non-Termux shell detected; skipping 'pkg install' (assumes python3, node, npm, git are installed)."
 fi
 
-# Clone or update repository
-if [ -d "$VOICERR_DIR/.git" ]; then
-  echo "--> Updating existing repo at $VOICERR_DIR..."
-  git -C "$VOICERR_DIR" pull --ff-only || echo "    (git pull skipped — local changes or offline)"
+# Clone or update repository (preserving existing ~/voicerr or current checkout if present)
+if [ -d "$PAX_DIR/.git" ]; then
+  echo "--> Updating existing repo at $PAX_DIR..."
+  git -C "$PAX_DIR" pull --ff-only || echo "    (git pull skipped — local changes or offline)"
 else
-  # If script is already inside a git checkout, use it when VOICERR_DIR wasn't explicitly set
   SCRIPT_REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-  if [ -d "$SCRIPT_REPO/.git" ] && [ "$VOICERR_DIR" = "$HOME/voicerr" ] && [ ! -e "$VOICERR_DIR" ]; then
-    echo "--> Linking/using current checkout at $SCRIPT_REPO"
-    VOICERR_DIR="$SCRIPT_REPO"
+  if [ "$PAX_DIR_EXPLICIT" -eq 0 ] && [ -d "$SCRIPT_REPO/.git" ]; then
+    echo "--> Using current checkout at $SCRIPT_REPO"
+    PAX_DIR="$SCRIPT_REPO"
+  elif [ "$PAX_DIR_EXPLICIT" -eq 0 ] && [ -d "$HOME/voicerr/.git" ]; then
+    echo "--> Updating existing legacy checkout at $HOME/voicerr..."
+    PAX_DIR="$HOME/voicerr"
+    git -C "$PAX_DIR" pull --ff-only || echo "    (git pull skipped — local changes or offline)"
   else
-    echo "--> Cloning Voicerr into $VOICERR_DIR..."
-    git clone "$VOICERR_REPO_URL" "$VOICERR_DIR"
+    echo "--> Cloning Pax into $PAX_DIR..."
+    git clone "$PAX_REPO_URL" "$PAX_DIR"
   fi
 fi
 
-BRIDGE_DIR="$VOICERR_DIR/bridge"
+BRIDGE_DIR="$PAX_DIR/bridge"
 VENV_DIR="$BRIDGE_DIR/.venv"
 
 echo "--> Creating Python venv with --system-site-packages (reuses Termux prebuilt pydantic_core)..."
@@ -78,7 +93,7 @@ FLEET_BRIDGE_PORT=8765
 FLEET_BEARER_TOKEN=${TOKEN}
 FLEET_DATA_DIR=${DATA_DIR}
 FLEET_MEMORY_CHARS=3200
-FLEET_WORKDIR=${VOICERR_DIR}
+FLEET_WORKDIR=${PAX_DIR}
 FLEET_ENABLE_AGY=0
 HERMES_VOICE_SESSION=voice-router
 HERMES_DOER_SESSION=voice-doer
@@ -102,7 +117,21 @@ fi
 
 # Configure Termux runit service & Termux:Boot script
 if [ "$IS_TERMUX" -eq 1 ] && [ -n "${PREFIX:-}" ]; then
-  SV_DIR="$PREFIX/var/service/voicerr-bridge"
+  # Migrate cleanly off legacy 'voicerr-bridge' service so port 8765 never collides
+  LEGACY_SV_DIR="$PREFIX/var/service/voicerr-bridge"
+  if [ -d "$LEGACY_SV_DIR" ]; then
+    echo "--> Migrating legacy runit service 'voicerr-bridge' -> 'pax-bridge'..."
+    if command -v sv >/dev/null 2>&1; then
+      sv down voicerr-bridge || true
+    fi
+    if command -v sv-disable >/dev/null 2>&1; then
+      sv-disable voicerr-bridge || true
+    fi
+    rm -rf "$LEGACY_SV_DIR"
+  fi
+  rm -f "$HOME/.termux/boot/start-voicerr-bridge.sh"
+
+  SV_DIR="$PREFIX/var/service/pax-bridge"
   LOG_DIR="$SV_DIR/log"
   mkdir -p "$SV_DIR" "$LOG_DIR"
 
@@ -115,7 +144,7 @@ fi
 cd "$BRIDGE_DIR"
 export HOME="$HOME"
 export PATH="$VENV_DIR/bin:\$PATH"
-exec "$VENV_DIR/bin/fleet-bridge"
+exec "$VENV_DIR/bin/pax-bridge"
 EOF
   chmod +x "$SV_DIR/run"
 
@@ -126,39 +155,39 @@ EOF
   chmod +x "$LOG_DIR/run"
 
   if command -v sv-enable >/dev/null 2>&1; then
-    sv-enable voicerr-bridge || true
+    sv-enable pax-bridge || true
   fi
   if command -v sv >/dev/null 2>&1; then
-    sv up voicerr-bridge || true
+    sv up pax-bridge || true
   fi
 
   BOOT_DIR="$HOME/.termux/boot"
   mkdir -p "$BOOT_DIR"
-  cat > "$BOOT_DIR/start-voicerr-bridge.sh" <<'EOF'
+  cat > "$BOOT_DIR/start-pax-bridge.sh" <<'EOF'
 #!/data/data/com.termux/files/usr/bin/sh
 if command -v termux-wake-lock >/dev/null 2>&1; then
   termux-wake-lock || true
 fi
 if [ -x "$PREFIX/bin/sv" ]; then
-  sv up voicerr-bridge || true
+  sv up pax-bridge || true
 fi
 EOF
-  chmod +x "$BOOT_DIR/start-voicerr-bridge.sh"
-  echo "--> Registered runit service 'voicerr-bridge' and Termux:Boot autostart script."
+  chmod +x "$BOOT_DIR/start-pax-bridge.sh"
+  echo "--> Registered runit service 'pax-bridge' and Termux:Boot autostart script."
 fi
 
 # Configure Hermes MCP parity if hermes is installed
-if command -v hermes >/dev/null 2>&1 && [ -x "$VOICERR_DIR/termux/configure-hermes-mcp.sh" ]; then
+if command -v hermes >/dev/null 2>&1 && [ -x "$PAX_DIR/termux/configure-hermes-mcp.sh" ]; then
   echo "--> Detected Hermes CLI; configuring ddg-search MCP server..."
-  bash "$VOICERR_DIR/termux/configure-hermes-mcp.sh" || true
+  bash "$PAX_DIR/termux/configure-hermes-mcp.sh" || true
 fi
 
 # Optional clipboard copy of Bearer token for zero-typo Pixel onboarding
-if [ "${VOICERR_SKIP_CLIPBOARD:-0}" != "1" ] && command -v termux-clipboard-set >/dev/null 2>&1; then
+if [ "${PAX_SKIP_CLIPBOARD:-0}" != "1" ] && command -v termux-clipboard-set >/dev/null 2>&1; then
   TOKEN_VAL="$(grep -E '^FLEET_BEARER_TOKEN=' "$ENV_FILE" | tail -1 | cut -d= -f2- || true)"
   if [ -n "$TOKEN_VAL" ]; then
     if [ -t 0 ]; then
-      printf "Copy Bearer token to Android clipboard for Voicerr Live onboarding? [Y/n] "
+      printf "Copy Bearer token to Android clipboard for Pax onboarding? [Y/n] "
       read -r ans || ans="y"
       case "${ans:-y}" in
         y|Y|yes|YES)
@@ -173,5 +202,5 @@ fi
 echo ""
 echo "==> Done! Next steps:"
 echo "  1. If this is your first time installing termux-services, restart Termux once so runsvdir starts."
-echo "  2. Run: bash $VOICERR_DIR/termux/doctor.sh"
-echo "  3. In Voicerr Live on Android, tap 'Local Termux (On-Device)' (http://127.0.0.1:8765) and paste your Bearer token."
+echo "  2. Run: bash $PAX_DIR/termux/doctor.sh"
+echo "  3. In Pax on Android, tap 'Local Termux (On-Device)' (http://127.0.0.1:8765) and paste your Bearer token."

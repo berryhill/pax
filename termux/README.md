@@ -1,13 +1,13 @@
-# Running Voicerr on Termux (Android Default)
+# Running Pax on Termux (Android Default)
 
-Voicerr runs **Termux-first** directly on your Android device at `http://127.0.0.1:8765`, so on-device web research (`ddg-mcp-search@1.1.0`), portable skills (`manage_skills`), and voice memory keep working even when your laptop is asleep or Tailscale is disconnected.
+Pax runs **Termux-first** directly on your Android device at `http://127.0.0.1:8765`, so on-device web research (`ddg-mcp-search@1.1.0`), portable skills (`manage_skills`), and voice memory keep working even when your laptop is asleep or Tailscale is disconnected.
 
 ## Quick Install (Inside Termux)
 
 ```bash
 pkg install -y git
-git clone https://github.com/berryhill/voicerr.git ~/voicerr
-bash ~/voicerr/termux/install.sh
+git clone https://github.com/berryhill/voicerr.git ~/pax
+bash ~/pax/termux/install.sh
 ```
 
 What `termux/install.sh` does:
@@ -15,12 +15,12 @@ What `termux/install.sh` does:
 2. Creates `bridge/.venv` with `--system-site-packages` so Termux's prebuilt `pydantic_core` is reused.
 3. Pre-installs pure-JS `ddg-mcp-search@1.1.0` locally inside `bridge/node_tools/` for instant voice web search without cold `npx` downloads.
 4. Generates `bridge/.env` (`chmod 600`) bound to `127.0.0.1:8765` with mandatory Bearer token authentication and copies `bridge/fleet_context.termux.md` to `bridge/fleet_context.md`.
-5. Registers a `termux-services` (`runit`) daemon at `$PREFIX/var/service/voicerr-bridge` with `termux-wake-lock` and a `Termux:Boot` autostart script.
+5. Registers a `termux-services` (`runit`) daemon at `$PREFIX/var/service/pax-bridge` with `termux-wake-lock` and a `Termux:Boot` autostart script (automatically stopping and migrating any legacy `voicerr-bridge` service while preserving existing memory data).
 
 After first install of `termux-services`, close and reopen Termux once, then run:
 
 ```bash
-bash ~/voicerr/termux/doctor.sh
+bash ~/pax/termux/doctor.sh
 ```
 
 ## Android Background-Survival Checklist
@@ -29,9 +29,9 @@ To prevent Android Doze or the Phantom Process Killer from stopping the Termux P
 
 1. **Unrestricted Battery Usage:**
    - Android Settings → Apps → **Termux** → App battery usage → **Unrestricted**.
-   - Android Settings → Apps → **Voicerr Live** → App battery usage → **Unrestricted**.
+   - Android Settings → Apps → **Pax** → App battery usage → **Unrestricted**.
 2. **Wake-Lock Enabled:**
-   - The `voicerr-bridge` `runit` service automatically calls `termux-wake-lock` on startup.
+   - The `pax-bridge` `runit` service automatically calls `termux-wake-lock` on startup.
 3. **Android 12+ Phantom Process Killer Mitigation:**
    - Enable **Developer Options** → toggle **Disable child process restrictions** ON, **or** run over USB ADB from a computer:
      ```bash
@@ -39,10 +39,10 @@ To prevent Android Doze or the Phantom Process Killer from stopping the Termux P
      adb shell "/system/bin/device_config put activity_manager max_phantom_processes 2147483647"
      ```
 4. **Manual Service Controls (Termux):**
-   - Start: `sv up voicerr-bridge`
-   - Stop: `sv down voicerr-bridge`
-   - Status: `sv status voicerr-bridge`
-   - Logs: `tail -f ~/.local/share/voicerr/logs/current`
+   - Start: `sv up pax-bridge`
+   - Stop: `sv down pax-bridge`
+   - Status: `sv status pax-bridge`
+   - Logs: `tail -f ~/.local/share/pax/logs/current` *(or `~/.local/share/voicerr/logs/current` on migrated installs)*
 
 ## Optional Remote SSH Fleet (Tailscale)
 

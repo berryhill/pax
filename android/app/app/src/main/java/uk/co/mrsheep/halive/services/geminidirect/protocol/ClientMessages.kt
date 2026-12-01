@@ -51,10 +51,15 @@ data class SessionResumptionConfig(
 )
 
 @Serializable
-class SlidingWindow()
+data class SlidingWindow(
+    @SerialName("target_tokens")
+    val targetTokens: Long? = null
+)
 
 @Serializable
 data class ContextWindowCompressionConfig(
+    @SerialName("trigger_tokens")
+    val triggerTokens: Long? = null,
     @SerialName("sliding_window")
     val slidingWindow: SlidingWindow = SlidingWindow()
 )

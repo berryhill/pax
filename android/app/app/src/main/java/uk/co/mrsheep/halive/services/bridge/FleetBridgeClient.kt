@@ -1,0 +1,583 @@
+package uk.co.mrsheep.halive.services.bridge
+
+import android.content.Context
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonArray
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
+import uk.co.mrsheep.halive.HAGeminiApp
+import uk.co.mrsheep.halive.core.FleetConfig
+import uk.co.mrsheep.halive.core.GeminiConfig
+import uk.co.mrsheep.halive.services.mcp.verifiedFleetRequest
+import java.io.IOException
+import java.util.concurrent.TimeUnit
+
+data class BridgeSkillSummary(
+    val name: String,
+    val description: String = "",
+    val category: String = "",
+    val source: String = "",
+    val tags: List<String> = emptyList()
+)
+
+data class BridgeSkillDetail(
+    val name: String,
+    val description: String = "",
+    val category: String = "",
+    val source: String = "",
+    val tags: List<String> = emptyList(),
+    val content: String = "",
+    val path: String? = null
+)
+
+data class BridgeJob(
+    val jobId: String,
+    val agent: String,
+    val status: String,
+    val elapsedSeconds: Double = 0.0,
+    val taskPreview: String = "",
+    val currentStep: String? = null,
+    val stepsCompleted: Int = 0,
+    val summary: String? = null,
+    val rawOutput: String? = null,
+    val error: String? = null,
+    val skills: List<String> = emptyList()
+)
+
+data class BridgeAgent(
+    val name: String,
+    val kind: String = "",
+    val available: Boolean = true,
+    val busy: Boolean = false,
+    val description: String = "",
+    val aliases: List<String> = emptyList(),
+    val profile: String? = null,
+    val requiresApproval: Boolean = false,
+    val gatewayOnly: Boolean = false
+)
+
+data class BridgeRoom(
+    val roomId: String,
+    val topic: String = "",
+    val status: String = "active",
+    val participants: List<String> = emptyList(),
+    val turnCount: Int = 0,
+    val createdAt: Double = 0.0
+)
+
+data class BridgeRoomTurn(
+    val roomId: String,
+    val seq: Int,
+    val speaker: String,
+    val text: String,
+    val kind: String = "agent",
+    val addressee: String? = null,
+    val replyTo: Int? = null,
+    val ts: Double = 0.0,
+    val latencyMs: Double? = null
+)
+
+data class BridgeMemoryStatus(
+    val enabled: Boolean,
+    val recordCount: Int? = null
+)
+
+data class BridgeMemoryItem(
+    val id: String,
+    val sessionId: String = "",
+    val kind: String = "",
+    val text: String = "",
+    val createdAt: Double = 0.0
+)
+
+data class BridgeHealthResult(
+    val ok: Boolean,
+    val status: String,
+    val latencyMs: Long,
+    val termuxMode: Boolean = false,
+    val authEnabled: Boolean = false,
+    val memoryEnabled: Boolean = false,
+    val skillsIndexed: Int = 0,
+    val activeJobs: Int = 0,
+    val activeRooms: Int = 0,
+    val agentsCount: Int = 0,
+    val error: String? = null
+)
+
+/**
+ * Non-blocking suspend REST client for the Fleet Bridge API.
+ * Uses HAGeminiApp.sharedHttpClient and enforces fail-closed Bearer authentication
+ * and same-origin pinning via [verifiedFleetRequest].
+ */
+class FleetBridgeClient(
+    sharedHttpClient: OkHttpClient,
+    private val baseUrlProvider: () -> String?,
+    private val bearerTokenProvider: () -> String?,
+    private val incognitoProvider: () -> Boolean = { false },
+    private val geminiApiKeyProvider: () -> String? = { null }
+) {
+    private val client: OkHttpClient = sharedHttpClient.newBuilder()
+        .followRedirects(false)
+        .connectTimeout(15, TimeUnit.SECONDS)
+        .readTimeout(30, TimeUnit.SECONDS)
+        .writeTimeout(15, TimeUnit.SECONDS)
+        .build()
+
+    private val json = Json {
+        ignoreUnknownKeys = true
+        isLenient = true
+    }
+
+    private val jsonMediaType = "application/json; charset=utf-8".toMediaType()
+
+    companion object {
+        fun fromContext(context: Context): FleetBridgeClient {
+            val app = context.applicationContext as HAGeminiApp
+            return FleetBridgeClient(
+                sharedHttpClient = app.sharedHttpClient,
+                baseUrlProvider = { FleetConfig.getBaseUrl(app) ?: app.fleetBaseUrl },
+                bearerTokenProvider = { FleetConfig.getBearerToken(app) ?: app.fleetBearerToken },
+                incognitoProvider = { FleetConfig.incognito(app) },
+                geminiApiKeyProvider = { GeminiConfig.getApiKey(app) }
+            )
+        }
+    }
+
+    private fun resolveOrigin(): HttpUrl {
+        val raw = baseUrlProvider()?.trim()?.trimEnd('/')
+            ?: throw IOException("Fleet bridge URL is not configured")
+        if (raw.isEmpty()) throw IOException("Fleet bridge URL is not configured")
+        return raw.toHttpUrl()
+    }
+
+    private fun buildVerifiedRequest(
+        origin: HttpUrl,
+        url: HttpUrl,
+        method: String = "GET",
+        jsonBody: String? = null,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): Request {
+        val builder = Request.Builder().url(url)
+        for ((k, v) in extraHeaders) {
+            if (v.isNotBlank()) builder.header(k, v)
+        }
+        when (method) {
+            "GET" -> builder.get()
+            "DELETE" -> builder.delete()
+            "POST" -> builder.post((jsonBody ?: "{}").toRequestBody(jsonMediaType))
+            "PATCH" -> builder.patch((jsonBody ?: "{}").toRequestBody(jsonMediaType))
+            else -> builder.method(method, jsonBody?.toRequestBody(jsonMediaType))
+        }
+        return verifiedFleetRequest(
+            request = builder.build(),
+            origin = origin,
+            token = bearerTokenProvider(),
+            privateMode = incognitoProvider()
+        )
+    }
+
+    private suspend fun executeJson(
+        pathSegments: List<String>,
+        queryParams: Map<String, String?> = emptyMap(),
+        method: String = "GET",
+        jsonBody: String? = null,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): JsonObject = withContext(Dispatchers.IO) {
+        val origin = resolveOrigin()
+        val urlBuilder = origin.newBuilder()
+        for (segment in pathSegments) {
+            urlBuilder.addPathSegment(segment)
+        }
+        for ((k, v) in queryParams) {
+            if (!v.isNullOrBlank()) {
+                urlBuilder.addQueryParameter(k, v)
+            }
+        }
+        val request = buildVerifiedRequest(
+            origin = origin,
+            url = urlBuilder.build(),
+            method = method,
+            jsonBody = jsonBody,
+            extraHeaders = extraHeaders
+        )
+        client.newCall(request).execute().use { response ->
+            val bodyStr = response.body?.string().orEmpty()
+            if (!response.isSuccessful) {
+                throw IOException("Bridge HTTP ${response.code}: ${bodyStr.take(300)}")
+            }
+            if (bodyStr.isBlank()) {
+                return@use JsonObject(emptyMap())
+            }
+            val parsed = json.parseToJsonElement(bodyStr)
+            if (parsed is JsonObject) parsed else buildJsonObject { put("data", parsed) }
+        }
+    }
+
+    suspend fun testHealth(): Result<BridgeHealthResult> = withContext(Dispatchers.IO) {
+        val start = System.currentTimeMillis()
+        runCatching {
+            val origin = resolveOrigin()
+            val url = origin.newBuilder().addPathSegment("health").build()
+            val rawRequest = Request.Builder().url(url).get().build()
+            val token = bearerTokenProvider()
+            val request = try {
+                verifiedFleetRequest(rawRequest, origin, token, incognitoProvider())
+            } catch (_: IOException) {
+                // /health is unauthenticated; allow health probe even if token not yet set
+                rawRequest
+            }
+            client.newCall(request).execute().use { response ->
+                val latency = System.currentTimeMillis() - start
+                val bodyStr = response.body?.string().orEmpty()
+                if (!response.isSuccessful) {
+                    return@use BridgeHealthResult(
+                        ok = false,
+                        status = "http_${response.code}",
+                        latencyMs = latency,
+                        error = bodyStr.take(200)
+                    )
+                }
+                val obj = if (bodyStr.isNotBlank()) {
+                    json.parseToJsonElement(bodyStr).jsonObject
+                } else {
+                    JsonObject(emptyMap())
+                }
+                val agentsCount = (obj["agents"] as? JsonArray)?.size ?: 0
+                BridgeHealthResult(
+                    ok = obj.str("status") == "ok" || response.isSuccessful,
+                    status = obj.str("status") ?: "ok",
+                    latencyMs = latency,
+                    termuxMode = obj.bool("termux_mode") ?: false,
+                    authEnabled = obj.bool("auth_enabled") ?: false,
+                    memoryEnabled = obj.bool("memory_enabled") ?: false,
+                    skillsIndexed = obj.int("skills_indexed") ?: 0,
+                    activeJobs = obj.int("active_jobs") ?: 0,
+                    activeRooms = obj.int("active_rooms") ?: 0,
+                    agentsCount = agentsCount
+                )
+            }
+        }
+    }
+
+    suspend fun listSkills(
+        query: String? = null,
+        category: String? = null
+    ): Result<List<BridgeSkillSummary>> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "skills"),
+            queryParams = mapOf("q" to query, "category" to category)
+        )
+        val arr = (obj["skills"] as? JsonArray) ?: (obj["items"] as? JsonArray) ?: JsonArray(emptyList())
+        arr.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val name = item.str("name") ?: return@mapNotNull null
+            BridgeSkillSummary(
+                name = name,
+                description = item.str("description").orEmpty(),
+                category = item.str("category").orEmpty(),
+                source = item.str("source").orEmpty(),
+                tags = item.strList("tags")
+            )
+        }
+    }
+
+    suspend fun getSkill(name: String): Result<BridgeSkillDetail> = runCatching {
+        val obj = executeJson(pathSegments = listOf("api", "v1", "skills", name))
+        val target = (obj["skill"] as? JsonObject) ?: obj
+        BridgeSkillDetail(
+            name = target.str("name") ?: name,
+            description = target.str("description").orEmpty(),
+            category = target.str("category").orEmpty(),
+            source = target.str("source").orEmpty(),
+            tags = target.strList("tags"),
+            content = target.str("content") ?: target.str("instructions") ?: target.str("body").orEmpty(),
+            path = target.str("path")
+        )
+    }
+
+    suspend fun listJobs(): Result<List<BridgeJob>> = runCatching {
+        val obj = executeJson(pathSegments = listOf("api", "v1", "jobs"))
+        val arr = (obj["jobs"] as? JsonArray) ?: JsonArray(emptyList())
+        arr.mapNotNull { (it as? JsonObject)?.toBridgeJob() }
+    }
+
+    suspend fun getJob(jobId: String): Result<BridgeJob> = runCatching {
+        val obj = executeJson(pathSegments = listOf("api", "v1", "jobs", jobId))
+        val target = (obj["job"] as? JsonObject) ?: obj
+        target.toBridgeJob() ?: throw IOException("Malformed job payload for $jobId")
+    }
+
+    suspend fun dispatchJob(
+        agent: String,
+        prompt: String,
+        skills: List<String> = emptyList()
+    ): Result<BridgeJob> = runCatching {
+        val payload = buildJsonObject {
+            put("agent", agent)
+            put("prompt", prompt)
+            if (skills.isNotEmpty()) {
+                put("skills", buildJsonArray { skills.forEach { add(kotlinx.serialization.json.JsonPrimitive(it)) } })
+            }
+        }.toString()
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "jobs"),
+            method = "POST",
+            jsonBody = payload
+        )
+        val target = (obj["job"] as? JsonObject) ?: obj
+        target.toBridgeJob() ?: BridgeJob(
+            jobId = target.str("job_id") ?: target.str("id").orEmpty(),
+            agent = agent,
+            status = target.str("status") ?: "running",
+            taskPreview = prompt.take(80),
+            skills = skills
+        )
+    }
+
+    suspend fun cancelJob(jobId: String): Result<Boolean> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "jobs", jobId, "cancel"),
+            method = "POST"
+        )
+        obj.bool("cancelled") ?: (obj.str("status") == "cancelled") || true
+    }
+
+    suspend fun listAgents(): Result<List<BridgeAgent>> = runCatching {
+        val obj = try {
+            executeJson(pathSegments = listOf("api", "v1", "agents"))
+        } catch (e: IOException) {
+            // Fallback to /health agents metadata if /api/v1/agents is not exposed
+            if (e.message?.contains("HTTP 404") == true) {
+                executeJson(pathSegments = listOf("health"))
+            } else {
+                throw e
+            }
+        }
+        val arr = (obj["agents"] as? JsonArray) ?: JsonArray(emptyList())
+        arr.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val name = item.str("name") ?: return@mapNotNull null
+            BridgeAgent(
+                name = name,
+                kind = item.str("kind").orEmpty(),
+                available = item.bool("available") ?: true,
+                busy = item.bool("busy") ?: false,
+                description = item.str("description").orEmpty(),
+                aliases = item.strList("aliases"),
+                profile = item.str("profile"),
+                requiresApproval = item.bool("requires_approval") ?: false,
+                gatewayOnly = item.bool("gateway_only") ?: false
+            )
+        }
+    }
+
+    suspend fun listRooms(sessionId: String? = null): Result<List<BridgeRoom>> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "rooms"),
+            queryParams = mapOf("session_id" to sessionId)
+        )
+        val arr = (obj["rooms"] as? JsonArray) ?: JsonArray(emptyList())
+        arr.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val roomId = item.str("room_id") ?: item.str("id") ?: return@mapNotNull null
+            val participantsArr = item["participants"] as? JsonArray
+            val participants = participantsArr?.mapNotNull { p ->
+                when (p) {
+                    is JsonObject -> p.str("name")
+                    else -> p.jsonPrimitive.contentOrNull
+                }
+            } ?: emptyList()
+            BridgeRoom(
+                roomId = roomId,
+                topic = item.str("topic") ?: item.str("title").orEmpty(),
+                status = item.str("status") ?: "active",
+                participants = participants,
+                turnCount = item.int("turn_count") ?: item.int("turns_count") ?: 0,
+                createdAt = item.dbl("created_at") ?: 0.0
+            )
+        }
+    }
+
+    suspend fun getRoomTurns(
+        roomId: String,
+        afterSeq: Int = 0,
+        sessionId: String? = null
+    ): Result<List<BridgeRoomTurn>> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "rooms", roomId, "turns"),
+            queryParams = mapOf(
+                "after_seq" to afterSeq.coerceAtLeast(0).toString(),
+                "session_id" to sessionId
+            )
+        )
+        val arr = (obj["turns"] as? JsonArray) ?: JsonArray(emptyList())
+        arr.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            BridgeRoomTurn(
+                roomId = item.str("room_id") ?: roomId,
+                seq = item.int("seq") ?: 0,
+                speaker = item.str("speaker").orEmpty(),
+                text = item.str("text").orEmpty(),
+                kind = item.str("kind") ?: "agent",
+                addressee = item.str("addressee"),
+                replyTo = item.int("reply_to"),
+                ts = item.dbl("ts") ?: 0.0,
+                latencyMs = item.dbl("latency_ms")
+            )
+        }
+    }
+
+    suspend fun interruptRoom(roomId: String, sessionId: String? = null): Result<Boolean> = runCatching {
+        executeJson(
+            pathSegments = listOf("api", "v1", "rooms", roomId, "interrupt"),
+            queryParams = mapOf("session_id" to sessionId),
+            method = "POST"
+        )
+        true
+    }
+
+    suspend fun getMemorySettings(): Result<BridgeMemoryStatus> = runCatching {
+        val obj = executeJson(pathSegments = listOf("api", "v1", "memory", "settings"))
+        BridgeMemoryStatus(
+            enabled = obj.bool("memory_enabled") ?: false,
+            recordCount = obj.int("record_count")
+        )
+    }
+
+    suspend fun setMemoryEnabled(enabled: Boolean): Result<BridgeMemoryStatus> = runCatching {
+        val payload = buildJsonObject { put("memory_enabled", enabled) }.toString()
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "memory", "settings"),
+            method = "PATCH",
+            jsonBody = payload
+        )
+        BridgeMemoryStatus(
+            enabled = obj.bool("memory_enabled") ?: enabled,
+            recordCount = obj.int("record_count")
+        )
+    }
+
+    suspend fun listMemoryItems(
+        query: String = "",
+        limit: Int = 50
+    ): Result<List<BridgeMemoryItem>> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "memory"),
+            queryParams = mapOf("q" to query.takeIf { it.isNotBlank() })
+        )
+        val arr = (obj["records"] as? JsonArray) ?: (obj["items"] as? JsonArray) ?: JsonArray(emptyList())
+        val bounded = arr.take(limit.coerceIn(1, 500))
+        bounded.mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val id = item.str("id") ?: return@mapNotNull null
+            BridgeMemoryItem(
+                id = id,
+                sessionId = item.str("session_id").orEmpty(),
+                kind = item.str("kind") ?: item.str("type").orEmpty(),
+                text = item.str("text") ?: item.str("content").orEmpty(),
+                createdAt = item.dbl("created_at") ?: item.dbl("ts") ?: 0.0
+            )
+        }
+    }
+
+    suspend fun forgetMemoryItem(id: String): Result<Boolean> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "memory"),
+            queryParams = mapOf("id" to id),
+            method = "DELETE"
+        )
+        obj.bool("forgotten") ?: true
+    }
+
+    suspend fun fetchVoicePreviewBytes(
+        voiceName: String,
+        text: String? = null,
+        refresh: Boolean = false
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
+        runCatching {
+            val origin = resolveOrigin()
+            val urlBuilder = origin.newBuilder()
+                .addPathSegment("api")
+                .addPathSegment("v1")
+                .addPathSegment("voices")
+                .addPathSegment(voiceName)
+                .addPathSegment("preview")
+            if (!text.isNullOrBlank()) {
+                urlBuilder.addQueryParameter("text", text)
+            }
+            if (refresh) {
+                urlBuilder.addQueryParameter("refresh", "true")
+            }
+            val extraHeaders = buildMap {
+                geminiApiKeyProvider()?.takeIf { it.isNotBlank() }?.let {
+                    put("X-Gemini-Api-Key", it)
+                }
+            }
+            val request = buildVerifiedRequest(
+                origin = origin,
+                url = urlBuilder.build(),
+                method = "GET",
+                extraHeaders = extraHeaders
+            )
+            client.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) {
+                    val err = response.body?.string().orEmpty().take(200)
+                    throw IOException("Voice preview HTTP ${response.code}: $err")
+                }
+                response.body?.bytes() ?: throw IOException("Empty voice preview body")
+            }
+        }
+    }
+
+    // ---- JSON parsing helpers ----
+
+    private fun JsonObject.toBridgeJob(): BridgeJob? {
+        val jobId = str("job_id") ?: str("id") ?: return null
+        return BridgeJob(
+            jobId = jobId,
+            agent = str("agent").orEmpty(),
+            status = str("status") ?: "unknown",
+            elapsedSeconds = dbl("elapsed_seconds") ?: 0.0,
+            taskPreview = str("task_preview") ?: str("prompt")?.take(80).orEmpty(),
+            currentStep = str("current_step"),
+            stepsCompleted = int("steps_completed") ?: int("step_count") ?: 0,
+            summary = str("summary") ?: str("spoken_summary"),
+            rawOutput = str("raw_output"),
+            error = str("error"),
+            skills = strList("skills")
+        )
+    }
+
+    private fun JsonObject.str(key: String): String? =
+        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.contentOrNull
+
+    private fun JsonObject.bool(key: String): Boolean? =
+        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.booleanOrNull
+
+    private fun JsonObject.int(key: String): Int? =
+        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.intOrNull
+
+    private fun JsonObject.dbl(key: String): Double? =
+        (this[key] as? kotlinx.serialization.json.JsonPrimitive)?.doubleOrNull
+
+    private fun JsonObject.strList(key: String): List<String> =
+        (this[key] as? JsonArray)?.mapNotNull { it.jsonPrimitive.contentOrNull } ?: emptyList()
+}

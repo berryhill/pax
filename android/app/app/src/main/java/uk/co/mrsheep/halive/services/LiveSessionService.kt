@@ -24,14 +24,21 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.buildJsonArray
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.intOrNull
 import kotlinx.serialization.json.jsonPrimitive
+import kotlinx.serialization.json.put
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.AppLogger
 import uk.co.mrsheep.halive.services.CameraEntity
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
+import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.TranscriptItem
@@ -49,6 +56,8 @@ import uk.co.mrsheep.halive.services.mcp.ToolCallResult
 import uk.co.mrsheep.halive.services.mcp.ToolContent
 import uk.co.mrsheep.halive.services.mcp.VoiceContextTurn
 import uk.co.mrsheep.halive.services.mcp.postFleetContextTurns
+import uk.co.mrsheep.halive.services.transcript.GeminiEmbeddingClient
+import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
 import uk.co.mrsheep.halive.ui.MainActivity
 import uk.co.mrsheep.halive.ui.UiState
 
@@ -82,6 +91,13 @@ class LiveSessionService : Service(), AppLogger {
     private var currentProfile: Profile? = null
     private var allowedModelCameras: Set<String> = emptySet()
     private var sessionWakeLock: PowerManager.WakeLock? = null
+    private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
+        PhoneTranscriptStore(applicationContext)
+    }
+    private val embeddingClient: GeminiEmbeddingClient by lazy {
+        val app = application as HAGeminiApp
+        GeminiEmbeddingClient(app.sharedHttpClient)
+    }
 
     // Buffered spoken turn state for syncing finalized turns to /api/v1/context/turns
     private val turnBufferLock = Any()
@@ -177,8 +193,8 @@ class LiveSessionService : Service(), AppLogger {
         )
 
         // Use full profile name - Android automatically extracts initials for the letter bubble
-        val displayName = profile?.name ?: "Voice Assistant"
-        val notificationTitle = if (profile != null) "${profile.name} Active" else "Voice Assistant Active"
+        val displayName = profile?.name ?: "Pax"
+        val notificationTitle = if (profile != null) "${profile.name} Active" else "Pax Active"
 
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             // API 31+: Use CallStyle notification - Android extracts initials automatically
@@ -224,10 +240,10 @@ class LiveSessionService : Service(), AppLogger {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val channel = NotificationChannel(
                 CHANNEL_ID,
-                "Voice Assistant Session",
+                "Pax Voice Session",
                 NotificationManager.IMPORTANCE_LOW
             ).apply {
-                description = "Ongoing voice assistant conversation"
+                description = "Ongoing Pax voice conversation"
                 setShowBadge(false)
             }
 
@@ -242,7 +258,7 @@ class LiveSessionService : Service(), AppLogger {
                 val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager ?: return
                 sessionWakeLock = pm.newWakeLock(
                     PowerManager.PARTIAL_WAKE_LOCK,
-                    "VoicerrLive::VoiceSession"
+                    "Pax::VoiceSession"
                 ).apply {
                     setReferenceCounted(false)
                 }
@@ -330,8 +346,53 @@ class LiveSessionService : Service(), AppLogger {
                                         success = true,
                                         result = summary
                                     )
+                                    savePhoneTurnAsync(
+                                        turnId = java.util.UUID.randomUUID().toString(),
+                                        sessionId = activeFleetSessionId,
+                                        speaker = "fleet_update",
+                                        text = summary,
+                                        createdAtMs = System.currentTimeMillis()
+                                    )
                                 } catch (e: Exception) {
                                     Log.e(TAG, "Failed to forward fleet update: ${e.message}", e)
+                                }
+                            }
+                        }
+                    },
+                    onRoomTurn = { turn ->
+                        serviceScope.launch {
+                            if (_isSessionActive.value) {
+                                val timestamp = java.text.SimpleDateFormat("HH:mm:ss", java.util.Locale.US)
+                                    .format(java.util.Date())
+                                val targetInfo = turn.addressee?.let { " -> $it" } ?: ""
+                                Log.i(TAG, "Queueing room turn ${turn.roomId} #${turn.seq} (${turn.speaker}$targetInfo) for Gemini Live")
+                                try {
+                                    conversationService?.sendFleetUpdate(turn.spokenPrompt)
+                                    addLogEntry(
+                                        LogEntry(
+                                            timestamp = timestamp,
+                                            toolName = "Room: ${turn.speaker}$targetInfo",
+                                            parameters = "${turn.roomId} #${turn.seq}",
+                                            success = true,
+                                            result = turn.text
+                                        )
+                                    )
+                                    addToolCallToTranscript(
+                                        toolName = "Room: ${turn.speaker}$targetInfo",
+                                        targetName = turn.addressee,
+                                        parameters = "Group room turn #${turn.seq}",
+                                        success = true,
+                                        result = turn.text
+                                    )
+                                    savePhoneTurnAsync(
+                                        turnId = "${turn.roomId}-${turn.seq}",
+                                        sessionId = activeFleetSessionId,
+                                        speaker = "room:${turn.speaker}",
+                                        text = turn.text,
+                                        createdAtMs = System.currentTimeMillis()
+                                    )
+                                } catch (e: Exception) {
+                                    Log.e(TAG, "Failed to forward room turn: ${e.message}", e)
                                 }
                             }
                         }
@@ -340,6 +401,15 @@ class LiveSessionService : Service(), AppLogger {
                 mcp.connect()
                 mcpClient = mcp
                 activeFleetSessionId = mcp.currentSessionId
+
+                val recentPhoneBriefing = if (!incognitoMode) {
+                    withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.recordSessionStart(activeFleetSessionId, profile.name)
+                        phoneTranscriptStore.buildRecentBriefing(excludeSessionId = activeFleetSessionId)
+                    }
+                } else {
+                    ""
+                }
 
                 val localTools = getLocalTools()
 
@@ -371,7 +441,8 @@ class LiveSessionService : Service(), AppLogger {
                     logger = this@LiveSessionService,
                     localTools = localTools.keys,
                     onAudioLevel = { level -> _audioLevel.value = level },
-                    fleetInstructions = mcp.serverInstructions
+                    fleetInstructions = mcp.serverInstructions,
+                    recentPhoneContext = recentPhoneBriefing
                 )
 
                 val haCameras = sessionPreparer.prepareAndInitialize(profile, conversationService!!)
@@ -655,13 +726,52 @@ class LiveSessionService : Service(), AppLogger {
         return VoiceContextTurn(id = id, role = role, text = text, ts = ts)
     }
 
+    private fun savePhoneTurnAsync(
+        turnId: String,
+        sessionId: String,
+        speaker: String,
+        text: String,
+        createdAtMs: Long
+    ) {
+        val incognito = activeFleetIncognito || FleetConfig.incognito(this)
+        if (incognito || text.isBlank()) return
+        val profileName = currentProfile?.name ?: ""
+        contextSyncScope.launch {
+            // 1. Store immediately on-device with offline 256-dim trigram/token vector (<1ms)
+            phoneTranscriptStore.appendTurn(
+                id = turnId,
+                sessionId = sessionId,
+                speaker = speaker,
+                text = text,
+                createdAtMs = createdAtMs,
+                profileName = profileName
+            )
+            // 2. Best-effort async 256-dim Gemini neural semantic embedding upgrade
+            val apiKey = GeminiConfig.getApiKey(this@LiveSessionService)
+            val semanticVec = embeddingClient.embed(text, apiKey)
+            if (semanticVec != null) {
+                phoneTranscriptStore.updateSemanticEmbedding(turnId, semanticVec)
+            }
+        }
+    }
+
     private fun dispatchContextTurnAsync(turn: VoiceContextTurn) {
-        val app = application as? HAGeminiApp ?: return
-        val fleetUrl = app.fleetBaseUrl ?: return
         val incognito = activeFleetIncognito || FleetConfig.incognito(this)
         if (incognito) return
-        val token = app.fleetBearerToken
         val sessionId = activeFleetSessionId
+
+        // Always persist locally on the phone first (works even offline or across bridges)
+        savePhoneTurnAsync(
+            turnId = turn.id,
+            sessionId = sessionId,
+            speaker = turn.role,
+            text = turn.text,
+            createdAtMs = (turn.ts * 1000.0).toLong()
+        )
+
+        val app = application as? HAGeminiApp ?: return
+        val fleetUrl = app.fleetBaseUrl ?: return
+        val token = app.fleetBearerToken
         contextSyncScope.launch {
             postFleetContextTurns(
                 sharedHttpClient = app.sharedHttpClient,
@@ -820,10 +930,179 @@ class LiveSessionService : Service(), AppLogger {
     }
 
     /**
-     * Returns the local tools map (EndConversation only; HA camera tools removed).
+     * Returns on-device local tools (EndConversation + phone transcript storage & vector recall).
      */
     private fun getLocalTools(): Map<String, LocalTool> {
+        fun formatTime(ms: Long): String =
+            java.text.SimpleDateFormat("yyyy-MM-dd HH:mm", java.util.Locale.US).format(java.util.Date(ms))
         return mapOf(
+            "search_phone_transcripts" to LocalTool(
+                definition = McpTool(
+                    name = "search_phone_transcripts",
+                    description = "Search past voice conversation transcripts stored directly on this phone using hybrid semantic + trigram vector search. Use whenever the user asks about a prior conversation, decision, topic, or says 'where were we?'.",
+                    inputSchema = McpInputSchema(
+                        type = "object",
+                        properties = mapOf(
+                            "query" to McpProperty(
+                                type = "string",
+                                description = "Topic, phrase, entity, or question to recall from phone conversation history"
+                            ),
+                            "limit" to McpProperty(
+                                type = "integer",
+                                description = "Maximum matching excerpts to return (default 6, max 15)"
+                            ),
+                            "session_id" to McpProperty(
+                                type = "string",
+                                description = "Optional session_id to restrict search to one conversation"
+                            )
+                        ),
+                        required = listOf("query")
+                    )
+                ),
+                execute = { _, arguments ->
+                    val query = arguments["query"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 6).coerceIn(1, 15)
+                    val sessionFilter = arguments["session_id"]?.jsonPrimitive?.contentOrNull?.trim()
+                    if (query.isEmpty()) {
+                        ToolCallResult(
+                            isError = true,
+                            content = listOf(ToolContent(type = "text", text = """{"error":"query is required"}"""))
+                        )
+                    } else {
+                        val apiKey = GeminiConfig.getApiKey(this@LiveSessionService)
+                        val querySemVec = embeddingClient.embed(query, apiKey)
+                        val hits = withContext(Dispatchers.IO) {
+                            phoneTranscriptStore.searchTranscripts(
+                                query = query,
+                                querySemanticVec = querySemVec,
+                                limit = limit,
+                                sessionId = sessionFilter
+                            )
+                        }
+                        val (totalSessions, totalTurns) = withContext(Dispatchers.IO) {
+                            phoneTranscriptStore.getCounts()
+                        }
+                        val payload = buildJsonObject {
+                            put("query", query)
+                            put("semantic_vector_used", querySemVec != null)
+                            put("stored_sessions", totalSessions)
+                            put("stored_turns", totalTurns)
+                            put("match_count", hits.size)
+                            put("matches", buildJsonArray {
+                                for (hit in hits) {
+                                    add(buildJsonObject {
+                                        put("session_id", hit.turn.sessionId)
+                                        put("time", formatTime(hit.turn.createdAtMs))
+                                        put("speaker", hit.turn.speaker)
+                                        put("text", hit.turn.text)
+                                        put("score", ((hit.score * 1000).toInt() / 1000.0))
+                                        hit.contextBefore?.let {
+                                            put("context_before", "${it.speaker}: ${it.text.take(220)}")
+                                        }
+                                        hit.contextAfter?.let {
+                                            put("context_after", "${it.speaker}: ${it.text.take(220)}")
+                                        }
+                                    })
+                                }
+                            })
+                        }.toString()
+                        ToolCallResult(
+                            isError = false,
+                            content = listOf(ToolContent(type = "text", text = payload))
+                        )
+                    }
+                }
+            ),
+            "list_phone_conversations" to LocalTool(
+                definition = McpTool(
+                    name = "list_phone_conversations",
+                    description = "List recent voice conversations stored directly on this phone (with timestamps, turn counts, and opening topic previews).",
+                    inputSchema = McpInputSchema(
+                        type = "object",
+                        properties = mapOf(
+                            "limit" to McpProperty(
+                                type = "integer",
+                                description = "How many recent conversations to list (default 8, max 25)"
+                            )
+                        )
+                    )
+                ),
+                execute = { _, arguments ->
+                    val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 8).coerceIn(1, 25)
+                    val sessions = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.listSessions(limit)
+                    }
+                    val payload = buildJsonObject {
+                        put("count", sessions.size)
+                        put("conversations", buildJsonArray {
+                            for (s in sessions) {
+                                add(buildJsonObject {
+                                    put("session_id", s.sessionId)
+                                    put("is_current", s.sessionId == activeFleetSessionId)
+                                    put("profile", s.profileName)
+                                    put("started", formatTime(s.startedAtMs))
+                                    put("updated", formatTime(s.updatedAtMs))
+                                    put("turn_count", s.turnCount)
+                                    put("preview", s.preview)
+                                })
+                            }
+                        })
+                    }.toString()
+                    ToolCallResult(
+                        isError = false,
+                        content = listOf(ToolContent(type = "text", text = payload))
+                    )
+                }
+            ),
+            "get_phone_transcript" to LocalTool(
+                definition = McpTool(
+                    name = "get_phone_transcript",
+                    description = "Read the full turn-by-turn transcript of a saved conversation stored on this phone. Pass a session_id from list_phone_conversations or search_phone_transcripts, or pass 'previous' / 'latest'.",
+                    inputSchema = McpInputSchema(
+                        type = "object",
+                        properties = mapOf(
+                            "session_id" to McpProperty(
+                                type = "string",
+                                description = "Exact session_id, or 'previous' for the prior call, or 'latest'"
+                            ),
+                            "limit" to McpProperty(
+                                type = "integer",
+                                description = "Maximum turns to return (default 40, max 120)"
+                            )
+                        ),
+                        required = listOf("session_id")
+                    )
+                ),
+                execute = { _, arguments ->
+                    val requestedId = arguments["session_id"]?.jsonPrimitive?.contentOrNull?.trim().orEmpty()
+                    val limit = (arguments["limit"]?.jsonPrimitive?.intOrNull ?: 40).coerceIn(1, 120)
+                    val (resolvedId, turns) = withContext(Dispatchers.IO) {
+                        phoneTranscriptStore.getSessionTranscript(
+                            sessionId = requestedId.ifEmpty { "previous" },
+                            limit = limit,
+                            activeSessionId = activeFleetSessionId
+                        )
+                    }
+                    val payload = buildJsonObject {
+                        put("found", resolvedId != null && turns.isNotEmpty())
+                        if (resolvedId != null) put("session_id", resolvedId)
+                        put("turn_count", turns.size)
+                        put("turns", buildJsonArray {
+                            for (t in turns) {
+                                add(buildJsonObject {
+                                    put("time", formatTime(t.createdAtMs))
+                                    put("speaker", t.speaker)
+                                    put("text", t.text)
+                                })
+                            }
+                        })
+                    }.toString()
+                    ToolCallResult(
+                        isError = false,
+                        content = listOf(ToolContent(type = "text", text = payload))
+                    )
+                }
+            ),
             "EndConversation" to LocalTool(
                 definition = McpTool(
                     name = "EndConversation",

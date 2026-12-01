@@ -26,7 +26,12 @@ data class ExportableProfile(
     val autoStartChat: Boolean,
     val interruptable: Boolean,
     val enableAffectiveDialog: Boolean = false,
-    val enableProactivity: Boolean = false
+    val enableProactivity: Boolean = false,
+    val allowedModelCameras: Set<String> = emptySet(),
+    val thinkingLevel: String = SystemPromptConfig.DEFAULT_THINKING_LEVEL,
+    val pinnedSkills: Set<String> = emptySet(),
+    val disabledSkills: Set<String> = emptySet(),
+    val skillActivationMode: SkillActivationMode = SkillActivationMode.DEFAULT
 )
 
 /**
@@ -36,7 +41,7 @@ data class ExportableProfile(
 data class ProfileExport(
     val schemaVersion: Int = 1,
     val exportedAt: Long,
-    val exportSource: String = "HA Live Android",
+    val exportSource: String = "Pax Android",
     val profiles: List<ExportableProfile>
 )
 
@@ -132,9 +137,16 @@ object ProfileExportImport {
                     lastUsedAt = System.currentTimeMillis(),
                     toolFilterMode = exportable.toolFilterMode,
                     selectedToolNames = exportable.selectedToolNames,
+                    allowedModelCameras = exportable.allowedModelCameras,
                     enableTranscription = exportable.enableTranscription,
                     autoStartChat = exportable.autoStartChat,
-                    interruptable = exportable.interruptable
+                    interruptable = exportable.interruptable,
+                    enableAffectiveDialog = exportable.enableAffectiveDialog,
+                    enableProactivity = exportable.enableProactivity,
+                    thinkingLevel = exportable.thinkingLevel,
+                    pinnedSkills = exportable.pinnedSkills,
+                    disabledSkills = exportable.disabledSkills,
+                    skillActivationMode = exportable.skillActivationMode
                 )
 
                 importedProfiles.add(importedProfile)
@@ -171,7 +183,14 @@ object ProfileExportImport {
             selectedToolNames = profile.selectedToolNames,
             enableTranscription = profile.enableTranscription,
             autoStartChat = profile.autoStartChat,
-            interruptable = profile.interruptable
+            interruptable = profile.interruptable,
+            enableAffectiveDialog = profile.enableAffectiveDialog,
+            enableProactivity = profile.enableProactivity,
+            allowedModelCameras = profile.allowedModelCameras,
+            thinkingLevel = profile.thinkingLevel,
+            pinnedSkills = profile.pinnedSkills,
+            disabledSkills = profile.disabledSkills,
+            skillActivationMode = profile.skillActivationMode
         )
     }
 

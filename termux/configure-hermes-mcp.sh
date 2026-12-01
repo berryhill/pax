@@ -3,8 +3,8 @@ set -euo pipefail
 
 # Register ddg-search (ddg-mcp-search@1.1.0) in Hermes CLI when installed, and verify via `hermes mcp test`.
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-VOICERR_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
-LOCAL_DDG="$VOICERR_DIR/bridge/node_tools/node_modules/ddg-mcp-search/dist/index.js"
+PAX_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+LOCAL_DDG="$PAX_DIR/bridge/node_tools/node_modules/ddg-mcp-search/dist/index.js"
 
 if ! command -v hermes >/dev/null 2>&1; then
   echo "Hermes CLI not found on PATH; skipping Hermes MCP registration."

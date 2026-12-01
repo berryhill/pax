@@ -1,63 +1,67 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <!-- Warm Aqua & Soft Amber - Modern Tech Assistant Theme -->
+    <!-- Pax v3 Foldy Design Tokens (Light Mode + Legacy Compatibility) -->
+    <color name="pax_bg">#F8FAFC</color>
+    <color name="pax_surface">#FFFFFF</color>
+    <color name="pax_surface_elevated">#F1F5F9</color>
+    <color name="pax_border">#E2E8F0</color>
+    <color name="pax_text_primary">#0F172A</color>
+    <color name="pax_text_secondary">#475569</color>
+    <color name="pax_text_muted">#64748B</color>
+    <color name="pax_accent">#0D9488</color>
+    <color name="pax_accent_soft">#CCFBF1</color>
+    <color name="pax_executing">#D97706</color>
+    <color name="pax_thought_accent">#7C3AED</color>
+    <color name="pax_thought_bg">#F5F3FF</color>
+    <color name="pax_live_green">#10B981</color>
+    <color name="pax_danger">#DC2626</color>
+    <color name="pax_danger_soft">#FEE2E2</color>
 
-    <!-- Light Mode Primary (Warm Teal/Aqua) -->
-    <color name="teal_primary">#00BCD4</color>          <!-- Bright cyan-teal - warm & inviting -->
-    <color name="teal_primary_dark">#0097A7</color>     <!-- Deeper cyan-teal -->
-    <color name="teal_primary_light">#4DD0E1</color>    <!-- Lighter aqua - hover states -->
+    <!-- Warm Aqua & Soft Amber - Legacy Compatibility -->
+    <color name="teal_primary">#0D9488</color>
+    <color name="teal_primary_dark">#0F766E</color>
+    <color name="teal_primary_light">#2DD4BF</color>
+    <color name="teal_primary_night">#2DD4BF</color>
+    <color name="teal_primary_dark_night">#14B8A6</color>
 
-    <!-- Dark Mode Primary (Glowing Aqua) -->
-    <color name="teal_primary_night">#4DD0E1</color>    <!-- Vibrant glowing aqua -->
-    <color name="teal_primary_dark_night">#26C6DA</color> <!-- Medium bright aqua -->
+    <color name="cyan_secondary">#0891B2</color>
+    <color name="cyan_secondary_dark">#0E7490</color>
+    <color name="cyan_secondary_night">#67E8F9</color>
 
-    <!-- Secondary (Warm Teal - deeper complement) -->
-    <color name="cyan_secondary">#26A69A</color>        <!-- Warm teal - light mode -->
-    <color name="cyan_secondary_dark">#00897B</color>   <!-- Deeper warm teal -->
-    <color name="cyan_secondary_night">#80CBC4</color>  <!-- Soft warm teal glow - dark mode -->
+    <color name="orange_accent">#F59E0B</color>
+    <color name="orange_accent_dark">#D97706</color>
+    <color name="orange_accent_night">#FBBF24</color>
 
-    <!-- Accent (Soft Amber - warm & inviting without aggression) -->
-    <color name="orange_accent">#FFA726</color>         <!-- Soft amber - honey in sunlight -->
-    <color name="orange_accent_dark">#FB8C00</color>    <!-- Rich amber -->
-    <color name="orange_accent_night">#FFB74D</color>   <!-- Warm golden glow - dark mode -->
+    <color name="background_light">#F8FAFC</color>
+    <color name="surface_light">#FFFFFF</color>
+    <color name="background_dark">#0B0F17</color>
+    <color name="surface_dark">#131A26</color>
+    <color name="surface_variant_light">#E2E8F0</color>
+    <color name="surface_variant_dark">#1E293B</color>
 
-    <!-- Backgrounds & Surfaces (aqua-tinted for harmony) -->
-    <color name="background_light">#FFFBF7</color>      <!-- Soft warm white -->
-    <color name="surface_light">#FFFFFF</color>         <!-- Pure white -->
-    <color name="background_dark">#121212</color>       <!-- True dark -->
-    <color name="surface_dark">#1E1E1E</color>          <!-- Elevated surface -->
-    <color name="surface_variant_light">#E0F7FA</color> <!-- Subtle aqua tint - cohesive -->
-    <color name="surface_variant_dark">#2C2C2C</color>  <!-- Dark grey container -->
+    <color name="text_primary_light">#0F172A</color>
+    <color name="text_secondary_light">#475569</color>
+    <color name="text_primary_dark">#F8FAFC</color>
+    <color name="text_secondary_dark">#94A3B8</color>
 
-    <!-- Text Colors -->
-    <color name="text_primary_light">#212121</color>    <!-- Dark grey text -->
-    <color name="text_secondary_light">#757575</color>  <!-- Medium grey text -->
-    <color name="text_primary_dark">#FFFFFF</color>     <!-- White text -->
-    <color name="text_secondary_dark">#B0B0B0</color>   <!-- Light grey text -->
+    <color name="divider_light">#E2E8F0</color>
+    <color name="divider_dark">#263348</color>
+    <color name="overlay_background">#80000000</color>
+    <color name="overlay_message_bg">#DD000000</color>
 
-    <!-- Dividers & Overlays -->
-    <color name="divider_light">#E0E0E0</color>         <!-- Light grey divider -->
-    <color name="divider_dark">#3A3A3A</color>          <!-- Dark grey divider -->
-    <color name="overlay_background">#80000000</color>  <!-- Semi-transparent black -->
-    <color name="overlay_message_bg">#DD000000</color>  <!-- Nearly opaque black -->
+    <color name="error_container">#FEE2E2</color>
+    <color name="error">#DC2626</color>
+    <color name="error_dark">#F87171</color>
 
-    <!-- Error colors -->
-    <color name="error_container">#FFEBEE</color>
-    <color name="error">#C62828</color>
-    <color name="error_dark">#EF5350</color>            <!-- Lighter error for dark mode -->
-
-    <!-- Base colors -->
     <color name="black">#FF000000</color>
     <color name="white">#FFFFFFFF</color>
 
-    <!-- Active Profile Colors -->
-    <color name="active_profile_accent">#FF6B00</color>
-    <color name="active_profile_bg">#FFF3E0</color>
-    <color name="active_profile_stroke">#FFB74D</color>
+    <color name="active_profile_accent">#0D9488</color>
+    <color name="active_profile_bg">#CCFBF1</color>
+    <color name="active_profile_stroke">#2DD4BF</color>
 
-    <!-- Tool call card colors -->
-    <color name="tool_call_accent">#78909C</color>      <!-- Muted blue-gray accent bar -->
-    <color name="tool_call_border">#E0E0E0</color>      <!-- Light gray border -->
-    <color name="tool_call_success">#4CAF50</color>     <!-- Green for success -->
-    <color name="tool_call_failure">#F44336</color>     <!-- Red for failure -->
+    <color name="tool_call_accent">#0D9488</color>
+    <color name="tool_call_border">#CBD5E1</color>
+    <color name="tool_call_success">#10B981</color>
+    <color name="tool_call_failure">#EF4444</color>
 </resources>

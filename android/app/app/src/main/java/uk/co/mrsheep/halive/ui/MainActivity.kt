@@ -30,22 +30,30 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.Toolbar
 import androidx.constraintlayout.widget.ConstraintLayout
-import androidx.constraintlayout.widget.ConstraintSet
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
 import androidx.recyclerview.widget.LinearLayoutManager
 import androidx.recyclerview.widget.RecyclerView
-import androidx.transition.ChangeBounds
-import androidx.transition.Fade
-import androidx.transition.TransitionManager
-import androidx.transition.TransitionSet
+import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.withContext
 import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.DummyToolsConfig
+import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.ThemeConfig
+import uk.co.mrsheep.halive.core.ThemeMode
+import uk.co.mrsheep.halive.core.control.OrbState
+import uk.co.mrsheep.halive.core.control.PaxSheet
+import uk.co.mrsheep.halive.core.control.PaxTab
+import uk.co.mrsheep.halive.core.control.UiCommand
 import uk.co.mrsheep.halive.BuildConfig
 import kotlinx.coroutines.launch
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem
@@ -58,6 +66,10 @@ import uk.co.mrsheep.halive.services.camera.DeviceCameraSource
 import uk.co.mrsheep.halive.services.camera.HACameraSource
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.camera.VideoSourceType
+import uk.co.mrsheep.halive.services.transcript.PhoneTranscriptStore
+import uk.co.mrsheep.halive.ui.components.PaxOrbView
+import uk.co.mrsheep.halive.ui.components.TalkDockStateReducer
+import uk.co.mrsheep.halive.ui.history.TranscriptHistoryGrouping
 
 class MainActivity : AppCompatActivity() {
 
@@ -97,11 +109,35 @@ class MainActivity : AppCompatActivity() {
     // ImageView for HA camera preview (shows last frame)
     private var haCameraPreviewImage: ImageView? = null
 
-    // Layout transition support
+    // Pax v3 UI shell views
     private lateinit var mainConstraintLayout: ConstraintLayout
-    private val centeredConstraintSet = ConstraintSet()
-    private val topAlignedConstraintSet = ConstraintSet()
-    private var hasTransitionedToTop = false
+    private lateinit var paxOrbView: PaxOrbView
+    private lateinit var talkDockKicker: TextView
+    private lateinit var talkDockTimer: TextView
+    private lateinit var profilePillButton: MaterialButton
+    private lateinit var wakeToggleButton: MaterialButton
+    private lateinit var debugLogsButton: MaterialButton
+    private lateinit var themeToggleButton: MaterialButton
+    private lateinit var bridgeModeLabel: TextView
+    private lateinit var voiceBadge: TextView
+    private lateinit var dummyToolsBadge: TextView
+    private lateinit var wakeStatusBadge: TextView
+    private lateinit var bargeInButton: MaterialButton
+    private lateinit var archiveTranscriptButton: MaterialButton
+    private lateinit var paxBottomNav: BottomNavigationView
+    private lateinit var tabHistoryContainer: LinearLayout
+    private lateinit var tabFleetContainer: View
+    private lateinit var fleetTabContent: LinearLayout
+    private lateinit var tabProfilesContainer: View
+    private lateinit var profilesTabContent: LinearLayout
+    private lateinit var tabSettingsContainer: View
+    private lateinit var settingsTabContent: LinearLayout
+
+    private val phoneTranscriptStore: PhoneTranscriptStore by lazy {
+        PhoneTranscriptStore(applicationContext)
+    }
+    private var callTimerJob: Job? = null
+    private var callStartEpochSec: Long = 0L
 
     private fun checkConfigurationAndLaunch() {
         // Check if app is configured - need Gemini API key AND Home Assistant
@@ -119,86 +155,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /**
-     * Sets up both constraint configurations:
-     * - Centered: vertical chain with CHAIN_PACKED for centered appearance
-     * - TopAligned: current XML layout (top-to-bottom flow)
-     */
-    private fun setupConstraintSets() {
-        // Top-aligned: clone from current XML (this is our "chat mode" layout)
-        topAlignedConstraintSet.clone(mainConstraintLayout)
-
-        // Centered: create vertical chain for centered appearance (pre-chat mode)
-        centeredConstraintSet.clone(mainConstraintLayout)
-
-        // Clear existing bottom constraints for chain elements
-        centeredConstraintSet.clear(R.id.statusContainer, ConstraintSet.BOTTOM)
-        centeredConstraintSet.clear(R.id.audioVisualizer, ConstraintSet.BOTTOM)
-        centeredConstraintSet.clear(R.id.buttonContainer, ConstraintSet.BOTTOM)
-
-        // Create vertical chain: statusContainer -> audioVisualizer -> buttonContainer
-        centeredConstraintSet.createVerticalChain(
-            R.id.statusContainer,
-            ConstraintSet.TOP,
-            R.id.buttonContainer,
-            ConstraintSet.BOTTOM,
-            intArrayOf(R.id.statusContainer, R.id.audioVisualizer, R.id.buttonContainer),
-            null,
-            ConstraintSet.CHAIN_PACKED
-        )
-
-        // Preserve original margins between chain elements for proper spacing
-        val density = resources.displayMetrics.density
-        centeredConstraintSet.setMargin(R.id.audioVisualizer, ConstraintSet.TOP, (16 * density).toInt())
-        centeredConstraintSet.setMargin(R.id.buttonContainer, ConstraintSet.TOP, (8 * density).toInt())
-
-        // Anchor chain to parent top/bottom for vertical centering
-        centeredConstraintSet.connect(
-            R.id.statusContainer,
-            ConstraintSet.TOP,
-            ConstraintSet.PARENT_ID,
-            ConstraintSet.TOP
-        )
-        centeredConstraintSet.connect(
-            R.id.buttonContainer,
-            ConstraintSet.BOTTOM,
-            ConstraintSet.PARENT_ID,
-            ConstraintSet.BOTTOM
-        )
-
-        // Hide transcript and quick messages in centered mode
-        centeredConstraintSet.setVisibility(R.id.transcriptionRecyclerView, View.GONE)
-        centeredConstraintSet.setVisibility(R.id.quickMessageScrollView, View.GONE)
-    }
-
-    /**
-     * Animate one-time transition from centered to top-aligned layout.
-     * Called only on first chat activation.
-     */
     private fun transitionToTopAlignedLayout() {
-        if (hasTransitionedToTop) {
-            return
-        }
-
-        hasTransitionedToTop = true
         viewModel.markHasChatted()
-
-        // Make transcript visible before transition
         transcriptionRecyclerView.visibility = View.VISIBLE
-
-        // Create smooth transition with bounds change and fade
-        val transitionSet = TransitionSet().apply {
-            addTransition(ChangeBounds().apply {
-                duration = 400
-            })
-            addTransition(Fade(Fade.IN).apply {
-                duration = 300
-                addTarget(transcriptionRecyclerView)
-            })
-        }
-
-        TransitionManager.beginDelayedTransition(mainConstraintLayout, transitionSet)
-        topAlignedConstraintSet.applyTo(mainConstraintLayout)
     }
 
     // Activity Result Launcher for required permissions (RECORD_AUDIO and POST_NOTIFICATIONS on API 33+)
@@ -253,6 +212,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        refreshPaxHeaderBadges()
         // Reload wake word settings in case they were changed in SettingsActivity
         viewModel.reloadWakeWordSettings()
 
@@ -273,6 +233,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        ThemeConfig.applyTheme(ThemeConfig.getThemeMode(this))
         super.onCreate(savedInstanceState)
 
         // Check configuration first
@@ -280,19 +241,7 @@ class MainActivity : AppCompatActivity() {
 
         setContentView(R.layout.activity_main)
 
-        // Get reference to main constraint layout for transitions
         mainConstraintLayout = findViewById(R.id.mainConstraintLayout)
-        setupConstraintSets()
-
-        // Apply initial layout based on whether user has ever chatted
-        if (viewModel.hasEverChatted.value) {
-            // Already chatted before (e.g., after rotation) - use top layout immediately
-            topAlignedConstraintSet.applyTo(mainConstraintLayout)
-            hasTransitionedToTop = true
-        } else {
-            // Never chatted - start with centered layout
-            centeredConstraintSet.applyTo(mainConstraintLayout)
-        }
 
         toolbar = findViewById(R.id.toolbar)
         setSupportActionBar(toolbar)
@@ -303,6 +252,30 @@ class MainActivity : AppCompatActivity() {
         clearButton = findViewById(R.id.clearButton)
         audioVisualizer = findViewById(R.id.audioVisualizer)
         preVideoButton = findViewById(R.id.preVideoButton)
+
+        paxOrbView = findViewById(R.id.paxOrbView)
+        talkDockKicker = findViewById(R.id.talkDockKicker)
+        talkDockTimer = findViewById(R.id.talkDockTimer)
+        profilePillButton = findViewById(R.id.profilePillButton)
+        wakeToggleButton = findViewById(R.id.wakeToggleButton)
+        debugLogsButton = findViewById(R.id.debugLogsButton)
+        themeToggleButton = findViewById(R.id.themeToggleButton)
+        bridgeModeLabel = findViewById(R.id.bridgeModeLabel)
+        voiceBadge = findViewById(R.id.voiceBadge)
+        dummyToolsBadge = findViewById(R.id.dummyToolsBadge)
+        wakeStatusBadge = findViewById(R.id.wakeStatusBadge)
+        bargeInButton = findViewById(R.id.bargeInButton)
+        archiveTranscriptButton = findViewById(R.id.archiveTranscriptButton)
+        paxBottomNav = findViewById(R.id.paxBottomNav)
+        tabHistoryContainer = findViewById(R.id.tabHistoryContainer)
+        tabFleetContainer = findViewById(R.id.tabFleetContainer)
+        fleetTabContent = findViewById(R.id.fleetTabContent)
+        tabProfilesContainer = findViewById(R.id.tabProfilesContainer)
+        profilesTabContent = findViewById(R.id.profilesTabContent)
+        tabSettingsContainer = findViewById(R.id.tabSettingsContainer)
+        settingsTabContent = findViewById(R.id.settingsTabContent)
+
+        setupPaxNavigationAndChrome()
 
         transcriptionRecyclerView = findViewById(R.id.transcriptionRecyclerView)
 
@@ -365,6 +338,14 @@ class MainActivity : AppCompatActivity() {
                 launch {
                     viewModel.audioLevel.collect { level ->
                         audioVisualizer.setAudioLevel(level)
+                        paxOrbView.setAudioLevel(level)
+                    }
+                }
+
+                // Observe voice-driven UI commands from Pax tools
+                launch {
+                    (application as HAGeminiApp).uiCommandBus.commands.collect { cmd ->
+                        handleUiCommand(cmd)
                     }
                 }
 
@@ -502,12 +483,39 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateUiForState(state: UiState) {
+        val dock = TalkDockStateReducer.reduce(
+            uiState = state,
+            interruptable = true,
+            isCameraEnabled = viewModel.isCameraEnabled.value
+        )
+        paxOrbView.setState(dock.orbState)
+        talkDockKicker.text = dock.statusKicker
+        mainButton.text = dock.primaryButtonLabel
+        mainButton.isEnabled = dock.primaryButtonEnabled
+        mainButton.visibility = View.VISIBLE
+        retryButton.visibility = if (dock.showRetryButton) View.VISIBLE else View.GONE
+        bargeInButton.visibility = if (dock.showBargeIn) View.VISIBLE else View.GONE
+
+        if (dock.isCallActive) {
+            startCallTimerIfNeeded()
+        } else {
+            stopCallTimer()
+        }
+
+        (application as HAGeminiApp).uiCommandBus.updateState {
+            it.copy(
+                orbState = when (dock.orbState) {
+                    PaxOrbView.VisualState.DORMANT -> OrbState.DORMANT
+                    PaxOrbView.VisualState.ACTIVE -> OrbState.ACTIVE
+                    PaxOrbView.VisualState.EXECUTING -> OrbState.EXECUTING
+                },
+                isSessionActive = dock.isCallActive
+            )
+        }
+
         when (state) {
             UiState.Loading -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                mainButton.isEnabled = false
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.GONE
                 statusText.text = "Loading..."
                 preVideoButton.visibility = View.GONE
                 quickMessageScrollView.visibility = View.GONE
@@ -517,9 +525,6 @@ class MainActivity : AppCompatActivity() {
             }
             UiState.ProviderConfigNeeded -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                // Should not reach here - handled by OnboardingActivity
-                mainButton.isEnabled = false
-                mainButton.visibility = View.VISIBLE
                 statusText.text = "Please complete onboarding"
                 preVideoButton.visibility = View.GONE
                 quickMessageScrollView.visibility = View.GONE
@@ -529,9 +534,6 @@ class MainActivity : AppCompatActivity() {
             }
             UiState.HAConfigNeeded -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                // Should not reach here - handled by OnboardingActivity
-                mainButton.isEnabled = false
-                mainButton.visibility = View.VISIBLE
                 statusText.text = "Please complete onboarding"
                 preVideoButton.visibility = View.GONE
                 quickMessageScrollView.visibility = View.GONE
@@ -541,10 +543,8 @@ class MainActivity : AppCompatActivity() {
             }
             UiState.Initializing -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                mainButton.isEnabled = false
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.GONE
-                statusText.text = "Initializing..."
+                statusText.text = "Connecting..."
+                mainButton.setOnClickListener(chatButtonClickListener)
                 preVideoButton.visibility = View.GONE
                 quickMessageScrollView.visibility = View.GONE
                 clearButton.visibility = View.GONE
@@ -553,71 +553,47 @@ class MainActivity : AppCompatActivity() {
             }
             UiState.ReadyToTalk -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                mainButton.isEnabled = true
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.GONE
-                mainButton.text = "Start Chat"
                 preVideoButton.visibility = View.VISIBLE
                 preVideoButton.isEnabled = true
-                statusText.text = "Ready to chat"
-                mainButton.setOnTouchListener(null) // Remove touch listener
+                statusText.text = "Ready to talk"
+                mainButton.setOnTouchListener(null)
                 mainButton.setOnClickListener(chatButtonClickListener)
                 quickMessageScrollView.visibility = View.GONE
-                // Show clear button if we have transcription logs from previous chats
                 clearButton.visibility = if (viewModel.transcriptionLogs.value.isNotEmpty()) View.VISIBLE else View.GONE
                 cameraToggleButton.visibility = View.GONE
                 hideCameraPreview()
             }
             UiState.ChatActive -> {
                 audioVisualizer.setState(VisualizerState.ACTIVE)
-                mainButton.isEnabled = true
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.GONE
-                mainButton.text = "Stop Chat"
-                statusText.text = "Chat active - listening..."
-                // Hide pre-video button during chat
+                statusText.text = "Listening..."
+                mainButton.setOnClickListener(chatButtonClickListener)
                 preVideoButton.visibility = View.GONE
                 clearButton.visibility = View.GONE
-
-                // Show camera toggle button and audio output button during active chat
                 cameraToggleButton.visibility = View.VISIBLE
                 cameraToggleButton.isEnabled = true
 
-                // Animate one-time layout transition to top-aligned mode (if first chat)
                 if (!viewModel.hasEverChatted.value) {
                     transitionToTopAlignedLayout()
                 }
-
-                // Populate quick message chips (visibility handled inside)
-                // Done after transition to avoid visibility being overridden by constraint set
                 populateQuickMessageChips()
-
-                // Set up model camera request callback on first chat activation
                 setupModelCameraCallback()
-                // Listener is already active
             }
             is UiState.ExecutingAction -> {
                 audioVisualizer.setState(VisualizerState.EXECUTING)
-                mainButton.isEnabled = true
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.GONE
-                mainButton.text = "Stop Chat"
                 statusText.text = "Executing ${state.tool}..."
-                // Hide pre-video button during chat
+                mainButton.setOnClickListener(chatButtonClickListener)
                 preVideoButton.visibility = View.GONE
                 quickMessageScrollView.visibility = View.GONE
                 clearButton.visibility = View.GONE
-                // Keep camera and audio output visible and enabled during action execution
                 cameraToggleButton.visibility = View.VISIBLE
                 cameraToggleButton.isEnabled = true
             }
             is UiState.Error -> {
                 audioVisualizer.setState(VisualizerState.DORMANT)
-                mainButton.isEnabled = false
-                mainButton.visibility = View.VISIBLE
-                retryButton.visibility = View.VISIBLE
                 statusText.text = state.message
-                preVideoButton.visibility = View.GONE
+                mainButton.setOnClickListener(chatButtonClickListener)
+                preVideoButton.visibility = View.VISIBLE
+                preVideoButton.isEnabled = true
                 quickMessageScrollView.visibility = View.GONE
                 clearButton.visibility = View.GONE
                 cameraToggleButton.visibility = View.GONE
@@ -782,6 +758,16 @@ class MainActivity : AppCompatActivity() {
                         result = item.result
                     ))
                 }
+                is TranscriptItem.VisionFrame -> {
+                    flushCurrentSpeech()
+                    items.add(TranscriptDisplayItem.VisionFrameItem(
+                        sourceLabel = item.sourceLabel,
+                        resolutionLabel = item.resolutionLabel,
+                        fpsLabel = item.fpsLabel,
+                        caption = item.caption,
+                        timestamp = item.timestamp
+                    ))
+                }
             }
         }
 
@@ -828,36 +814,322 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearTranscriptionAndReset() {
-        // Clear transcription logs from ViewModel
         viewModel.clearTranscriptionLogs()
-
-        // Reset chat state so next chat will animate transition again
         viewModel.resetChatState()
-
-        // Hide transcription view and quick messages
-        transcriptionRecyclerView.visibility = View.GONE
         quickMessageScrollView.visibility = View.GONE
+        clearButton.visibility = View.GONE
+        statusText.text = "Ready to talk"
+    }
 
-        // Transition back to centered layout
-        hasTransitionedToTop = false
-        val transitionSet = TransitionSet().apply {
-            addTransition(ChangeBounds().apply {
-                duration = 400
-            })
-            addTransition(Fade(Fade.OUT).apply {
-                duration = 300
-                addTarget(transcriptionRecyclerView)
-            })
+    private fun startCallTimerIfNeeded() {
+        if (callTimerJob?.isActive == true) return
+        callStartEpochSec = System.currentTimeMillis() / 1000L
+        callTimerJob = lifecycleScope.launch {
+            while (isActive) {
+                val elapsed = (System.currentTimeMillis() / 1000L - callStartEpochSec).coerceAtLeast(0L)
+                talkDockTimer.text = TalkDockStateReducer.formatDuration(elapsed)
+                delay(1000L)
+            }
+        }
+    }
+
+    private fun stopCallTimer() {
+        callTimerJob?.cancel()
+        callTimerJob = null
+        talkDockTimer.text = "00:00"
+    }
+
+    private fun setupPaxNavigationAndChrome() {
+        refreshPaxHeaderBadges()
+
+        profilePillButton.setOnClickListener { showQuickProfilePicker() }
+
+        wakeToggleButton.visibility = if (BuildConfig.HAS_WAKE_WORD) View.VISIBLE else View.GONE
+        wakeToggleButton.setOnClickListener {
+            val next = !viewModel.wakeWordEnabled.value
+            viewModel.toggleWakeWord(next)
+            refreshPaxHeaderBadges()
         }
 
-        TransitionManager.beginDelayedTransition(mainConstraintLayout, transitionSet)
-        centeredConstraintSet.applyTo(mainConstraintLayout)
+        debugLogsButton.setOnClickListener {
+            DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+        }
 
-        // Hide the clear button
-        clearButton.visibility = View.GONE
+        themeToggleButton.setOnClickListener {
+            ThemeConfig.toggleDarkLight(this)
+        }
 
-        // Update status text
-        statusText.text = "Ready to chat"
+        archiveTranscriptButton.setOnClickListener {
+            clearTranscriptionAndReset()
+            Toast.makeText(this, "Transcript archived to phone history", Toast.LENGTH_SHORT).show()
+        }
+
+        bargeInButton.setOnClickListener {
+            viewModel.sendQuickMessage("Hold on.")
+        }
+
+        paxBottomNav.setOnItemSelectedListener { item ->
+            when (item.itemId) {
+                R.id.nav_voice -> selectPaxTab(PaxTab.VOICE)
+                R.id.nav_history -> selectPaxTab(PaxTab.HISTORY)
+                R.id.nav_fleet -> selectPaxTab(PaxTab.FLEET)
+                R.id.nav_profiles -> selectPaxTab(PaxTab.PROFILES)
+                R.id.nav_settings -> selectPaxTab(PaxTab.SETTINGS)
+                else -> false
+            }
+        }
+        selectPaxTab(PaxTab.VOICE)
+    }
+
+    private fun refreshPaxHeaderBadges() {
+        val app = application as HAGeminiApp
+        val url = app.fleetBaseUrl.orEmpty()
+        bridgeModeLabel.text = when {
+            url.contains("127.0.0.1") || url.contains("localhost") -> "Termux Local"
+            url.isNotBlank() -> url.removePrefix("http://").removePrefix("https://").substringBefore("/")
+            else -> "Not configured"
+        }
+        dummyToolsBadge.visibility = if (DummyToolsConfig.isEnabled(this)) View.VISIBLE else View.GONE
+        wakeStatusBadge.visibility = if (BuildConfig.HAS_WAKE_WORD && viewModel.wakeWordEnabled.value) View.VISIBLE else View.GONE
+        lifecycleScope.launch {
+            val activeProfile = app.profileService.getActiveProfile()
+            profilePillButton.text = "${activeProfile?.name ?: "Pax"} ▾"
+            voiceBadge.text = "Voice: ${activeProfile?.voice ?: "Aoede"}"
+        }
+    }
+
+    private fun selectPaxTab(tab: PaxTab): Boolean {
+        mainConstraintLayout.visibility = if (tab == PaxTab.VOICE) View.VISIBLE else View.GONE
+        tabHistoryContainer.visibility = if (tab == PaxTab.HISTORY) View.VISIBLE else View.GONE
+        tabFleetContainer.visibility = if (tab == PaxTab.FLEET) View.VISIBLE else View.GONE
+        tabProfilesContainer.visibility = if (tab == PaxTab.PROFILES) View.VISIBLE else View.GONE
+        tabSettingsContainer.visibility = if (tab == PaxTab.SETTINGS) View.VISIBLE else View.GONE
+
+        (application as HAGeminiApp).uiCommandBus.updateState { it.copy(activeTab = tab) }
+
+        when (tab) {
+            PaxTab.HISTORY -> renderHistoryTab()
+            PaxTab.FLEET -> renderFleetTab()
+            PaxTab.PROFILES -> renderProfilesTab()
+            PaxTab.SETTINGS -> renderSettingsTab()
+            PaxTab.VOICE -> Unit
+        }
+        return true
+    }
+
+    private fun renderHistoryTab() {
+        tabHistoryContainer.removeAllViews()
+        val header = TextView(this).apply {
+            text = "On-Device Conversation History"
+            textSize = 18f
+            setPadding(4, 4, 4, 16)
+        }
+        tabHistoryContainer.addView(header)
+
+        lifecycleScope.launch {
+            val sessions = withContext(Dispatchers.IO) { phoneTranscriptStore.listSessions(30) }
+            val sections = TranscriptHistoryGrouping.filterAndGroup(sessions)
+            if (sections.isEmpty()) {
+                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
+                    text = "No saved phone transcripts yet. Start a call to save and vectorize conversations locally."
+                    setPadding(4, 8, 4, 8)
+                })
+                return@launch
+            }
+            val fmt = java.text.SimpleDateFormat("MMM d, HH:mm", java.util.Locale.US)
+            for (section in sections) {
+                tabHistoryContainer.addView(TextView(this@MainActivity).apply {
+                    text = section.bucket.label
+                    textSize = 12f
+                    setPadding(4, 12, 4, 6)
+                })
+                for (session in section.sessions) {
+                    val btn = MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                        isAllCaps = false
+                        textAlignment = View.TEXT_ALIGNMENT_VIEW_START
+                        val preview = session.preview.ifBlank { "Conversation" }
+                        text = "${fmt.format(java.util.Date(session.updatedAtMs))} · ${session.turnCount} turns\n$preview"
+                        setOnClickListener { showTranscriptDialog(session.sessionId) }
+                    }
+                    tabHistoryContainer.addView(btn)
+                }
+            }
+        }
+    }
+
+    private fun showTranscriptDialog(sessionId: String) {
+        lifecycleScope.launch {
+            val (_, turns) = withContext(Dispatchers.IO) {
+                phoneTranscriptStore.getSessionTranscript(sessionId, limit = 100)
+            }
+            val body = if (turns.isEmpty()) {
+                "No turns saved for this conversation."
+            } else {
+                turns.joinToString("\n\n") { t ->
+                    val who = when (t.speaker) {
+                        "user" -> "You"
+                        "fleet_update" -> "Fleet"
+                        else -> "Pax"
+                    }
+                    "$who: ${t.text}"
+                }
+            }
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle("Saved Transcript")
+                .setMessage(body)
+                .setPositiveButton("Close", null)
+                .show()
+        }
+    }
+
+    private fun renderFleetTab() {
+        fleetTabContent.removeAllViews()
+        val app = application as HAGeminiApp
+        fleetTabContent.addView(TextView(this).apply {
+            text = "Fleet Bridge"
+            textSize = 18f
+            setPadding(4, 4, 4, 12)
+        })
+        fleetTabContent.addView(TextView(this).apply {
+            text = "Endpoint: ${app.fleetBaseUrl ?: "Not configured"}\nIncognito: ${if (FleetConfig.incognito(this@MainActivity)) "On" else "Off"}"
+            setPadding(4, 4, 4, 16)
+        })
+        fleetTabContent.addView(MaterialButton(this).apply {
+            text = "Open Debug & Tool Logs"
+            isAllCaps = false
+            setOnClickListener {
+                DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+            }
+        })
+        fleetTabContent.addView(MaterialButton(this).apply {
+            text = "Configure Bridge & Voice Memory"
+            isAllCaps = false
+            setOnClickListener {
+                val intent = Intent(this@MainActivity, SettingsActivity::class.java)
+                intent.putExtra("isChatActive", viewModel.isSessionActive())
+                startActivity(intent)
+            }
+        })
+    }
+
+    private fun renderProfilesTab() {
+        profilesTabContent.removeAllViews()
+        val app = application as HAGeminiApp
+        val profiles = app.profileService.getAllProfiles()
+
+        profilesTabContent.addView(TextView(this).apply {
+            text = "Personality Profiles"
+            textSize = 18f
+            setPadding(4, 4, 4, 12)
+        })
+        lifecycleScope.launch {
+            val activeId = app.profileService.getActiveProfile()?.id
+            for (p in profiles) {
+                val activeTag = if (p.id == activeId) " (Active)" else ""
+                profilesTabContent.addView(MaterialButton(this@MainActivity, null, com.google.android.material.R.attr.materialButtonOutlinedStyle).apply {
+                    isAllCaps = false
+                    text = "${p.name}$activeTag · ${p.voice}"
+                    setOnClickListener {
+                        viewModel.switchProfile(p.id)
+                        refreshPaxHeaderBadges()
+                        renderProfilesTab()
+                        Toast.makeText(this@MainActivity, "Switched to ${p.name}", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+            profilesTabContent.addView(MaterialButton(this@MainActivity).apply {
+                text = "Manage / Edit Profiles"
+                isAllCaps = false
+                setOnClickListener {
+                    startActivity(Intent(this@MainActivity, ProfileManagementActivity::class.java))
+                }
+            })
+        }
+    }
+
+    private fun renderSettingsTab() {
+        settingsTabContent.removeAllViews()
+        settingsTabContent.addView(TextView(this).apply {
+            text = "Pax Settings"
+            textSize = 18f
+            setPadding(4, 4, 4, 12)
+        })
+        settingsTabContent.addView(MaterialButton(this).apply {
+            text = "Open Settings (Gemini API Key, Bridge, Voice Memory)"
+            isAllCaps = false
+            setOnClickListener {
+                val intent = Intent(this@MainActivity, SettingsActivity::class.java)
+                intent.putExtra("isChatActive", viewModel.isSessionActive())
+                startActivity(intent)
+            }
+        })
+        settingsTabContent.addView(MaterialButton(this).apply {
+            text = "Toggle Theme (${ThemeConfig.getThemeMode(this@MainActivity).name})"
+            isAllCaps = false
+            setOnClickListener {
+                ThemeConfig.toggleDarkLight(this@MainActivity)
+            }
+        })
+        settingsTabContent.addView(MaterialButton(this).apply {
+            text = "Open Debug Logs"
+            isAllCaps = false
+            setOnClickListener {
+                DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+            }
+        })
+    }
+
+    private fun showQuickProfilePicker() {
+        val app = application as HAGeminiApp
+        val profiles = app.profileService.getAllProfiles()
+        if (profiles.isEmpty()) return
+        val names = profiles.map { "${it.name} (${it.voice})" }.toTypedArray()
+        AlertDialog.Builder(this)
+            .setTitle("Switch Profile")
+            .setItems(names) { _, idx ->
+                val chosen = profiles[idx]
+                viewModel.switchProfile(chosen.id)
+                refreshPaxHeaderBadges()
+                Toast.makeText(this, "Active profile: ${chosen.name}", Toast.LENGTH_SHORT).show()
+            }
+            .setNeutralButton("Manage") { _, _ ->
+                startActivity(Intent(this, ProfileManagementActivity::class.java))
+            }
+            .show()
+    }
+
+    private fun handleUiCommand(command: UiCommand) {
+        when (command) {
+            is UiCommand.NavigateTab -> {
+                val navId = when (command.tab) {
+                    PaxTab.VOICE -> R.id.nav_voice
+                    PaxTab.HISTORY -> R.id.nav_history
+                    PaxTab.FLEET -> R.id.nav_fleet
+                    PaxTab.PROFILES -> R.id.nav_profiles
+                    PaxTab.SETTINGS -> R.id.nav_settings
+                }
+                paxBottomNav.selectedItemId = navId
+            }
+            is UiCommand.ToggleTheme -> {
+                val mode = command.mode?.let { ThemeMode.fromString(it) }
+                if (mode != null) ThemeConfig.setThemeMode(this, mode) else ThemeConfig.toggleDarkLight(this)
+            }
+            is UiCommand.OpenSheet -> {
+                if (command.sheet == PaxSheet.DEBUG_LOGS) {
+                    DebugLogsBottomSheet.newInstance().show(supportFragmentManager, "DebugLogsBottomSheet")
+                } else if (command.sheet == PaxSheet.TRANSCRIPT_READER && !command.targetId.isNullOrBlank()) {
+                    showTranscriptDialog(command.targetId)
+                }
+            }
+            is UiCommand.OpenHistoryTranscript -> showTranscriptDialog(command.sessionId)
+            is UiCommand.ClearTranscript -> clearTranscriptionAndReset()
+            is UiCommand.ShowToast -> Toast.makeText(this, command.message, Toast.LENGTH_SHORT).show()
+            is UiCommand.SwitchProfile -> {
+                viewModel.switchProfile(command.profileId)
+                refreshPaxHeaderBadges()
+            }
+            else -> Unit
+        }
     }
 
     fun provideViewModel(): MainViewModel = viewModel

@@ -70,28 +70,51 @@ class JobManager:
         self._jobs: OrderedDict[str, JobRecord] = OrderedDict()
 
     def list_agents(self) -> list[dict]:
-        return [
-            {
+        result: list[dict] = []
+        for adapter in self._adapters.values():
+            entry: dict = {
                 "name": adapter.info.name,
                 "kind": adapter.info.kind,
                 "available": adapter.info.available,
                 "busy": adapter.is_busy,
                 "description": adapter.info.description,
             }
-            for adapter in self._adapters.values()
-        ]
+            if adapter.info.aliases:
+                entry["aliases"] = list(adapter.info.aliases)
+            if adapter.info.profile:
+                entry["profile"] = adapter.info.profile
+            if adapter.info.requires_approval:
+                entry["requires_approval"] = True
+            if adapter.info.gateway_only:
+                entry["gateway_only"] = True
+            result.append(entry)
+        return result
 
     def resolve_agent(self, agent_name: str) -> AgentAdapter:
         key = agent_name.strip().lower()
         if key in self._adapters:
             return self._adapters[key]
+        for name, adapter in self._adapters.items():
+            if name.lower() == key:
+                return adapter
+        for adapter in self._adapters.values():
+            if any(alias.lower() == key for alias in adapter.info.aliases):
+                return adapter
+
         remote_agy_name = next(
             (name for name, a in self._adapters.items() if a.info.kind == "remote_agy"),
             "agy_workstation",
         )
         remote_hermes_name = next(
-            (name for name, a in self._adapters.items() if a.info.kind == "remote_hermes"),
-            "remote_hermes",
+            (
+                name
+                for name, a in self._adapters.items()
+                if a.info.kind == "remote_hermes" and not a.info.profile
+            ),
+            next(
+                (name for name, a in self._adapters.items() if a.info.kind == "remote_hermes"),
+                "remote_hermes",
+            ),
         )
         aliases = {
             "default": "hermes",
@@ -136,6 +159,10 @@ class JobManager:
         conversation_id: str | None = None,
     ) -> JobRecord:
         adapter = self.resolve_agent(agent_name)
+        if adapter.info.gateway_only:
+            raise RuntimeError(
+                f"Agent '{adapter.info.name}' is marked gateway_only; route through the gateway agent instead."
+            )
         if not adapter.info.available:
             raise RuntimeError(f"Agent '{adapter.info.name}' is currently unavailable.")
 

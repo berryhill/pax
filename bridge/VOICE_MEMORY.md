@@ -1,6 +1,6 @@
 # Voice memory
 
-Voicerr is a personal single-operator bridge with **always-on, bridge-scoped conversation context**. No separate per-user credentials are required.
+Pax is a personal single-operator bridge with **always-on, bridge-scoped conversation context**. No separate per-user credentials are required.
 
 ## Transport authentication
 
@@ -12,7 +12,7 @@ Voicerr is a personal single-operator bridge with **always-on, bridge-scoped con
 ## Always-on context & storage
 
 - All authenticated non-incognito sessions share the bridge-local context namespace (`FLEET_CONTEXT_NAMESPACE`, default `"default"`).
-- Conversation memory is **enabled by default** on first boot (SQLite schema v2) and stored in `FLEET_DATA_DIR` (default `~/.local/share/voicerr`, permissions `0o700`) inside `memory.sqlite3` (`0o600`, `WAL`, `secure_delete=ON`).
+- Conversation memory is **enabled by default** on first boot (SQLite schema v2) and stored in `FLEET_DATA_DIR` (default `~/.local/share/pax`, with automatic fallback to existing `~/.local/share/voicerr`, permissions `0o700`) inside `memory.sqlite3` (`0o600`, `WAL`, `secure_delete=ON`).
 - Records expire automatically after `FLEET_RETENTION_DAYS` (default `30` days, swept hourly) and are redacted via `clean()` before persistence to strip bearer tokens, API keys, private keys, and URL credentials.
 - Context briefings are structured (saved facts plus chronologically ordered recent voice turns, dispatches, and agent summaries wrapped as reference data) and capped at `FLEET_MEMORY_CHARS` (default `3200`, configurable up to `16384`).
 - On every non-incognito MCP `initialize`, the briefing is appended to `InitializeResult.instructions` so Gemini Live immediately knows prior conversation context.

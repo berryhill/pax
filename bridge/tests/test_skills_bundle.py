@@ -12,6 +12,7 @@ EXPECTED_BUNDLED_SKILLS = {
     "deep-research",
     "grounded-citations",
     "web-search-ddg",
+    "reddit-browse",
     "termux-host",
     "fleet-triage",
     "spotify-control",
@@ -108,3 +109,15 @@ def test_spotify_control_skill_and_helper_script():
         "-p",
         "com.spotify.music",
     ]
+
+
+def test_default_startup_skills_include_retrieval_within_budget():
+    registry = SkillRegistry([("voice", SKILLS_ROOT)])
+    prompt = registry.build_default_startup_prompt(max_chars=2600)
+    assert prompt.startswith("<active_skills>")
+    assert prompt.endswith("</active_skills>")
+    assert "[skill: app-ui-control]" in prompt
+    assert "[skill: reddit-browse]" in prompt
+    assert "[skill: web-search-ddg]" in prompt
+    assert len(prompt) <= 2600
+    assert not prompt.endswith("...\n</active_skills>")

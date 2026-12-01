@@ -22,6 +22,16 @@ enum class ToolFilterMode {
 }
 
 /**
+ * Defines how bridge skills are activated for a profile.
+ */
+@Serializable
+enum class SkillActivationMode {
+    DEFAULT,
+    PINNED_ONLY,
+    ALL
+}
+
+/**
  * Represents a profile with a custom system prompt.
  *
  * Each profile defines a unique "personality" for the AI assistant.
@@ -49,6 +59,9 @@ data class Profile(
     val enableAffectiveDialog: Boolean = false,
     val enableProactivity: Boolean = false,
     val thinkingLevel: String = SystemPromptConfig.DEFAULT_THINKING_LEVEL,
+    val pinnedSkills: Set<String> = emptySet(),
+    val disabledSkills: Set<String> = emptySet(),
+    val skillActivationMode: SkillActivationMode = SkillActivationMode.DEFAULT,
     // Shared config metadata
     val source: ProfileSource = ProfileSource.LOCAL,
     val lastModified: String? = null,
@@ -74,7 +87,10 @@ data class Profile(
         "auto_start_chat" to autoStartChat,
         "initial_message" to initialMessageToAgent,
         "interruptable" to interruptable,
-        "thinking_level" to thinkingLevel
+        "thinking_level" to thinkingLevel,
+        "pinned_skills" to pinnedSkills.toList(),
+        "disabled_skills" to disabledSkills.toList(),
+        "skill_activation_mode" to skillActivationMode.name
     )
 
     companion object {
@@ -83,7 +99,7 @@ data class Profile(
          */
         fun createDefault(): Profile {
             return Profile(
-                name = "Fleet Assistant",
+                name = "Pax",
                 systemPrompt = SystemPromptConfig.DEFAULT_SYSTEM_PROMPT,
                 personality = SystemPromptConfig.DEFAULT_PERSONALITY,
                 backgroundInfo = SystemPromptConfig.DEFAULT_BACKGROUND_INFO,
@@ -164,11 +180,13 @@ data class Profile(
      * Returns a JSON string suitable for clipboard sharing.
      */
     fun toJsonString(): String {
-        val toolNamesJson = selectedToolNames.joinToString(",") { "\"$it\"" }
-        val cameraNamesJson = allowedModelCameras.joinToString(",") { "\"$it\"" }
+        val toolNamesJson = selectedToolNames.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
+        val cameraNamesJson = allowedModelCameras.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
+        val pinnedSkillsJson = pinnedSkills.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
+        val disabledSkillsJson = disabledSkills.joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
         return """
         {
-            "name": "$name",
+            "name": "${name.replace("\"", "\\\"")}",
             "systemPrompt": "${systemPrompt.replace("\"", "\\\"")}",
             "personality": "${personality.replace("\"", "\\\"")}",
             "backgroundInfo": "${backgroundInfo.replace("\"", "\\\"")}",
@@ -182,7 +200,10 @@ data class Profile(
             "thinkingLevel": "$thinkingLevel",
             "toolFilterMode": "$toolFilterMode",
             "selectedToolNames": [$toolNamesJson],
-            "allowedModelCameras": [$cameraNamesJson]
+            "allowedModelCameras": [$cameraNamesJson],
+            "pinnedSkills": [$pinnedSkillsJson],
+            "disabledSkills": [$disabledSkillsJson],
+            "skillActivationMode": "${skillActivationMode.name}"
         }
         """.trimIndent()
     }

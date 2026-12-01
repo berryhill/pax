@@ -1,46 +1,194 @@
 version: 1
 skills:
+  - name: app-ui-control
+    version: "1.0.0"
+    path: app-ui-control/SKILL.md
+    locality: on-device
+    default_active: true
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: compact-startup
+    platforms:
+      - termux
+      - linux
+  - name: phone-vision-inspector
+    version: "1.0.0"
+    path: phone-vision-inspector/SKILL.md
+    locality: on-device
+    default_active: false
+    required_local_tools:
+      - toggle_camera
+      - flip_camera
+      - select_video_source
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: local-web-design-viewer
+    version: "1.0.0"
+    path: local-web-design-viewer/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
+    required_mcp:
+      - ddg-search
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: transcript-memory-analyst
+    version: "1.0.0"
+    path: transcript-memory-analyst/SKILL.md
+    locality: on-device
+    default_active: false
+    required_local_tools:
+      - search_phone_transcripts
+      - list_phone_conversations
+      - get_phone_transcript
+      - get_memory_status
+      - list_memory_items
+      - forget_memory_item
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: fleet-coordinator
+    version: "1.0.0"
+    path: fleet-coordinator/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools:
+      - inspect_fleet_job
+      - open_fleet_room
+      - interrupt_fleet_room
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: device-ops-termux
+    version: "1.0.0"
+    path: device-ops-termux/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools:
+      - get_settings
+      - test_bridge_connection
+      - get_debug_logs
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: profile-architect
+    version: "1.0.0"
+    path: profile-architect/SKILL.md
+    locality: on-device
+    default_active: false
+    required_local_tools:
+      - list_profiles
+      - get_profile
+      - create_profile
+      - update_profile
+      - preview_voice
+      - test_profile
+      - toggle_profile_skill
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
   - name: deep-research
     version: "1.0.0"
     path: deep-research/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
     required_mcp:
       - ddg-search
+    prompt_budget_tier: on-demand
     platforms:
       - termux
       - linux
   - name: grounded-citations
     version: "1.0.0"
     path: grounded-citations/SKILL.md
+    locality: on-device
+    default_active: false
+    required_local_tools: []
     required_mcp: []
+    prompt_budget_tier: on-demand
     platforms:
       - termux
       - linux
   - name: web-search-ddg
-    version: "1.0.0"
+    version: "1.1.0"
     path: web-search-ddg/SKILL.md
-    required_mcp:
-      - ddg-search
+    locality: local-bridge
+    default_active: true
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: compact-startup
+    platforms:
+      - termux
+      - linux
+  - name: reddit-browse
+    version: "1.0.0"
+    path: reddit-browse/SKILL.md
+    locality: local-bridge
+    default_active: true
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: compact-startup
     platforms:
       - termux
       - linux
   - name: termux-host
     version: "1.0.0"
     path: termux-host/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
     required_mcp: []
+    prompt_budget_tier: on-demand
     platforms:
       - termux
       - linux
   - name: fleet-triage
     version: "1.1.0"
     path: fleet-triage/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
     required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - termux
+      - linux
+  - name: transcript-recall
+    version: "1.0.0"
+    path: transcript-recall/SKILL.md
+    locality: on-device
+    default_active: false
+    required_local_tools:
+      - search_phone_transcripts
+      - list_phone_conversations
+      - get_phone_transcript
+    required_mcp: []
+    prompt_budget_tier: on-demand
     platforms:
       - termux
       - linux
   - name: spotify-control
     version: "1.0.0"
     path: spotify-control/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
     required_mcp: []
+    prompt_budget_tier: on-demand
     platforms:
       - termux
       - linux

@@ -9,6 +9,7 @@ import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem.SpeechTurn
 import uk.co.mrsheep.halive.core.TranscriptDisplayItem.ToolCallItem
+import uk.co.mrsheep.halive.core.TranscriptDisplayItem.VisionFrameItem
 import uk.co.mrsheep.halive.core.TranscriptionSpeaker
 
 class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.TranscriptionViewHolder>() {
@@ -22,6 +23,7 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
         private const val VIEW_TYPE_MODEL = 2
         private const val VIEW_TYPE_MODEL_THOUGHT = 3
         private const val VIEW_TYPE_TOOL_CALL = 4
+        private const val VIEW_TYPE_VISION_FRAME = 5
     }
 
     abstract class TranscriptionViewHolder(itemView: View) : RecyclerView.ViewHolder(itemView) {
@@ -42,7 +44,21 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
 
         override fun bind(item: TranscriptDisplayItem, position: Int) {
             val speechTurn = item as SpeechTurn
-            messageText.text = speechTurn.fullText
+            val prefix = speechTurn.skillBadge?.takeIf { it.isNotBlank() }?.let { "[$it] " } ?: ""
+            messageText.text = "$prefix${speechTurn.fullText}"
+        }
+    }
+
+    class VisionFrameViewHolder(itemView: View) : TranscriptionViewHolder(itemView) {
+        private val sourceText: TextView = itemView.findViewById(R.id.visionSourceText)
+        private val metaText: TextView = itemView.findViewById(R.id.visionMetaText)
+        private val captionText: TextView = itemView.findViewById(R.id.visionCaptionText)
+
+        override fun bind(item: TranscriptDisplayItem, position: Int) {
+            val frame = item as VisionFrameItem
+            sourceText.text = frame.sourceLabel
+            metaText.text = "${frame.resolutionLabel} · ${frame.fpsLabel} · ${frame.timestamp}"
+            captionText.text = frame.caption
         }
     }
 
@@ -151,6 +167,7 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
                 TranscriptionSpeaker.MODELTHOUGHT -> VIEW_TYPE_MODEL_THOUGHT
             }
             is ToolCallItem -> VIEW_TYPE_TOOL_CALL
+            is VisionFrameItem -> VIEW_TYPE_VISION_FRAME
         }
     }
 
@@ -172,6 +189,10 @@ class TranscriptionAdapter : RecyclerView.Adapter<TranscriptionAdapter.Transcrip
             VIEW_TYPE_TOOL_CALL -> {
                 val view = inflater.inflate(R.layout.item_transcription_tool_call, parent, false)
                 ToolCallViewHolder(view)
+            }
+            VIEW_TYPE_VISION_FRAME -> {
+                val view = inflater.inflate(R.layout.item_transcription_vision_frame, parent, false)
+                VisionFrameViewHolder(view)
             }
             else -> throw IllegalArgumentException("Unknown view type: $viewType")
         }

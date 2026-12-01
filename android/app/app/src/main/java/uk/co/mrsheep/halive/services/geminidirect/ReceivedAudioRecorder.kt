@@ -36,7 +36,7 @@ import java.util.Locale
  * playback timing. Chunks and turn boundaries flow through a single ordered
  * channel, preserving arrival order.
  *
- * Files are saved to Downloads/HALive (via MediaStore on Android 10+, or the
+ * Files are saved to Downloads/Pax (via MediaStore on Android 10+, or the
  * app's external files dir on older devices).
  */
 class ReceivedAudioRecorder(
@@ -51,7 +51,7 @@ class ReceivedAudioRecorder(
         private const val BYTES_PER_SAMPLE = 2
         private const val BYTES_PER_MS = SAMPLE_RATE * BYTES_PER_SAMPLE / 1000
 
-        private const val RELATIVE_DIR = "HALive"
+        private const val RELATIVE_DIR = "Pax"
     }
 
     private sealed class Command {
@@ -130,7 +130,7 @@ class ReceivedAudioRecorder(
         val pcmData = currentTurn.toByteArray()
         currentTurn.reset()
 
-        val fileName = "halive-rx-${fileTimestampFormat.format(Date())}-$reason.wav"
+        val fileName = "pax-rx-${fileTimestampFormat.format(Date())}-$reason.wav"
         try {
             val location = writeWavFile(fileName, pcmData)
             val durationMs = pcmData.size / BYTES_PER_MS

@@ -1,0 +1,53 @@
+# Hermes Task Dispatch Pump configuration for Pax / Voicerr.
+# Copy to `bridge/hermes-dispatch-pump.yaml` (gitignored) to customize per host,
+# or override individual fields via `HERMES_DISPATCH_PUMP_*` environment variables.
+
+# Root Hermes state directory (defaults to $HERMES_HOME or ~/.hermes).
+hermes_home: ~/.hermes
+
+# Dispatcher script invoked once per discovered profile per cycle.
+dispatch_script: ~/.hermes/scripts/dispatch.py
+
+# Optional periodic supervisor watchdog script (set to null to disable).
+supervisor_script: ~/.hermes/scripts/fleet_trigger_tick_watchdog.py
+
+# Directory containing per-profile subdirectories with `config.yaml`.
+profile_root: ~/.hermes/profiles
+
+# Optional explicit Python interpreter (e.g. ~/.hermes/hermes-agent/venv/bin/python).
+# Leave empty to use the active bridge virtualenv Python.
+python_bin: ""
+
+# Bounded per-profile concurrency slots passed to `--concurrency`.
+concurrency: 6
+
+# Target interval between full pump cycles in seconds.
+cycle_delay_seconds: 15
+
+# How often to invoke `supervisor_script` in seconds (0 disables).
+supervisor_interval_seconds: 60
+
+# Per-subprocess timeout in seconds.
+command_timeout_seconds: 180
+
+# Pass `--reclaim-stale` to the dispatcher on every cycle.
+reclaim_stale: true
+
+# Include the canonical default queue alongside discovered profiles.
+include_default_agent: true
+default_agent_name: default
+# Friendly label used in structured logs (e.g. "workstation" or "laptop").
+default_agent_label: default
+
+# Optional allowlist / blocklist of profile names.
+# When `include_profiles` is non-empty, only listed profiles are pumped.
+include_profiles: []
+exclude_profiles: []
+
+# Extra CLI flags appended to every dispatch invocation.
+extra_dispatch_args: []
+
+# Extra directories prepended to PATH for spawned dispatchers/workers.
+extra_path_entries:
+  - ~/.hermes/hermes-agent/venv/bin
+  - ~/.local/bin

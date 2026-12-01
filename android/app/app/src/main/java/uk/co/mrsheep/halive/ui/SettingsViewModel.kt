@@ -135,7 +135,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             } catch (e: Exception) {
                 val url = app.fleetBaseUrl
                 val msg = if (FleetConfig.isLoopbackUrl(url)) {
-                    "Termux bridge stopped (open Termux and run sv up voicerr-bridge) — ${e.message ?: "Connection failed"}"
+                    "Termux bridge stopped (open Termux and run sv up pax-bridge) — ${e.message ?: "Connection failed"}"
                 } else {
                     e.message ?: "Connection failed"
                 }

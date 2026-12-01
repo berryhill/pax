@@ -14,12 +14,12 @@ tags:
 Use this procedure whenever the user asks a factual, technical, documentation, or comparative research question that benefits from live web verification.
 
 ## Workflow
-1. **Start on-device with focused `web_search` queries:**
-   - Formulate a concise, high-signal query (include exact product names, versions, or dates when relevant).
-   - Limit initial results (`max_results: 5`) to keep latency low.
-2. **Verify primary sources with `web_fetch`:**
+1. **Start on-device with focused retrieval tools:**
+   - For general web facts, docs, and news, call `web_search` with a concise, high-signal query (`max_results: 5`). The bridge automatically falls back if DuckDuckGo throttles.
+   - For community discussions, hardware/software feedback, or subreddit news, call `reddit_search` or `reddit_browse` directly instead of `site:reddit.com` scraping.
+2. **Verify primary sources with `web_fetch` or `reddit_fetch_post`:**
    - Do not rely solely on search snippets for technical specifications, numbers, or breaking news.
-   - Call `web_fetch` on the top 1–2 authoritative public pages (official docs, release notes, primary reporting) to confirm details.
+   - Call `web_fetch` on the top 1–2 authoritative public pages, or `reddit_fetch_post` on a relevant Reddit post ID/URL to read the full post and top comments.
 3. **Cross-check when needed:**
    - If the first search is ambiguous or incomplete, run one targeted follow-up `web_search` with refined terms rather than guessing.
 4. **Synthesize concisely for voice:**

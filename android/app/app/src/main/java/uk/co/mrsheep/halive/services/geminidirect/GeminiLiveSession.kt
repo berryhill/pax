@@ -177,6 +177,10 @@ class GeminiLiveSession(
     @Volatile
     private var isReconnecting = false
     @Volatile
+    private var hasCompletedInitialSetup = false
+    @Volatile
+    private var lastDisconnectReason: String? = null
+    @Volatile
     private var latestResumptionHandle: String? = null
     @Volatile
     private var pendingSetupComplete: CompletableDeferred<Boolean>? = null
@@ -301,7 +305,7 @@ class GeminiLiveSession(
         // Debug: capture raw received audio to WAV files if enabled
         if (DebugConfig.isSaveReceivedAudioEnabled(context)) {
             receivedAudioRecorder = ReceivedAudioRecorder(context, logger)
-            debugLog("Debug", "Saving received model audio to Downloads/HALive (one WAV per turn)")
+            debugLog("Debug", "Saving received model audio to Downloads/Pax (one WAV per turn)")
         }
 
         try {
@@ -309,6 +313,8 @@ class GeminiLiveSession(
             debugLog("Start", "Starting session with model=$model voice=$voiceName thinkingLevel=$thinkingLevel interruptable=$interruptable tools=${tools.size}")
             isSessionActive = true
             isReconnecting = false
+            hasCompletedInitialSetup = false
+            lastDisconnectReason = null
             latestResumptionHandle = null
 
             savedModel = model
@@ -354,12 +360,22 @@ class GeminiLiveSession(
                 initialSetupDeferred.await()
             }
             pendingSetupComplete = null
-            if (setupCompleted != true) {
-                debugLog("Setup", "Setup failed or timed out within ${SETUP_TIMEOUT_MS}ms. Check WS messages above for errors.", success = false)
-                throw TimeoutException("Setup did not complete within ${SETUP_TIMEOUT_MS}ms")
+            when (setupCompleted) {
+                true -> {
+                    hasCompletedInitialSetup = true
+                    Log.d(TAG, "Setup completed successfully")
+                    debugLog("Setup", "Setup completed successfully")
+                }
+                false -> {
+                    val detail = lastDisconnectReason ?: "Gemini Live closed the connection during setup."
+                    debugLog("Setup", detail, success = false)
+                    throw IllegalStateException(detail)
+                }
+                null -> {
+                    debugLog("Setup", "TIMEOUT: Setup did not complete within ${SETUP_TIMEOUT_MS}ms. Check WS messages above for errors.", success = false)
+                    throw TimeoutException("Setup did not complete within ${SETUP_TIMEOUT_MS}ms")
+                }
             }
-            Log.d(TAG, "Setup completed successfully")
-            debugLog("Setup", "Setup completed successfully")
 
             // Send any pre-buffered audio from wake word detection
             if (!ownsMicrophoneHelper) {
@@ -431,7 +447,8 @@ class GeminiLiveSession(
                 ),
                 sessionResumption = SessionResumptionConfig(handle = resumptionHandle),
                 contextWindowCompression = ContextWindowCompressionConfig(
-                    slidingWindow = SlidingWindow()
+                    triggerTokens = 12_000L,
+                    slidingWindow = SlidingWindow(targetTokens = 6_000L)
                 )
             )
         )
@@ -901,9 +918,18 @@ class GeminiLiveSession(
 
                     is ServerMessage.Disconnected -> {
                         Log.w(TAG, "WebSocket disconnected (code=${message.code}, reason=${message.reason})")
-                        // Immediately unblock any in-flight SetupComplete wait so retry falls back quickly
+                        lastDisconnectReason = if (message.reason.isNotBlank()) {
+                            "Gemini closed connection (${message.code}): ${message.reason}"
+                        } else {
+                            "Gemini closed connection (${message.code})"
+                        }
+                        // Immediately unblock any in-flight SetupComplete wait so setup/retry sees the exact failure
                         pendingSetupComplete?.complete(false)
-                        if (!isReconnecting) {
+                        val isFatalAccountError = message.code == 1007 ||
+                            message.reason.contains("credits are depleted", ignoreCase = true) ||
+                            message.reason.contains("API key not valid", ignoreCase = true) ||
+                            message.reason.contains("quota", ignoreCase = true)
+                        if (hasCompletedInitialSetup && !isReconnecting && !isFatalAccountError) {
                             sessionScope.launch(Dispatchers.IO) {
                                 reconnectSession(
                                     reason = "disconnect (${message.code}: ${message.reason})",

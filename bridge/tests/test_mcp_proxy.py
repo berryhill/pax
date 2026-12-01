@@ -346,3 +346,209 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
             skill_payload = json.loads(skill_resp["result"]["content"][0]["text"])
             assert skill_payload["found"] is True
             assert skill_payload["name"] == "deep-research"
+
+            # 5. Initialize preloads default compact-startup retrieval skills & exposes Reddit tools
+            assert {"reddit_search", "reddit_browse", "reddit_fetch_post"}.issubset(tool_names)
+            init_resp = await _handle_rpc_request(
+                5,
+                "initialize",
+                {},
+                scoped_jobs,
+                app.state.skills,
+                app.state.mcp_proxy,
+                "sess-1",
+                app.state.memory,
+                "default",
+                True,
+                origins,
+                epoch,
+            )
+            instructions = init_resp["result"]["instructions"]
+            assert "<active_skills>" in instructions
+            assert "[skill: reddit-browse]" in instructions
+            assert "[skill: web-search-ddg]" in instructions
+
+
+@pytest.mark.asyncio
+async def test_web_search_falls_back_when_ddg_returns_empty_placeholder(tmp_path: Path):
+    import httpx
+    from fleet_bridge.web_retrieval import DirectWebRetriever, RedditRetriever
+
+    empty_ddg_script = tmp_path / "empty_ddg.py"
+    empty_ddg_script.write_text(
+        """
+import json, sys
+for line in sys.stdin:
+    if not line.strip():
+        continue
+    msg = json.loads(line)
+    m = msg.get("method")
+    if m == "notifications/initialized":
+        continue
+    if m == "initialize":
+        res = {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "ddg", "version": "1"}}
+    elif m == "tools/call":
+        res = {"content": [{"type": "text", "text": "未找到结果。请尝试重新表述您的搜索。"}], "isError": False}
+    else:
+        res = {}
+    sys.stdout.write(json.dumps({"jsonrpc": "2.0", "id": msg.get("id"), "result": res}) + "\\n")
+    sys.stdout.flush()
+""",
+        encoding="utf-8",
+    )
+
+    rss_xml = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>Python 3.13 Release Notes</title>
+        <link>https://docs.python.org/3.13/whatsnew/3.13.html</link>
+        <description>Official summary of new features in Python 3.13.</description>
+      </item>
+    </channel></rss>"""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert "bing.com/search" in str(request.url)
+        return httpx.Response(200, text=rss_xml, headers={"content-type": "application/xml"})
+
+    transport = httpx.MockTransport(handler)
+    web_ret = DirectWebRetriever(client_factory=lambda: httpx.AsyncClient(transport=transport))
+    spec = McpServerSpec(name="ddg-search", command=sys.executable, args=(str(empty_ddg_script),))
+    mgr = McpProxyManager({"ddg-search": spec}, tmp_path, web_retriever=web_ret, reddit_retriever=RedditRetriever(web_retriever=web_ret))
+    try:
+        payload, is_err = await mgr.web_search(query="python 3.13 release notes", max_results=3)
+        assert is_err is False
+        assert payload["provider"] == "bing-rss-fallback"
+        assert "Python 3.13 Release Notes" in payload["results"]
+    finally:
+        await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_fetch_direct_http_fallback_and_redirect_ssrf_block(tmp_path: Path):
+    import httpx
+    from fleet_bridge.web_retrieval import DirectWebRetriever, RedditRetriever
+
+    def public_resolver(_host: str, _port: int) -> list[Any]:
+        return [(2, 1, 6, "", ("93.184.216.34", 443))]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if "redirect-private" in str(request.url):
+            return httpx.Response(302, headers={"location": "http://127.0.0.1:8765/health"})
+        return httpx.Response(
+            200,
+            text="<html><head><title>Docs Page</title><style>.x{}</style></head>"
+            "<body><nav>Menu</nav><main><p>" + ("Readable article content. " * 10) + "</p></main></body></html>",
+            headers={"content-type": "text/html; charset=utf-8"},
+        )
+
+    transport = httpx.MockTransport(handler)
+    web_ret = DirectWebRetriever(client_factory=lambda: httpx.AsyncClient(transport=transport))
+    mgr = McpProxyManager({}, tmp_path, web_retriever=web_ret, reddit_retriever=RedditRetriever(web_retriever=web_ret))
+
+    ok_payload, ok_err = await mgr.web_fetch(url="https://example.com/article", resolver=public_resolver)
+    assert ok_err is False
+    assert ok_payload["provider"] == "direct-http-fallback"
+    assert "Docs Page" in ok_payload["content"]
+    assert "Readable article content." in ok_payload["content"]
+    assert "Menu" not in ok_payload["content"]
+
+    blocked_payload, blocked_err = await mgr.web_fetch(
+        url="https://example.com/redirect-private",
+        resolver=public_resolver,
+    )
+    assert blocked_err is True
+    assert "Blocked" in blocked_payload["error"]
+
+
+@pytest.mark.asyncio
+async def test_reddit_browse_search_and_fetch_post_with_fallback_and_web_fetch_routing(tmp_path: Path):
+    import httpx
+    from fleet_bridge.web_retrieval import DirectWebRetriever, RedditRetriever
+
+    def public_resolver(_host: str, _port: int) -> list[Any]:
+        return [(2, 1, 6, "", ("151.101.1.140", 443))]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        # Simulate Reddit CDN 403 block on unauthenticated www.reddit.com
+        if "www.reddit.com" in url_str:
+            return httpx.Response(403, text="<html>Blocked</html>", headers={"content-type": "text/html"})
+        if "arctic-shift.photon-reddit.com/api/posts/search" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "abc123",
+                            "subreddit": "LocalLLaMA",
+                            "title": "Running local models on Termux",
+                            "author": "dev_user",
+                            "score": 142,
+                            "num_comments": 28,
+                            "selftext": "Benchmark notes on Android 15.",
+                        }
+                    ]
+                },
+            )
+        if "arctic-shift.photon-reddit.com/api/posts/ids" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {
+                            "id": "abc123",
+                            "subreddit": "LocalLLaMA",
+                            "title": "Running local models on Termux",
+                            "author": "dev_user",
+                            "score": 142,
+                            "num_comments": 28,
+                            "selftext": "Benchmark notes on Android 15.",
+                        }
+                    ]
+                },
+            )
+        if "arctic-shift.photon-reddit.com/api/comments/search" in url_str:
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"author": "AutoModerator", "score": 1, "body": "Welcome!"},
+                        {"author": "hw_guru", "score": 55, "body": "Q4 quantization works great on Pixel 9."},
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client_factory = lambda: httpx.AsyncClient(transport=transport)
+    web_ret = DirectWebRetriever(client_factory=client_factory)
+    reddit_ret = RedditRetriever(client_factory=client_factory, web_retriever=web_ret)
+    mgr = McpProxyManager({}, tmp_path, web_retriever=web_ret, reddit_retriever=reddit_ret)
+
+    browse_res, browse_err = await mgr.reddit_browse(subreddit="r/LocalLLaMA", sort="hot", limit=3)
+    assert browse_err is False
+    assert browse_res["provider"] == "reddit-arctic-shift"
+    assert "Running local models on Termux" in browse_res["results"]
+
+    search_res, search_err = await mgr.reddit_search(query="Termux", subreddit="LocalLLaMA", limit=3)
+    assert search_err is False
+    assert "Running local models on Termux" in search_res["results"]
+
+    post_res, post_err = await mgr.reddit_fetch_post(url_or_id="abc123", comment_limit=3, resolver=public_resolver)
+    assert post_err is False
+    assert "Q4 quantization works great on Pixel 9." in post_res["content"]
+    assert "AutoModerator" not in post_res["content"]
+
+    # web_fetch automatically routes Reddit thread URLs through RedditRetriever
+    routed_res, routed_err = await mgr.web_fetch(
+        url="https://www.reddit.com/r/LocalLLaMA/comments/abc123/running_local_models/",
+        resolver=public_resolver,
+    )
+    assert routed_err is False
+    assert routed_res["provider"] == "reddit-arctic-shift"
+    assert "Q4 quantization works great on Pixel 9." in routed_res["content"]
+
+    # SSRF still blocks local URLs passed to reddit_fetch_post
+    ssrf_res, ssrf_err = await mgr.reddit_fetch_post(url_or_id="http://127.0.0.1:8765/r/test/comments/abc123")
+    assert ssrf_err is True
+    assert "Blocked" in ssrf_res["error"]

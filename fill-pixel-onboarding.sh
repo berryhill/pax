@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Fills Voicerr Live onboarding fields on a connected Pixel via ADB.
+# Fills Pax onboarding fields on a connected Pixel via ADB.
 # Reads FLEET_BEARER_TOKEN (and optional GEMINI_API_KEY) from bridge/.env
 # without printing secrets to stdout.
 
@@ -65,7 +65,7 @@ def run_adb(*args: str, check: bool = True) -> str:
     return res.stdout
 
 def dump_nodes() -> dict[str, tuple[int, int]]:
-    remote = "/data/local/tmp/voicerr_ui.xml"
+    remote = "/data/local/tmp/pax_ui.xml"
     run_adb("shell", "uiautomator", "dump", remote)
     xml_text = run_adb("exec-out", "cat", remote)
     run_adb("shell", "rm", "-f", remote, check=False)
@@ -85,7 +85,7 @@ def dump_nodes() -> dict[str, tuple[int, int]]:
 # Check if OnboardingActivity is currently open; if not, reset app config & relaunch cleanly
 resumed = run_adb("shell", "dumpsys", "activity", "activities", check=False)
 if "OnboardingActivity" not in resumed:
-    print("Resetting Voicerr Live config to open Setup screen...")
+    print("Resetting Pax config to open Setup screen...")
     run_adb("shell", "pm", "clear", pkg)
     run_adb("shell", "pm", "grant", pkg, "android.permission.RECORD_AUDIO", check=False)
     run_adb("shell", "pm", "grant", pkg, "android.permission.POST_NOTIFICATIONS", check=False)
