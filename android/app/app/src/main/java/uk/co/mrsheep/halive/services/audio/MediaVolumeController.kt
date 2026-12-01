@@ -232,7 +232,22 @@ class MediaVolumeController(
         val flags = if (showUi) AudioManager.FLAG_SHOW_UI else 0
 
         // 1. Explicit direct stream set on STREAM_MUSIC (never STREAM_VOICE_CALL).
-        backend.setStreamVolume(STREAM_MEDIA, target, flags)
+        try {
+            backend.setStreamVolume(STREAM_MEDIA, target, flags)
+        } catch (e: SecurityException) {
+            val afterErr = getSnapshot()
+            return MediaVolumeResult(
+                applied = false,
+                partial = false,
+                before = before,
+                after = afterErr,
+                targetVolume = target,
+                targetPercent = targetPercent,
+                methodUsed = "failed",
+                callVolumeUnchanged = before.callVolume == afterErr.callVolume,
+                failureReason = "Android denied STREAM_MUSIC volume change (SecurityException): ${e.message ?: "restricted audio policy"}."
+            )
+        }
         val afterSet = getSnapshot()
         if (afterSet.mediaVolume == target) {
             return MediaVolumeResult(
@@ -252,18 +267,35 @@ class MediaVolumeController(
         val maxSteps = (before.mediaMaxVolume - before.mediaMinVolume).coerceAtLeast(1)
         var current = afterSet.mediaVolume
         var stepsRemaining = minOf(abs(target - current), maxSteps)
+        var adjustProgressed = false
         while (current != target && stepsRemaining > 0) {
             val direction = if (target > current) {
                 AudioManager.ADJUST_RAISE
             } else {
                 AudioManager.ADJUST_LOWER
             }
-            backend.adjustStreamVolume(STREAM_MEDIA, direction, flags)
+            try {
+                backend.adjustStreamVolume(STREAM_MEDIA, direction, flags)
+            } catch (e: SecurityException) {
+                val afterErr = getSnapshot()
+                return MediaVolumeResult(
+                    applied = false,
+                    partial = afterErr.mediaVolume != before.mediaVolume,
+                    before = before,
+                    after = afterErr,
+                    targetVolume = target,
+                    targetPercent = targetPercent,
+                    methodUsed = if (adjustProgressed) "adjustStreamVolume" else if (afterSet.mediaVolume != before.mediaVolume) "setStreamVolume" else "failed",
+                    callVolumeUnchanged = before.callVolume == afterErr.callVolume,
+                    failureReason = "Android denied STREAM_MUSIC step adjustment (SecurityException): ${e.message ?: "restricted audio policy"}."
+                )
+            }
             val next = backend.getStreamVolume(STREAM_MEDIA)
                 .coerceIn(before.mediaMinVolume, before.mediaMaxVolume)
             if (next == current) {
                 break
             }
+            adjustProgressed = true
             current = next
             stepsRemaining--
         }
@@ -287,6 +319,13 @@ class MediaVolumeController(
             (target < before.mediaVolume && afterAdjust.mediaVolume < before.mediaVolume) ||
                 (target > before.mediaVolume && afterAdjust.mediaVolume > before.mediaVolume)
 
+        val partialMethod = when {
+            !movedTowardTarget -> "failed"
+            adjustProgressed -> "adjustStreamVolume"
+            afterSet.mediaVolume != before.mediaVolume -> "setStreamVolume"
+            else -> "failed"
+        }
+
         return MediaVolumeResult(
             applied = false,
             partial = movedTowardTarget,
@@ -294,7 +333,7 @@ class MediaVolumeController(
             after = afterAdjust,
             targetVolume = target,
             targetPercent = targetPercent,
-            methodUsed = if (movedTowardTarget) "adjustStreamVolume" else "failed",
+            methodUsed = partialMethod,
             callVolumeUnchanged = callUnchanged,
             failureReason = buildFailureReason(before, afterAdjust, target)
         )

@@ -1124,6 +1124,7 @@ class LiveSessionService : Service(), AppLogger {
                     } else {
                         val snap = controller.getSnapshot()
                         val payload = buildJsonObject {
+                            put("volume_scope", "android_media_stream")
                             put("media_volume", snap.mediaVolume)
                             put("media_min_volume", snap.mediaMinVolume)
                             put("media_max_volume", snap.mediaMaxVolume)
@@ -1146,7 +1147,7 @@ class LiveSessionService : Service(), AppLogger {
             "set_media_volume" to LocalTool(
                 definition = McpTool(
                     name = "set_media_volume",
-                    description = "Adjust the phone's Android media volume (STREAM_MUSIC) explicitly without changing the active voice call volume (STREAM_VOICE_CALL). Provide exactly one of percent (0-100), level (raw stream index), or step (signed integer delta like -1 or +1). Verifies the post-change volume and reports an accurate error if Android/Bluetooth SCO keeps media volume locked during a call.",
+                    description = "Adjust the phone's Android system media volume (STREAM_MUSIC) explicitly without changing the active voice call volume (STREAM_VOICE_CALL). Provide exactly one of percent (0-100), level (raw stream index), or step (signed integer delta like -1 or +1). Verifies the post-change volume and reports an accurate error if Android/Bluetooth SCO keeps media volume locked during a call.",
                     inputSchema = McpInputSchema(
                         type = "object",
                         properties = mapOf(
@@ -1175,15 +1176,16 @@ class LiveSessionService : Service(), AppLogger {
                     val level = arguments["level"]?.jsonPrimitive?.intOrNull
                     val step = arguments["step"]?.jsonPrimitive?.intOrNull
                     val showUi = arguments["show_ui"]?.jsonPrimitive?.booleanOrNull ?: false
+                    val providedTargets = listOfNotNull(percent, level, step).size
                     if (controller == null) {
                         ToolCallResult(
                             isError = true,
                             content = listOf(ToolContent(type = "text", text = """{"error":"AudioManager unavailable"}"""))
                         )
-                    } else if (percent == null && level == null && step == null) {
+                    } else if (providedTargets != 1) {
                         ToolCallResult(
                             isError = true,
-                            content = listOf(ToolContent(type = "text", text = """{"error":"Provide one of percent, level, or step"}"""))
+                            content = listOf(ToolContent(type = "text", text = """{"error":"Provide exactly one of percent, level, or step"}"""))
                         )
                     } else {
                         val result = when {
@@ -1192,6 +1194,7 @@ class LiveSessionService : Service(), AppLogger {
                             else -> controller.setMediaVolumeIndex(level!!, showUi = showUi)
                         }
                         val payload = buildJsonObject {
+                            put("volume_scope", "android_media_stream")
                             put("applied", result.applied)
                             put("partial", result.partial)
                             put("method_used", result.methodUsed)

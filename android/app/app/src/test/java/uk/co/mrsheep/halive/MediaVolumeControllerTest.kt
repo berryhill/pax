@@ -23,7 +23,9 @@ class MediaVolumeControllerTest {
         var scoActive: Boolean = true,
         var commDevice: String? = "bluetooth_sco",
         var ignoreSetStreamVolume: Boolean = false,
-        var ignoreAdjustStreamVolume: Boolean = false
+        var ignoreAdjustStreamVolume: Boolean = false,
+        var partialSetTargetOverride: Int? = null,
+        var throwSecurityOnSet: Boolean = false
     ) : AudioVolumeBackend {
 
         val mutatedStreams = mutableListOf<Int>()
@@ -50,9 +52,11 @@ class MediaVolumeControllerTest {
         override fun setStreamVolume(streamType: Int, index: Int, flags: Int) {
             setCalls++
             mutatedStreams.add(streamType)
+            if (throwSecurityOnSet) throw SecurityException("DND policy denied")
             if (ignoreSetStreamVolume) return
             if (streamType == AudioManager.STREAM_MUSIC) {
-                mediaVolume = index.coerceIn(mediaMin, mediaMax)
+                val applied = partialSetTargetOverride ?: index
+                mediaVolume = applied.coerceIn(mediaMin, mediaMax)
             } else if (streamType == AudioManager.STREAM_VOICE_CALL) {
                 callVolume = index.coerceIn(0, callMax)
             }
@@ -207,5 +211,77 @@ class MediaVolumeControllerTest {
         assertTrue(snap.isInCommunicationMode)
         assertTrue(snap.bluetoothScoActive)
         assertEquals("ble_headset", snap.communicationDevice)
+    }
+
+    @Test
+    fun noopWhenAlreadyAtTargetVolumeMakesZeroMutations() {
+        val backend = FakeAudioVolumeBackend(mediaVolume = 13, mediaMax = 25, callVolume = 5)
+        val result = MediaVolumeController(backend).setMediaVolumePercent(50)
+
+        assertTrue(result.applied)
+        assertFalse(result.partial)
+        assertEquals("noop", result.methodUsed)
+        assertEquals(0, backend.setCalls)
+        assertEquals(0, backend.adjustCalls)
+        assertTrue(result.callVolumeUnchanged)
+    }
+
+    @Test
+    fun securityExceptionReturnsCleanFailureWithoutThrowing() {
+        val backend = FakeAudioVolumeBackend(
+            mediaVolume = 25,
+            mediaMax = 25,
+            callVolume = 5,
+            throwSecurityOnSet = true
+        )
+        val result = MediaVolumeController(backend).setMediaVolumePercent(50)
+
+        assertFalse(result.applied)
+        assertFalse(result.partial)
+        assertEquals("failed", result.methodUsed)
+        assertTrue(result.callVolumeUnchanged)
+        assertNotNull(result.failureReason)
+        assertTrue(result.failureReason!!.contains("SecurityException"))
+    }
+
+    @Test
+    fun partialSetStreamVolumeMoveReportsSetStreamVolumeMethodAccurately() {
+        val backend = FakeAudioVolumeBackend(
+            mediaVolume = 25,
+            mediaMax = 25,
+            callVolume = 5,
+            partialSetTargetOverride = 20,
+            ignoreAdjustStreamVolume = true
+        )
+        val result = MediaVolumeController(backend).setMediaVolumePercent(50)
+
+        assertFalse(result.applied)
+        assertTrue(result.partial)
+        assertEquals(20, result.after.mediaVolume)
+        assertEquals("setStreamVolume", result.methodUsed)
+        assertTrue(result.callVolumeUnchanged)
+        assertNotNull(result.failureReason)
+        assertTrue(result.failureReason!!.contains("25/25 to 20/25"))
+    }
+
+    @Test
+    fun builtInSpeaker15StepScaleWorksInNormalMode() {
+        val backend = FakeAudioVolumeBackend(
+            mediaVolume = 15,
+            mediaMax = 15,
+            callVolume = 4,
+            audioMode = AudioManager.MODE_NORMAL,
+            scoActive = false,
+            commDevice = "builtin_speaker"
+        )
+        val result = MediaVolumeController(backend).setMediaVolumePercent(50)
+
+        assertTrue(result.applied)
+        assertEquals(8, result.targetVolume)
+        assertEquals(8, result.after.mediaVolume)
+        assertEquals("MODE_NORMAL", result.after.audioMode)
+        assertFalse(result.after.isInCommunicationMode)
+        assertFalse(result.after.bluetoothScoActive)
+        assertTrue(result.callVolumeUnchanged)
     }
 }
