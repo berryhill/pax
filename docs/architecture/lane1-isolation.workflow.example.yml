@@ -1,0 +1,42 @@
+name: Lane 1 Isolation & Regression
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+jobs:
+  lane1-isolation:
+    name: Verify Lane 1 Isolation & Independent Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Static Lane 1 isolation checks
+        run: ./scripts/check-lane1-isolation.sh
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Run bridge tests (without Pipecat installed)
+        working-directory: bridge
+        run: uv run pytest tests
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Run Android Lane 1 unit tests
+        working-directory: android/app
+        run: ./gradlew :app:testNowakeDebugUnitTest

@@ -13,6 +13,7 @@
   - Turn-aware `sendTextWhenIdle()` queue for SSE push-back so updates never cut off active speech.
   - Hardware `AcousticEchoCanceler` + `NoiseSuppressor` and tuned Gemini Live VAD (`START_SENSITIVITY_LOW`, `END_SENSITIVITY_LOW`, `silence_duration_ms=1000`, `TURN_INCLUDES_ONLY_ACTIVITY`).
   - Dynamic MCP `InitializeResult.instructions` injected into the session prompt on startup.
+- `docs/architecture/dual-lane-architecture.md` — Dual-Lane Architecture ADR & Lane 1 protection contract ([Epic #79](https://github.com/berryhill/pax/issues/79)): preserves **Lane 1 (`Gemini Direct`)** untouched while introducing **Lane 2 (`Pipecat Multi-Model`)** as an independent Linux/macOS server-mediated media plane (`pipecat-server/`).
 
 ## Quick Start
 
