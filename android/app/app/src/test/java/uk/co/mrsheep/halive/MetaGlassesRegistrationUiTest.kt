@@ -104,4 +104,15 @@ class MetaGlassesRegistrationUiTest {
         assertTrue(failure.recoveryInstruction.contains("Register Meta Glasses"))
         assertTrue(failure.recoveryInstruction.contains("Meta AI app"))
     }
+
+    @Test
+    fun `bridge delivery status formats paired HTTP(S) targets and pending outbox count`() {
+        val unconfigured = MetaGlassesUiFormatter.formatBridgeDeliveryStatus(emptyList(), pendingOutboxCount = 0)
+        assertTrue(unconfigured.contains("Not configured"))
+        assertTrue(unconfigured.contains("Ed25519 HTTP(S)"))
+
+        val ready = MetaGlassesUiFormatter.formatBridgeDeliveryStatus(listOf("Workstation", "Laptop"), pendingOutboxCount = 2)
+        assertTrue(ready.contains("Ed25519 HTTP(S) ready via Workstation, Laptop"))
+        assertTrue(ready.contains("2 pending in outbox"))
+    }
 }

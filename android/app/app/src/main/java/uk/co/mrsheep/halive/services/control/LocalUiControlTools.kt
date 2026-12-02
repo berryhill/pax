@@ -466,7 +466,7 @@ object LocalUiControlToolProvider {
         "capture_glasses_photo" to LocalTool(
             definition = McpTool(
                 name = "capture_glasses_photo",
-                description = "Capture a single still photo from paired Ray-Ban Meta glasses locally on the Pixel, pair it with an optional spoken caption, and queue it for atomic SSH delivery to the fleet inbox. Works locally even when the fleet bridge is unreachable.",
+                description = "Capture a single still photo from paired Ray-Ban Meta glasses locally on the Pixel, pair it with an optional spoken caption, and queue it for Ed25519-authenticated HTTP(S) upload to a paired fleet bridge. Works locally even when paired bridges are temporarily unreachable.",
                 inputSchema = McpInputSchema(
                     type = "object",
                     properties = mapOf(

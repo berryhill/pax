@@ -2,22 +2,25 @@
   "agents": [
     {
       "name": "alice-ops",
+      "kind": "hermes",
       "profile": "alice-ops",
       "aliases": ["alice"],
-      "description": "Direct remote Hermes specialist profile 'alice-ops' over SSH."
+      "description": "Local Hermes specialist profile 'alice-ops'."
     },
     {
       "name": "bob-research",
+      "kind": "hermes",
       "profile": "bob-research",
       "aliases": ["bob"],
-      "description": "Direct remote Hermes specialist profile 'bob-research' over SSH."
+      "description": "Local Hermes specialist profile 'bob-research'."
     },
     {
       "name": "carol-review",
+      "kind": "hermes",
       "profile": "carol-review",
       "aliases": ["carol"],
       "requires_approval": true,
-      "description": "Direct remote Hermes specialist profile 'carol-review' over SSH (manual approval mode)."
+      "description": "Local Hermes specialist profile 'carol-review' (manual approval mode)."
     }
   ]
 }

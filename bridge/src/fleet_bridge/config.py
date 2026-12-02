@@ -17,7 +17,20 @@ TERMUX_DEPRECATION_WARNING = (
     "over Ed25519 QR onboarding; standard Linux/macOS loopback (127.0.0.1:8765) remains "
     "supported for local development and tests."
 )
-SAFE_REMOTE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SAFE_AGENT_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+LEGACY_SSH_ENV_VARS: tuple[str, ...] = (
+    "FLEET_REMOTE_SSH_HOST",
+    "FLEET_REMOTE_AGENT_NAME",
+    "FLEET_REMOTE_HERMES_BIN",
+    "FLEET_REMOTE_AGY_NAME",
+    "FLEET_REMOTE_AGY_BIN",
+    "FLEET_REMOTE_AGY_WORKDIR",
+    "FLEET_REMOTE_AGY_SKIP_PERMISSIONS",
+    "FLEET_REMOTE_AGY_AGENT",
+    "FLEET_REMOTE_PROFILES",
+    "FLEET_REMOTE_DISCOVER_PROFILES",
+)
 
 
 def is_termux() -> bool:
@@ -36,20 +49,21 @@ def warn_if_termux_deprecated(termux_mode: bool | None = None) -> bool:
     return detected
 
 
-def validate_remote_identifier(value: str, *, kind: str = "identifier") -> str:
+def validate_agent_identifier(value: str, *, kind: str = "identifier") -> str:
     """Validate a safe agent or Hermes profile identifier."""
     cleaned = str(value).strip()
-    if not cleaned or not SAFE_REMOTE_IDENTIFIER_RE.match(cleaned):
+    if not cleaned or not SAFE_AGENT_IDENTIFIER_RE.match(cleaned):
         raise ValueError(f"Invalid {kind}: {value!r}")
     return cleaned
 
 
 @dataclass(frozen=True)
-class RemoteAgentSpec:
+class LocalAgentSpec:
+    """Definition for a local specialist agent (Hermes profile or local agy profile)."""
+
     name: str
+    kind: str = "hermes"
     profile: str | None = None
-    ssh_host: str = ""
-    remote_bin: str = ""
     aliases: tuple[str, ...] = ()
     description: str = ""
     workdir: str = ""
@@ -58,13 +72,21 @@ class RemoteAgentSpec:
     requires_approval: bool = False
     gateway_only: bool = False
     timeout_sec: int | None = None
+    effort: str = ""
+    skip_permissions: bool | None = None
+    agy_agent: str = ""
+
+
+_RESERVED_SHORT_ALIASES: frozenset[str] = frozenset(
+    {"hermes", "agy", "doer", "worker", "default"}
+)
 
 
 def _attach_unambiguous_short_aliases(
-    specs: list[RemoteAgentSpec],
-) -> tuple[RemoteAgentSpec, ...]:
+    specs: list[LocalAgentSpec],
+) -> tuple[LocalAgentSpec, ...]:
     """Add unambiguous first-segment short aliases (e.g. 'alice' -> 'alice-ops')."""
-    canonical_names = {s.name.lower() for s in specs}
+    canonical_names = {s.name.lower() for s in specs} | _RESERVED_SHORT_ALIASES
     explicit_aliases = {a.lower() for s in specs for a in s.aliases}
     first_token_counts: dict[str, int] = {}
     candidates: dict[int, str] = {}
@@ -74,12 +96,12 @@ def _attach_unambiguous_short_aliases(
         if len(parts) < 2:
             continue
         short = parts[0].strip().lower()
-        if len(short) < 2 or not SAFE_REMOTE_IDENTIFIER_RE.match(short):
+        if len(short) < 2 or not SAFE_AGENT_IDENTIFIER_RE.match(short):
             continue
         first_token_counts[short] = first_token_counts.get(short, 0) + 1
         candidates[idx] = short
 
-    result: list[RemoteAgentSpec] = []
+    result: list[LocalAgentSpec] = []
     for idx, spec in enumerate(specs):
         short = candidates.get(idx)
         if (
@@ -90,11 +112,10 @@ def _attach_unambiguous_short_aliases(
         ):
             merged_aliases = tuple(dict.fromkeys([*spec.aliases, short]))
             result.append(
-                RemoteAgentSpec(
+                LocalAgentSpec(
                     name=spec.name,
+                    kind=spec.kind,
                     profile=spec.profile,
-                    ssh_host=spec.ssh_host,
-                    remote_bin=spec.remote_bin,
                     aliases=merged_aliases,
                     description=spec.description,
                     workdir=spec.workdir,
@@ -103,6 +124,9 @@ def _attach_unambiguous_short_aliases(
                     requires_approval=spec.requires_approval,
                     gateway_only=spec.gateway_only,
                     timeout_sec=spec.timeout_sec,
+                    effort=spec.effort,
+                    skip_permissions=spec.skip_permissions,
+                    agy_agent=spec.agy_agent,
                 )
             )
         else:
@@ -110,19 +134,14 @@ def _attach_unambiguous_short_aliases(
     return tuple(result)
 
 
-def parse_remote_profiles_env(
-    raw: str,
-    *,
-    default_ssh_host: str = "",
-    default_remote_bin: str = "~/.local/bin/hermes",
-) -> tuple[RemoteAgentSpec, ...]:
-    """Parse FLEET_REMOTE_PROFILES env var into RemoteAgentSpec entries.
+def parse_local_profiles_env(raw: str) -> tuple[LocalAgentSpec, ...]:
+    """Parse FLEET_LOCAL_PROFILES env var into LocalAgentSpec entries.
 
-    Supports comma-separated profile names or 'alias=profile' / 'alias:profile' pairs:
-      FLEET_REMOTE_PROFILES="alice-ops,bob-research,dave"
-      FLEET_REMOTE_PROFILES="alice=alice-ops,carol=carol-review"
+    Supports comma-separated local Hermes profile names or 'alias=profile' / 'alias:profile' pairs:
+      FLEET_LOCAL_PROFILES="alice-ops,bob-research,dave"
+      FLEET_LOCAL_PROFILES="alice=alice-ops,carol=carol-review"
     """
-    specs: list[RemoteAgentSpec] = []
+    specs: list[LocalAgentSpec] = []
     for token in (raw or "").split(","):
         item = token.strip()
         if not item:
@@ -130,35 +149,33 @@ def parse_remote_profiles_env(
         explicit_alias: str | None = None
         if "=" in item:
             alias_part, profile_part = item.split("=", 1)
-            explicit_alias = validate_remote_identifier(alias_part, kind="agent alias").lower()
-            profile = validate_remote_identifier(profile_part, kind="Hermes profile")
+            explicit_alias = validate_agent_identifier(alias_part, kind="agent alias").lower()
+            profile = validate_agent_identifier(profile_part, kind="Hermes profile")
         elif ":" in item:
             alias_part, profile_part = item.split(":", 1)
-            explicit_alias = validate_remote_identifier(alias_part, kind="agent alias").lower()
-            profile = validate_remote_identifier(profile_part, kind="Hermes profile")
+            explicit_alias = validate_agent_identifier(alias_part, kind="agent alias").lower()
+            profile = validate_agent_identifier(profile_part, kind="Hermes profile")
         else:
-            profile = validate_remote_identifier(item, kind="Hermes profile")
+            profile = validate_agent_identifier(item, kind="Hermes profile")
 
         aliases = (explicit_alias,) if explicit_alias and explicit_alias != profile.lower() else ()
         specs.append(
-            RemoteAgentSpec(
+            LocalAgentSpec(
                 name=profile,
+                kind="hermes",
                 profile=profile,
-                ssh_host=default_ssh_host,
-                remote_bin=default_remote_bin,
                 aliases=aliases,
             )
         )
     return _attach_unambiguous_short_aliases(specs)
 
 
-def load_remote_agents_file(
-    path: Path,
-    *,
-    default_ssh_host: str = "",
-    default_remote_bin: str = "~/.local/bin/hermes",
-) -> tuple[RemoteAgentSpec, ...]:
-    """Load structured remote fleet agent definitions from a JSON file."""
+def load_local_agents_file(path: Path) -> tuple[LocalAgentSpec, ...]:
+    """Load structured local fleet agent definitions from a JSON file (zero SSH).
+
+    Legacy entries specifying ``ssh_host`` (or ``kind`` set to ``remote_hermes`` /
+    ``remote_agy``) are skipped with a clear deprecation warning instead of failing startup.
+    """
     payload = json.loads(path.read_text(encoding="utf-8"))
     if isinstance(payload, dict):
         raw_agents = payload.get("agents", [])
@@ -170,47 +187,76 @@ def load_remote_agents_file(
     if not isinstance(raw_agents, list):
         raise ValueError(f"'agents' in {path} must be a JSON array")
 
-    specs: list[RemoteAgentSpec] = []
+    specs: list[LocalAgentSpec] = []
     for entry in raw_agents:
         if not isinstance(entry, dict):
-            raise ValueError(f"Each remote agent entry in {path} must be a JSON object")
+            raise ValueError(f"Each local agent entry in {path} must be a JSON object")
         if entry.get("enabled", True) is False:
             continue
 
+        raw_kind = str(entry.get("kind") or "hermes").strip().lower()
+        legacy_ssh_host = str(entry.get("ssh_host") or "").strip()
+        if legacy_ssh_host or raw_kind in ("remote_hermes", "remote_agy"):
+            entry_label = entry.get("name") or entry.get("profile") or "<unnamed>"
+            logger.warning(
+                "Skipping deprecated SSH relay agent %r in %s (ssh_host=%r, kind=%r). "
+                "SSH relay routing has been removed — run `pax-fleet-bridge` directly on that "
+                "workstation and pair it with Pax via `pax-bridge pair`.",
+                entry_label,
+                path,
+                legacy_ssh_host,
+                raw_kind,
+            )
+            continue
+
+        if raw_kind not in ("hermes", "agy"):
+            raise ValueError(f"Unsupported local agent kind {raw_kind!r} in {path}; expected 'hermes' or 'agy'")
+
         raw_name = entry.get("name") or entry.get("profile")
         if not raw_name:
-            raise ValueError(f"Remote agent entry in {path} requires 'name' or 'profile'")
-        name = validate_remote_identifier(str(raw_name), kind="agent name")
+            raise ValueError(f"Local agent entry in {path} requires 'name' or 'profile'")
+        name = validate_agent_identifier(str(raw_name), kind="agent name")
 
-        if "profile" in entry:
-            raw_profile = entry["profile"]
+        if raw_kind == "hermes":
+            if "profile" in entry:
+                raw_profile = entry["profile"]
+                profile = (
+                    validate_agent_identifier(str(raw_profile), kind="Hermes profile")
+                    if raw_profile not in (None, "")
+                    else None
+                )
+            else:
+                profile = name
+        else:
+            raw_profile = entry.get("profile")
             profile = (
-                validate_remote_identifier(str(raw_profile), kind="Hermes profile")
+                validate_agent_identifier(str(raw_profile), kind="agent profile")
                 if raw_profile not in (None, "")
                 else None
             )
-        else:
-            profile = name
 
         raw_aliases = entry.get("aliases") or []
         if isinstance(raw_aliases, str):
             raw_aliases = [raw_aliases]
         aliases_list: list[str] = []
         for a in raw_aliases:
-            cleaned_alias = validate_remote_identifier(str(a), kind="agent alias").lower()
+            cleaned_alias = validate_agent_identifier(str(a), kind="agent alias").lower()
             if cleaned_alias != name.lower() and cleaned_alias not in aliases_list:
                 aliases_list.append(cleaned_alias)
 
-        ssh_host = str(entry.get("ssh_host") or default_ssh_host).strip()
-        remote_bin = str(
-            entry.get("remote_bin") or entry.get("remote_hermes_bin") or default_remote_bin
-        ).strip()
+        if entry.get("remote_bin") or entry.get("remote_hermes_bin"):
+            logger.warning(
+                "Ignoring deprecated remote_bin/remote_hermes_bin field on local agent %r in %s.",
+                name,
+                path,
+            )
+
         description = str(entry.get("description") or "").strip()
         workdir = str(entry.get("workdir") or "").strip()
 
         raw_session = entry.get("session_prefix")
         session_prefix = (
-            validate_remote_identifier(str(raw_session), kind="session prefix")
+            validate_agent_identifier(str(raw_session), kind="session prefix")
             if raw_session not in (None, "")
             else None
         )
@@ -219,13 +265,16 @@ def load_remote_agents_file(
         gateway_only = bool(entry.get("gateway_only", False))
         raw_timeout = entry.get("timeout_sec")
         timeout_sec = int(raw_timeout) if raw_timeout is not None else None
+        effort = str(entry.get("effort") or "").strip().lower()
+        raw_skip_perms = entry.get("skip_permissions")
+        skip_permissions = bool(raw_skip_perms) if isinstance(raw_skip_perms, bool) else None
+        agy_agent = str(entry.get("agent") or entry.get("agy_agent") or "").strip()
 
         specs.append(
-            RemoteAgentSpec(
+            LocalAgentSpec(
                 name=name,
+                kind=raw_kind,
                 profile=profile,
-                ssh_host=ssh_host,
-                remote_bin=remote_bin,
                 aliases=tuple(aliases_list),
                 description=description,
                 workdir=workdir,
@@ -234,14 +283,17 @@ def load_remote_agents_file(
                 requires_approval=requires_approval,
                 gateway_only=gateway_only,
                 timeout_sec=timeout_sec,
+                effort=effort,
+                skip_permissions=skip_permissions,
+                agy_agent=agy_agent,
             )
         )
     return _attach_unambiguous_short_aliases(specs)
 
 
-def merge_remote_agent_specs(*groups: tuple[RemoteAgentSpec, ...]) -> tuple[RemoteAgentSpec, ...]:
-    """Merge multiple RemoteAgentSpec groups, keeping the first definition per lowercase name."""
-    merged: list[RemoteAgentSpec] = []
+def merge_local_agent_specs(*groups: tuple[LocalAgentSpec, ...]) -> tuple[LocalAgentSpec, ...]:
+    """Merge multiple LocalAgentSpec groups, keeping the first definition per lowercase name."""
+    merged: list[LocalAgentSpec] = []
     seen: set[str] = set()
     for group in groups:
         for spec in group:
@@ -251,6 +303,21 @@ def merge_remote_agent_specs(*groups: tuple[RemoteAgentSpec, ...]) -> tuple[Remo
             seen.add(key)
             merged.append(spec)
     return _attach_unambiguous_short_aliases(merged)
+
+
+def _warn_legacy_ssh_env_vars() -> list[str]:
+    """Detect and warn on deprecated FLEET_REMOTE_* SSH relay environment variables."""
+    present = [var for var in LEGACY_SSH_ENV_VARS if os.environ.get(var, "").strip()]
+    if present:
+        logger.warning(
+            "Deprecated SSH relay environment variable(s) detected and ignored: %s. "
+            "Pax now uses direct multi-bridge connections with zero SSH relays. "
+            "Run `pax-fleet-bridge` directly on each workstation and pair it via `pax-bridge pair`, "
+            "and use `FLEET_LOCAL_PROFILES`, `FLEET_DISCOVER_LOCAL_PROFILES=1`, or local `fleet_agents.json` "
+            "for local specialist profiles.",
+            ", ".join(present),
+        )
+    return present
 
 
 @dataclass(frozen=True)
@@ -274,20 +341,13 @@ class BridgeConfig:
     agy_effort: str = "low"
     agy_skip_permissions: bool = False
     agy_agent: str = ""
-    remote_ssh_host: str = ""
-    remote_agent_name: str = "remote_hermes"
-    remote_hermes_bin: str = "~/.local/bin/hermes"
-    remote_agy_name: str = "agy_workstation"
-    remote_agy_bin: str = ""
-    remote_agy_workdir: str = ""
-    remote_agy_skip_permissions: bool = False
-    remote_agy_agent: str = ""
     fleet_agents_file: Path | None = None
-    remote_agents: tuple[RemoteAgentSpec, ...] = field(default_factory=tuple)
-    remote_discover_profiles: bool = False
+    local_agents: tuple[LocalAgentSpec, ...] = field(default_factory=tuple)
+    discover_local_profiles: bool = False
     skill_dirs: tuple[tuple[str, Path], ...] = field(default_factory=tuple)
     mcp_servers_file: Path | None = None
     data_dir: Path | None = None
+    captures_dir: Path | None = None
     termux_mode: bool = False
     heartbeat_interval_sec: int = 15
     max_job_history: int = 50
@@ -306,6 +366,8 @@ class BridgeConfig:
         # Load local .env if present (without overriding existing env vars)
         if load_dotenv:
             _load_dotenv_if_present()
+
+        _warn_legacy_ssh_env_vars()
 
         termux = is_termux()
         if termux:
@@ -342,14 +404,14 @@ class BridgeConfig:
             else resolve_default_data_dir()
         )
 
+        raw_captures_dir = os.environ.get("FLEET_CAPTURES_DIR", "").strip()
+        captures_dir: Path | None = (
+            Path(raw_captures_dir).expanduser() if raw_captures_dir else None
+        )
+
         default_host = "127.0.0.1" if termux else "0.0.0.0"
         agy_bin = os.environ.get("AGY_BIN", "agy")
         default_enable_agy = "1" if (not termux or shutil.which(agy_bin)) else "0"
-
-        remote_ssh_host = os.environ.get("FLEET_REMOTE_SSH_HOST", "").strip()
-        remote_hermes_bin = os.environ.get(
-            "FLEET_REMOTE_HERMES_BIN", "~/.local/bin/hermes"
-        ).strip()
 
         raw_agents_file = os.environ.get("FLEET_AGENTS_FILE", "").strip()
         if raw_agents_file:
@@ -358,33 +420,32 @@ class BridgeConfig:
             default_agents_file = bridge_root / "fleet_agents.json"
             fleet_agents_file = default_agents_file if default_agents_file.is_file() else None
 
-        file_specs: tuple[RemoteAgentSpec, ...] = ()
+        file_specs: tuple[LocalAgentSpec, ...] = ()
         if fleet_agents_file is not None and fleet_agents_file.is_file():
             try:
-                file_specs = load_remote_agents_file(
-                    fleet_agents_file,
-                    default_ssh_host=remote_ssh_host,
-                    default_remote_bin=remote_hermes_bin,
-                )
+                file_specs = load_local_agents_file(fleet_agents_file)
             except Exception as exc:
                 logger.warning("Failed to load %s: %s", fleet_agents_file, exc)
 
-        env_profiles_raw = os.environ.get("FLEET_REMOTE_PROFILES", "").strip()
-        env_specs: tuple[RemoteAgentSpec, ...] = ()
+        env_profiles_raw = os.environ.get("FLEET_LOCAL_PROFILES", "").strip()
+        env_specs: tuple[LocalAgentSpec, ...] = ()
         if env_profiles_raw:
             try:
-                env_specs = parse_remote_profiles_env(
-                    env_profiles_raw,
-                    default_ssh_host=remote_ssh_host,
-                    default_remote_bin=remote_hermes_bin,
-                )
+                env_specs = parse_local_profiles_env(env_profiles_raw)
             except Exception as exc:
-                logger.warning("Failed to parse FLEET_REMOTE_PROFILES: %s", exc)
+                logger.warning("Failed to parse FLEET_LOCAL_PROFILES: %s", exc)
 
-        remote_agents = merge_remote_agent_specs(file_specs, env_specs)
-        remote_discover_profiles = os.environ.get(
-            "FLEET_REMOTE_DISCOVER_PROFILES", "0"
-        ).lower() in ("1", "true", "yes")
+        local_agents = merge_local_agent_specs(file_specs, env_specs)
+        raw_discover_local = (
+            os.environ.get("FLEET_DISCOVER_LOCAL_PROFILES")
+            if "FLEET_DISCOVER_LOCAL_PROFILES" in os.environ
+            else os.environ.get("FLEET_LOCAL_DISCOVER_PROFILES", "0")
+        )
+        discover_local_profiles = (raw_discover_local or "0").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
 
         bearer_token = os.environ.get("FLEET_BEARER_TOKEN", "").strip()
         raw_update_channel = os.environ.get("FLEET_UPDATE_CHANNEL", "main").strip().lower()
@@ -426,26 +487,13 @@ class BridgeConfig:
             agy_skip_permissions=os.environ.get("AGY_SKIP_PERMISSIONS", "0").lower()
             in ("1", "true", "yes"),
             agy_agent=os.environ.get("AGY_AGENT", "").strip(),
-            remote_ssh_host=remote_ssh_host,
-            remote_agent_name=os.environ.get("FLEET_REMOTE_AGENT_NAME", "remote_hermes").strip()
-            or "remote_hermes",
-            remote_hermes_bin=remote_hermes_bin,
-            remote_agy_name=os.environ.get("FLEET_REMOTE_AGY_NAME", "agy_workstation").strip()
-            or "agy_workstation",
-            remote_agy_bin=os.environ.get("FLEET_REMOTE_AGY_BIN", "").strip(),
-            remote_agy_workdir=os.environ.get("FLEET_REMOTE_AGY_WORKDIR", "").strip(),
-            remote_agy_skip_permissions=os.environ.get(
-                "FLEET_REMOTE_AGY_SKIP_PERMISSIONS",
-                os.environ.get("AGY_SKIP_PERMISSIONS", "0"),
-            ).lower()
-            in ("1", "true", "yes"),
-            remote_agy_agent=os.environ.get("FLEET_REMOTE_AGY_AGENT", "").strip(),
             fleet_agents_file=fleet_agents_file,
-            remote_agents=remote_agents,
-            remote_discover_profiles=remote_discover_profiles,
+            local_agents=local_agents,
+            discover_local_profiles=discover_local_profiles,
             skill_dirs=parsed_skill_dirs,
             mcp_servers_file=mcp_servers_file,
             data_dir=data_dir,
+            captures_dir=captures_dir,
             termux_mode=termux,
             heartbeat_interval_sec=int(os.environ.get("FLEET_HEARTBEAT_SEC", "15")),
             max_job_history=int(os.environ.get("FLEET_MAX_JOB_HISTORY", "50")),

@@ -594,6 +594,14 @@
                     android:layout_height="wrap_content"
                     android:text="Checking for paired Meta glasses..."
                     android:textSize="14sp"
+                    android:layout_marginBottom="6dp" />
+
+                <TextView
+                    android:id="@+id/metaGlassesDeliveryStatusText"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:text="Bridge delivery: Checking paired bridges..."
+                    android:textSize="13sp"
                     android:layout_marginBottom="12dp" />
 
                 <LinearLayout

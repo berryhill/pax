@@ -12,7 +12,6 @@ import uk.co.mrsheep.halive.core.DebugConfig
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
-import uk.co.mrsheep.halive.core.GlassesSshConfig
 import uk.co.mrsheep.halive.core.HAConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.PerformanceMode
@@ -60,7 +59,6 @@ class AndroidAppControlRuntime(
         return buildList {
             GeminiConfig.getApiKey(context)?.takeIf { it.isNotBlank() }?.let { add(it) }
             addAll(FleetConfig.getAllBearerTokens(context))
-            GlassesSshConfig.getPrivateKeyForRedaction(context)?.let { add(it) }
             oauth?.accessToken?.takeIf { it.isNotBlank() }?.let { add(it) }
             oauth?.refreshToken?.takeIf { it.isNotBlank() }?.let { add(it) }
         }

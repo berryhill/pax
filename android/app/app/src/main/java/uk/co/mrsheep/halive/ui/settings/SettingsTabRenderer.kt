@@ -1526,9 +1526,20 @@ class SettingsTabRenderer(
         val devicesText = TextView(context).apply {
             text = "Checking for paired Meta glasses..."
             textSize = 12f
-            setPadding(0, 2, 0, 8)
+            setPadding(0, 2, 0, 6)
         }
         col.addView(devicesText)
+
+        val app = context.applicationContext as HAGeminiApp
+        val enabledBridgeNames = FleetConfig.getEnabledBridges(context)
+            .map { it.name.ifBlank { it.bridgeId } }
+        val pendingCaptures = runCatching { app.glassesCaptureStore.listPendingRecords().size }.getOrDefault(0)
+        val deliveryStatusText = TextView(context).apply {
+            text = MetaGlassesUiFormatter.formatBridgeDeliveryStatus(enabledBridgeNames, pendingCaptures)
+            textSize = 12f
+            setPadding(0, 0, 0, 8)
+        }
+        col.addView(deliveryStatusText)
 
         var currentRegState = RegistrationState.UNAVAILABLE
         var lastError: String? = null

@@ -13,18 +13,16 @@ from typing import Any, Literal
 
 from .config import (
     BridgeConfig,
-    RemoteAgentSpec,
+    LocalAgentSpec,
     _attach_unambiguous_short_aliases,
-    validate_remote_identifier,
+    validate_agent_identifier,
 )
 
 logger = logging.getLogger(__name__)
 
 RUNTIME_CONFIG_FILENAME = "runtime_config.json"
-RUNTIME_CONFIG_VERSION = 1
+RUNTIME_CONFIG_VERSION = 2
 
-# Strict hostname / SSH alias validator: no whitespace, no shell metacharacters, cannot start with '-'
-SAFE_SSH_HOST_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9@._-]{0,127}$")
 SAFE_MODEL_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:/-]{0,127}$")
 CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 
@@ -37,11 +35,10 @@ TIER_0_KEYS: frozenset[str] = frozenset(
         "host",
         "port",
         "data_dir",
+        "captures_dir",
         "workdir",
         "hermes_bin",
         "agy_bin",
-        "remote_hermes_bin",
-        "remote_agy_bin",
         "skill_dirs",
         "mcp_servers_file",
         "fleet_agents_file",
@@ -188,7 +185,7 @@ CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
         tier=1,
         min_value=60,
         max_value=7200,
-        description="Timeout in seconds for local/remote agy CLI dispatches (1 min - 2 hours).",
+        description="Timeout in seconds for local agy CLI dispatches (1 min - 2 hours).",
     ),
     "hermes_run_budget_sec": ConfigFieldSpec(
         key="hermes_run_budget_sec",
@@ -196,14 +193,14 @@ CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
         tier=1,
         min_value=30,
         max_value=3600,
-        description="Execution budget in seconds for Hermes agent runs (30 sec - 1 hour).",
+        description="Execution budget in seconds for local Hermes agent runs (30 sec - 1 hour).",
     ),
     "agy_effort": ConfigFieldSpec(
         key="agy_effort",
         value_type="enum",
         tier=1,
         choices=("low", "medium", "high"),
-        description="Reasoning effort level for agy CLI dispatches.",
+        description="Reasoning effort level for local agy CLI dispatches.",
     ),
     "heartbeat_interval_sec": ConfigFieldSpec(
         key="heartbeat_interval_sec",
@@ -294,21 +291,6 @@ CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
         tier=2,
         description="Allow local agy CLI to run with autonomous edit/shell permissions.",
     ),
-    "remote_agy_skip_permissions": ConfigFieldSpec(
-        key="remote_agy_skip_permissions",
-        value_type="bool",
-        tier=2,
-        description="Allow remote agy CLI to run with autonomous edit/shell permissions.",
-    ),
-    "remote_ssh_host": ConfigFieldSpec(
-        key="remote_ssh_host",
-        value_type="str",
-        tier=2,
-        max_length=128,
-        allow_empty=True,
-        pattern=SAFE_SSH_HOST_RE,
-        description="Default SSH host alias for remote Hermes/agy agents.",
-    ),
 }
 
 
@@ -320,19 +302,6 @@ def build_update_bridge_config_properties() -> dict[str, dict[str, Any]]:
     Gemini to reject keys like `agy_timeout_sec` as not in the schema.
     """
     return {key: spec.to_json_schema_property() for key, spec in CONFIG_SCHEMA.items()}
-
-
-def validate_ssh_host(value: Any, *, allow_empty: bool = False) -> str:
-    if not isinstance(value, str):
-        raise ConfigValidationError("ssh_host must be a string.")
-    cleaned = value.strip()
-    if not cleaned:
-        if allow_empty:
-            return ""
-        raise ConfigValidationError("ssh_host cannot be empty.")
-    if CONTROL_CHAR_RE.search(cleaned) or not SAFE_SSH_HOST_RE.match(cleaned):
-        raise ConfigValidationError(f"Invalid ssh_host: {value!r}")
-    return cleaned
 
 
 def _validate_agent_aliases(raw_aliases: Any, agent_name: str) -> list[str]:
@@ -350,7 +319,7 @@ def _validate_agent_aliases(raw_aliases: Any, agent_name: str) -> list[str]:
     for item in raw_list:
         if not isinstance(item, str):
             raise ConfigValidationError("Each alias must be a string.")
-        cleaned = validate_remote_identifier(item, kind="agent alias").lower()
+        cleaned = validate_agent_identifier(item, kind="agent alias").lower()
         if cleaned != agent_name.lower() and cleaned not in result:
             result.append(cleaned)
     return result
@@ -379,6 +348,22 @@ def _validate_agent_description(raw_desc: Any) -> str:
     return cleaned
 
 
+def _validate_agent_kind(raw_kind: Any) -> str:
+    if raw_kind is None or raw_kind == "":
+        return "hermes"
+    if not isinstance(raw_kind, str):
+        raise ConfigValidationError("kind must be 'hermes' or 'agy'.")
+    cleaned = raw_kind.strip().lower()
+    if cleaned in ("remote_hermes", "remote_agy"):
+        raise ConfigValidationError(
+            "SSH relay agent kinds ('remote_hermes', 'remote_agy') are no longer supported. "
+            "Run pax-fleet-bridge directly on that workstation and pair via 'pax-bridge pair'."
+        )
+    if cleaned not in ("hermes", "agy"):
+        raise ConfigValidationError(f"Unsupported local agent kind '{raw_kind}'; expected 'hermes' or 'agy'.")
+    return cleaned
+
+
 def _validate_config_key(key: str) -> ConfigFieldSpec:
     if key in TIER_0_KEYS:
         raise ConfigValidationError(
@@ -391,7 +376,7 @@ def _validate_config_key(key: str) -> ConfigFieldSpec:
 
 
 def _spec_to_public_dict(
-    spec: RemoteAgentSpec,
+    spec: LocalAgentSpec,
     *,
     enabled: bool = True,
     source: str = "base",
@@ -399,8 +384,8 @@ def _spec_to_public_dict(
 ) -> dict[str, Any]:
     return {
         "name": spec.name,
+        "kind": spec.kind,
         "profile": spec.profile,
-        "ssh_host": spec.ssh_host,
         "aliases": list(spec.aliases),
         "description": spec.description,
         "rotate_daily": spec.rotate_daily,
@@ -426,8 +411,8 @@ class RuntimeConfigStore:
         self._data_dir = Path(data_dir)
         self._path = self._data_dir / RUNTIME_CONFIG_FILENAME
         self._overrides: dict[str, Any] = {}
-        self._remote_agent_overrides: dict[str, dict[str, Any]] = {}
-        self._added_remote_agents: dict[str, dict[str, Any]] = {}
+        self._local_agent_overrides: dict[str, dict[str, Any]] = {}
+        self._added_local_agents: dict[str, dict[str, Any]] = {}
         self._effective_config: BridgeConfig = base_config
         self._load_persisted()
         self._rebuild_effective()
@@ -461,37 +446,52 @@ class RuntimeConfigStore:
         if isinstance(raw_overrides, dict):
             for key, value in raw_overrides.items():
                 if key in TIER_0_KEYS or key not in CONFIG_SCHEMA:
-                    logger.warning("Ignoring disallowed persisted config key %r", key)
+                    logger.warning("Ignoring disallowed or deprecated persisted config key %r", key)
                     continue
                 try:
                     self._overrides[key] = CONFIG_SCHEMA[key].validate(value)
                 except ConfigValidationError as exc:
                     logger.warning("Ignoring invalid persisted override %r: %s", key, exc)
 
-        raw_agent_overrides = raw.get("remote_agent_overrides")
+        # Support current local_agent_overrides and gracefully warn on legacy remote_agent_overrides
+        if raw.get("remote_agent_overrides") or raw.get("added_remote_agents"):
+            logger.warning(
+                "Ignoring deprecated SSH relay entries in %s. Run pax-fleet-bridge directly on each "
+                "workstation and manage local profiles via manage_fleet_agents.",
+                self._path,
+            )
+
+        raw_agent_overrides = raw.get("local_agent_overrides")
         if isinstance(raw_agent_overrides, dict):
             for agent_key, fields in raw_agent_overrides.items():
                 if not isinstance(fields, dict):
                     continue
                 try:
-                    norm_key = validate_remote_identifier(str(agent_key), kind="agent name").lower()
+                    norm_key = validate_agent_identifier(str(agent_key), kind="agent name").lower()
                 except ValueError:
                     continue
                 cleaned = self._sanitize_agent_override_dict(norm_key, fields)
                 if cleaned:
-                    self._remote_agent_overrides[norm_key] = cleaned
+                    self._local_agent_overrides[norm_key] = cleaned
 
-        raw_added = raw.get("added_remote_agents")
+        raw_added = raw.get("added_local_agents")
         if isinstance(raw_added, dict):
             for agent_key, entry in raw_added.items():
                 if not isinstance(entry, dict):
                     continue
-                try:
-                    cleaned_entry = self._validate_new_remote_agent_entry(entry)
-                except (ConfigValidationError, ValueError) as exc:
-                    logger.warning("Ignoring invalid persisted remote agent %r: %s", agent_key, exc)
+                if entry.get("ssh_host"):
+                    logger.warning(
+                        "Skipping deprecated persisted SSH agent %r in %s.",
+                        agent_key,
+                        self._path,
+                    )
                     continue
-                self._added_remote_agents[cleaned_entry["name"].lower()] = cleaned_entry
+                try:
+                    cleaned_entry = self._validate_new_local_agent_entry(entry)
+                except (ConfigValidationError, ValueError) as exc:
+                    logger.warning("Ignoring invalid persisted local agent %r: %s", agent_key, exc)
+                    continue
+                self._added_local_agents[cleaned_entry["name"].lower()] = cleaned_entry
 
     def _sanitize_agent_override_dict(self, agent_name: str, fields: dict[str, Any]) -> dict[str, Any]:
         cleaned: dict[str, Any] = {}
@@ -509,20 +509,26 @@ class RuntimeConfigStore:
                 elif k == "enabled":
                     if isinstance(v, bool):
                         cleaned[k] = v
-                elif k == "ssh_host":
-                    cleaned[k] = validate_ssh_host(v, allow_empty=False)
             except (ConfigValidationError, ValueError) as exc:
                 logger.warning("Ignoring invalid persisted agent override %s.%s: %s", agent_name, k, exc)
         return cleaned
 
-    def _validate_new_remote_agent_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+    def _validate_new_local_agent_entry(self, entry: dict[str, Any]) -> dict[str, Any]:
+        if entry.get("ssh_host") not in (None, ""):
+            raise ConfigValidationError(
+                "SSH relay agents ('ssh_host') are no longer supported. Run pax-fleet-bridge "
+                "directly on that workstation and pair via 'pax-bridge pair'."
+            )
+
         raw_name = entry.get("name")
         if not isinstance(raw_name, str) or not raw_name.strip():
-            raise ConfigValidationError("Remote agent 'name' is required.")
+            raise ConfigValidationError("Local agent 'name' is required.")
         try:
-            name = validate_remote_identifier(raw_name, kind="agent name")
+            name = validate_agent_identifier(raw_name, kind="agent name")
         except ValueError as exc:
             raise ConfigValidationError(str(exc)) from exc
+
+        kind = _validate_agent_kind(entry.get("kind"))
 
         if "profile" in entry:
             raw_profile = entry["profile"]
@@ -530,18 +536,14 @@ class RuntimeConfigStore:
                 profile = None
             elif isinstance(raw_profile, str):
                 try:
-                    profile = validate_remote_identifier(raw_profile, kind="Hermes profile")
+                    profile = validate_agent_identifier(raw_profile, kind="Hermes profile")
                 except ValueError as exc:
                     raise ConfigValidationError(str(exc)) from exc
             else:
                 raise ConfigValidationError("profile must be a string or null.")
         else:
-            profile = name
+            profile = name if kind == "hermes" else None
 
-        ssh_host = validate_ssh_host(
-            entry.get("ssh_host") or self._overrides.get("remote_ssh_host", self._base_config.remote_ssh_host),
-            allow_empty=False,
-        )
         description = _validate_agent_description(entry.get("description") or "")
         aliases = _validate_agent_aliases(entry.get("aliases"), name)
         requires_approval = entry.get("requires_approval", False)
@@ -559,16 +561,16 @@ class RuntimeConfigStore:
         timeout_sec = _validate_agent_timeout(entry.get("timeout_sec"))
 
         # Security: reject arbitrary binary paths or workdir overrides via dynamic config
-        for forbidden in ("remote_bin", "remote_hermes_bin", "workdir"):
+        for forbidden in ("remote_bin", "remote_hermes_bin", "hermes_bin", "agy_bin", "workdir"):
             if forbidden in entry and entry[forbidden] not in (None, ""):
                 raise ConfigValidationError(
-                    f"Setting '{forbidden}' on remote agents is not allowed dynamically."
+                    f"Setting '{forbidden}' on fleet agents is not allowed dynamically."
                 )
 
         return {
             "name": name,
+            "kind": kind,
             "profile": profile,
-            "ssh_host": ssh_host,
             "description": description,
             "aliases": aliases,
             "requires_approval": requires_approval,
@@ -583,8 +585,8 @@ class RuntimeConfigStore:
         payload = {
             "version": RUNTIME_CONFIG_VERSION,
             "overrides": self._overrides,
-            "remote_agent_overrides": self._remote_agent_overrides,
-            "added_remote_agents": self._added_remote_agents,
+            "local_agent_overrides": self._local_agent_overrides,
+            "added_local_agents": self._added_local_agents,
         }
         encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
         tmp_path = self._data_dir / f".{RUNTIME_CONFIG_FILENAME}.{uuid.uuid4().hex}.tmp"
@@ -603,23 +605,21 @@ class RuntimeConfigStore:
                 pass
             raise
 
-    def _compute_effective_remote_agents(self) -> tuple[RemoteAgentSpec, ...]:
-        specs: list[RemoteAgentSpec] = []
+    def _compute_effective_local_agents(self) -> tuple[LocalAgentSpec, ...]:
+        specs: list[LocalAgentSpec] = []
         seen: set[str] = set()
-        default_bin = self._base_config.remote_hermes_bin
 
-        for base_spec in self._base_config.remote_agents:
+        for base_spec in self._base_config.local_agents:
             key = base_spec.name.lower()
             seen.add(key)
-            ov = self._remote_agent_overrides.get(key) or {}
+            ov = self._local_agent_overrides.get(key) or {}
             if ov.get("enabled") is False:
                 continue
             specs.append(
-                RemoteAgentSpec(
+                LocalAgentSpec(
                     name=base_spec.name,
+                    kind=base_spec.kind,
                     profile=base_spec.profile,
-                    ssh_host=ov.get("ssh_host", base_spec.ssh_host),
-                    remote_bin=base_spec.remote_bin,
                     aliases=tuple(ov["aliases"]) if "aliases" in ov else base_spec.aliases,
                     description=ov.get("description", base_spec.description),
                     workdir=base_spec.workdir,
@@ -628,21 +628,23 @@ class RuntimeConfigStore:
                     requires_approval=ov.get("requires_approval", base_spec.requires_approval),
                     gateway_only=base_spec.gateway_only,
                     timeout_sec=ov["timeout_sec"] if "timeout_sec" in ov else base_spec.timeout_sec,
+                    effort=base_spec.effort,
+                    skip_permissions=base_spec.skip_permissions,
+                    agy_agent=base_spec.agy_agent,
                 )
             )
 
-        for key, entry in self._added_remote_agents.items():
+        for key, entry in self._added_local_agents.items():
             if key in seen:
                 continue
             seen.add(key)
             if not entry.get("enabled", True):
                 continue
             specs.append(
-                RemoteAgentSpec(
+                LocalAgentSpec(
                     name=entry["name"],
+                    kind=entry.get("kind") or "hermes",
                     profile=entry.get("profile"),
-                    ssh_host=entry["ssh_host"],
-                    remote_bin=default_bin,
                     aliases=tuple(entry.get("aliases") or ()),
                     description=entry.get("description") or "",
                     workdir="",
@@ -658,7 +660,7 @@ class RuntimeConfigStore:
 
     def _rebuild_effective(self) -> None:
         replace_kwargs: dict[str, Any] = dict(self._overrides)
-        replace_kwargs["remote_agents"] = self._compute_effective_remote_agents()
+        replace_kwargs["local_agents"] = self._compute_effective_local_agents()
         self._effective_config = replace(self._base_config, **replace_kwargs)
 
     def get_defaults(self, keys: list[str] | None = None) -> dict[str, Any]:
@@ -705,7 +707,7 @@ class RuntimeConfigStore:
                 "defaults": self.get_defaults(keys),
                 "overrides": self.get_overrides(keys),
                 "schema": self.get_schema(keys),
-                "remote_agents": self.list_remote_agents(),
+                "local_agents": self.list_local_agents(),
             }
 
     def apply_updates(
@@ -782,10 +784,10 @@ class RuntimeConfigStore:
                     if old_val != new_val:
                         changes[key] = {"old": old_val, "new": new_val}
 
-            if keys is None and (self._remote_agent_overrides or self._added_remote_agents):
-                self._remote_agent_overrides.clear()
-                self._added_remote_agents.clear()
-                reset_keys.append("remote_agents")
+            if keys is None and (self._local_agent_overrides or self._added_local_agents):
+                self._local_agent_overrides.clear()
+                self._added_local_agents.clear()
+                reset_keys.append("local_agents")
 
             self._rebuild_effective()
             self._persist_atomic()
@@ -799,20 +801,19 @@ class RuntimeConfigStore:
                 "overrides": self.get_overrides(),
             }
 
-    def list_remote_agents(self) -> list[dict[str, Any]]:
+    def list_local_agents(self) -> list[dict[str, Any]]:
         with self._lock:
             result: list[dict[str, Any]] = []
             seen: set[str] = set()
-            for base_spec in self._base_config.remote_agents:
+            for base_spec in self._base_config.local_agents:
                 key = base_spec.name.lower()
                 seen.add(key)
-                ov = self._remote_agent_overrides.get(key) or {}
+                ov = self._local_agent_overrides.get(key) or {}
                 enabled = bool(ov.get("enabled", True))
-                eff_spec = RemoteAgentSpec(
+                eff_spec = LocalAgentSpec(
                     name=base_spec.name,
+                    kind=base_spec.kind,
                     profile=base_spec.profile,
-                    ssh_host=ov.get("ssh_host", base_spec.ssh_host),
-                    remote_bin=base_spec.remote_bin,
                     aliases=tuple(ov["aliases"]) if "aliases" in ov else base_spec.aliases,
                     description=ov.get("description", base_spec.description),
                     workdir=base_spec.workdir,
@@ -821,6 +822,9 @@ class RuntimeConfigStore:
                     requires_approval=ov.get("requires_approval", base_spec.requires_approval),
                     gateway_only=base_spec.gateway_only,
                     timeout_sec=ov["timeout_sec"] if "timeout_sec" in ov else base_spec.timeout_sec,
+                    effort=base_spec.effort,
+                    skip_permissions=base_spec.skip_permissions,
+                    agy_agent=base_spec.agy_agent,
                 )
                 result.append(
                     _spec_to_public_dict(
@@ -830,15 +834,14 @@ class RuntimeConfigStore:
                         overridden_fields=sorted(ov.keys()),
                     )
                 )
-            for key, entry in self._added_remote_agents.items():
+            for key, entry in self._added_local_agents.items():
                 if key in seen:
                     continue
                 seen.add(key)
-                eff_spec = RemoteAgentSpec(
+                eff_spec = LocalAgentSpec(
                     name=entry["name"],
+                    kind=entry.get("kind") or "hermes",
                     profile=entry.get("profile"),
-                    ssh_host=entry["ssh_host"],
-                    remote_bin=self._base_config.remote_hermes_bin,
                     aliases=tuple(entry.get("aliases") or ()),
                     description=entry.get("description") or "",
                     rotate_daily=bool(entry.get("rotate_daily", True)),
@@ -855,7 +858,7 @@ class RuntimeConfigStore:
                 )
             return result
 
-    def manage_remote_agent(
+    def manage_local_agent(
         self,
         action: str,
         *,
@@ -865,7 +868,7 @@ class RuntimeConfigStore:
     ) -> dict[str, Any]:
         act = str(action or "").strip().lower()
         if act == "list":
-            return {"action": "list", "remote_agents": self.list_remote_agents()}
+            return {"action": "list", "local_agents": self.list_local_agents()}
 
         if act not in ("update", "enable", "disable", "add", "remove"):
             raise ConfigValidationError(
@@ -876,22 +879,22 @@ class RuntimeConfigStore:
         if not name or not str(name).strip():
             raise ConfigValidationError(f"'name' is required for action='{act}'.")
         try:
-            cleaned_name = validate_remote_identifier(str(name), kind="agent name")
+            cleaned_name = validate_agent_identifier(str(name), kind="agent name")
         except ValueError as exc:
             raise ConfigValidationError(str(exc)) from exc
         key = cleaned_name.lower()
 
         with self._lock:
-            base_map = {s.name.lower(): s for s in self._base_config.remote_agents}
+            base_map = {s.name.lower(): s for s in self._base_config.local_agents}
             in_base = key in base_map
-            in_added = key in self._added_remote_agents
+            in_added = key in self._added_local_agents
 
             if act == "add":
                 if in_base or in_added:
-                    raise ConfigValidationError(f"Remote agent '{cleaned_name}' already exists.")
+                    raise ConfigValidationError(f"Local agent '{cleaned_name}' already exists.")
                 payload = dict(updates or {})
                 payload["name"] = cleaned_name
-                validated_entry = self._validate_new_remote_agent_entry(payload)
+                validated_entry = self._validate_new_local_agent_entry(payload)
                 if not confirmed:
                     return {
                         "applied": False,
@@ -899,11 +902,11 @@ class RuntimeConfigStore:
                         "action": "add",
                         "agent": validated_entry,
                         "message": (
-                            f"Adding remote agent '{cleaned_name}' (ssh_host={validated_entry['ssh_host']}) "
+                            f"Adding local agent '{cleaned_name}' (kind={validated_entry['kind']}) "
                             "requires explicit user confirmation (confirmed=true)."
                         ),
                     }
-                self._added_remote_agents[key] = validated_entry
+                self._added_local_agents[key] = validated_entry
                 self._rebuild_effective()
                 self._persist_atomic()
                 return {
@@ -912,11 +915,11 @@ class RuntimeConfigStore:
                     "action": "add",
                     "agent": cleaned_name,
                     "changes": {cleaned_name: {"old": None, "new": validated_entry}},
-                    "remote_agents": self.list_remote_agents(),
+                    "local_agents": self.list_local_agents(),
                 }
 
             if not in_base and not in_added:
-                raise ConfigValidationError(f"Remote agent '{cleaned_name}' not found.")
+                raise ConfigValidationError(f"Local agent '{cleaned_name}' not found.")
 
             if act == "remove":
                 if not confirmed:
@@ -926,18 +929,18 @@ class RuntimeConfigStore:
                         "action": "remove",
                         "agent": cleaned_name,
                         "message": (
-                            f"Removing remote agent '{cleaned_name}' requires explicit user "
+                            f"Removing local agent '{cleaned_name}' requires explicit user "
                             "confirmation (confirmed=true)."
                         ),
                     }
                 if in_added:
-                    old_entry = self._added_remote_agents.pop(key)
+                    old_entry = self._added_local_agents.pop(key)
                     change = {"old": old_entry, "new": None}
                 else:
-                    ov = dict(self._remote_agent_overrides.get(key) or {})
+                    ov = dict(self._local_agent_overrides.get(key) or {})
                     old_enabled = bool(ov.get("enabled", True))
                     ov["enabled"] = False
-                    self._remote_agent_overrides[key] = ov
+                    self._local_agent_overrides[key] = ov
                     change = {"old": {"enabled": old_enabled}, "new": {"enabled": False}}
                 self._rebuild_effective()
                 self._persist_atomic()
@@ -947,25 +950,25 @@ class RuntimeConfigStore:
                     "action": "remove",
                     "agent": cleaned_name,
                     "changes": {cleaned_name: change},
-                    "remote_agents": self.list_remote_agents(),
+                    "local_agents": self.list_local_agents(),
                 }
 
             if act in ("enable", "disable"):
                 new_enabled = act == "enable"
                 if in_added:
-                    old_enabled = bool(self._added_remote_agents[key].get("enabled", True))
-                    self._added_remote_agents[key]["enabled"] = new_enabled
+                    old_enabled = bool(self._added_local_agents[key].get("enabled", True))
+                    self._added_local_agents[key]["enabled"] = new_enabled
                 else:
-                    ov = dict(self._remote_agent_overrides.get(key) or {})
+                    ov = dict(self._local_agent_overrides.get(key) or {})
                     old_enabled = bool(ov.get("enabled", True))
                     if new_enabled:
                         ov.pop("enabled", None)
                     else:
                         ov["enabled"] = False
                     if ov:
-                        self._remote_agent_overrides[key] = ov
+                        self._local_agent_overrides[key] = ov
                     else:
-                        self._remote_agent_overrides.pop(key, None)
+                        self._local_agent_overrides.pop(key, None)
                 self._rebuild_effective()
                 self._persist_atomic()
                 return {
@@ -974,7 +977,7 @@ class RuntimeConfigStore:
                     "action": act,
                     "agent": cleaned_name,
                     "changes": {f"{cleaned_name}.enabled": {"old": old_enabled, "new": new_enabled}},
-                    "remote_agents": self.list_remote_agents(),
+                    "local_agents": self.list_local_agents(),
                 }
 
             # act == "update"
@@ -982,15 +985,19 @@ class RuntimeConfigStore:
             if not raw_updates:
                 raise ConfigValidationError("'updates' is required for action='update'.")
 
+            if "ssh_host" in raw_updates:
+                raise ConfigValidationError(
+                    "SSH relay agents ('ssh_host') are no longer supported. Run pax-fleet-bridge "
+                    "directly on that workstation and pair via 'pax-bridge pair'."
+                )
+
             allowed_tier1 = {"timeout_sec", "description", "aliases", "requires_approval", "enabled"}
-            allowed_tier2 = {"ssh_host"}
             validated_fields: dict[str, Any] = {}
-            needs_confirm = False
 
             for field_name, raw_val in raw_updates.items():
-                if field_name not in allowed_tier1 and field_name not in allowed_tier2:
+                if field_name not in allowed_tier1:
                     raise ConfigValidationError(
-                        f"Field '{field_name}' cannot be updated on remote agents."
+                        f"Field '{field_name}' cannot be updated on local fleet agents."
                     )
                 if field_name == "timeout_sec":
                     validated_fields[field_name] = _validate_agent_timeout(raw_val)
@@ -1002,26 +1009,10 @@ class RuntimeConfigStore:
                     if not isinstance(raw_val, bool):
                         raise ConfigValidationError(f"'{field_name}' must be a boolean.")
                     validated_fields[field_name] = raw_val
-                elif field_name == "ssh_host":
-                    validated_fields[field_name] = validate_ssh_host(raw_val, allow_empty=False)
-                    needs_confirm = True
-
-            if needs_confirm and not confirmed:
-                return {
-                    "applied": False,
-                    "confirmation_required": True,
-                    "action": "update",
-                    "agent": cleaned_name,
-                    "pending_updates": validated_fields,
-                    "message": (
-                        f"Changing ssh_host on remote agent '{cleaned_name}' requires explicit "
-                        "user confirmation (confirmed=true)."
-                    ),
-                }
 
             changes: dict[str, dict[str, Any]] = {}
             if in_added:
-                entry = self._added_remote_agents[key]
+                entry = self._added_local_agents[key]
                 for field_name, new_val in validated_fields.items():
                     old_val = entry.get(field_name)
                     entry[field_name] = new_val
@@ -1029,7 +1020,7 @@ class RuntimeConfigStore:
                         changes[f"{cleaned_name}.{field_name}"] = {"old": old_val, "new": new_val}
             else:
                 base_spec = base_map[key]
-                ov = dict(self._remote_agent_overrides.get(key) or {})
+                ov = dict(self._local_agent_overrides.get(key) or {})
                 for field_name, new_val in validated_fields.items():
                     if field_name == "enabled":
                         old_val = bool(ov.get("enabled", True))
@@ -1047,9 +1038,9 @@ class RuntimeConfigStore:
                     if old_val != new_val:
                         changes[f"{cleaned_name}.{field_name}"] = {"old": old_val, "new": new_val}
                 if ov:
-                    self._remote_agent_overrides[key] = ov
+                    self._local_agent_overrides[key] = ov
                 else:
-                    self._remote_agent_overrides.pop(key, None)
+                    self._local_agent_overrides.pop(key, None)
 
             self._rebuild_effective()
             self._persist_atomic()
@@ -1059,5 +1050,5 @@ class RuntimeConfigStore:
                 "action": "update",
                 "agent": cleaned_name,
                 "changes": changes,
-                "remote_agents": self.list_remote_agents(),
+                "local_agents": self.list_local_agents(),
             }

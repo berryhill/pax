@@ -11,7 +11,6 @@ import androidx.work.WorkManager
 import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import uk.co.mrsheep.halive.HAGeminiApp
-import uk.co.mrsheep.halive.core.GlassesSshSettings
 import java.util.concurrent.TimeUnit
 
 /**
@@ -76,7 +75,14 @@ class WorkManagerGlassesDeliveryScheduler(
 }
 
 sealed class DeliveryAttemptOutcome {
-    data class Delivered(val captureId: String, val remoteImagePath: String, val remoteCaptionPath: String) : DeliveryAttemptOutcome()
+    data class Delivered(
+        val captureId: String,
+        val bridgeName: String,
+        val remoteFilename: String,
+        val remoteCaptionFilename: String?,
+        val sha256: String
+    ) : DeliveryAttemptOutcome()
+
     data class RetryLater(val captureId: String, val retryCount: Int, val reason: String) : DeliveryAttemptOutcome()
     data class PermanentFailure(val captureId: String, val reason: String) : DeliveryAttemptOutcome()
     data class ExpiredAndPurged(val captureId: String) : DeliveryAttemptOutcome()
@@ -84,16 +90,16 @@ sealed class DeliveryAttemptOutcome {
 }
 
 /**
- * Decoupled outbox processor that delivers locally stored capture pairs over SSH,
- * handles idempotent retries under the same `captureId`, deletes local cache files
+ * Decoupled outbox processor that delivers locally stored capture pairs over Ed25519-authenticated
+ * bridge HTTP(S), handles idempotent retries under the same `captureId`, deletes local cache files
  * immediately after confirmed delivery, and purges expired entries after retry TTL.
  */
 class GlassesOutboxProcessor(
     private val store: GlassesCaptureStore,
-    private val uploader: AtomicGlassesSshUploader,
-    private val settingsProvider: () -> GlassesSshSettings?,
+    private val uploader: GlassesBridgeUploader,
+    private val targetsProvider: () -> List<GlassesBridgeTarget>,
     private val clockMs: () -> Long = { System.currentTimeMillis() },
-    private val onDeliveryConfirmed: (captureId: String, remoteImagePath: String, remoteCaptionPath: String) -> Unit = { _, _, _ -> }
+    private val onDeliveryConfirmed: (captureId: String, remoteFilename: String, remoteCaptionFilename: String?) -> Unit = { _, _, _ -> }
 ) {
     fun processCapture(captureId: String): DeliveryAttemptOutcome {
         val nowMs = clockMs()
@@ -115,12 +121,12 @@ class GlassesOutboxProcessor(
 
         val imageFile = store.imageFile(captureId)
         val captionFile = store.captionFile(captureId)
-        val settings = settingsProvider()
+        val targets = targetsProvider()
 
         store.updateRecord(record.copy(status = CaptureDeliveryStatus.DELIVERING))
 
-        return when (val result = uploader.uploadPair(settings, captureId, imageFile, captionFile)) {
-            is SshDeliveryResult.Delivered -> {
+        return when (val result = uploader.uploadPair(targets, captureId, imageFile, captionFile)) {
+            is GlassesDeliveryResult.Delivered -> {
                 store.updateRecord(
                     record.copy(
                         status = CaptureDeliveryStatus.DELIVERED,
@@ -130,15 +136,17 @@ class GlassesOutboxProcessor(
                 )
                 // Immediately delete local temporary capture directory after confirmed delivery
                 store.deleteCapture(captureId)
-                onDeliveryConfirmed(captureId, result.remoteImagePath, result.remoteCaptionPath)
+                onDeliveryConfirmed(captureId, result.remoteFilename, result.remoteCaptionFilename)
                 DeliveryAttemptOutcome.Delivered(
                     captureId = captureId,
-                    remoteImagePath = result.remoteImagePath,
-                    remoteCaptionPath = result.remoteCaptionPath
+                    bridgeName = result.bridgeName,
+                    remoteFilename = result.remoteFilename,
+                    remoteCaptionFilename = result.remoteCaptionFilename,
+                    sha256 = result.sha256
                 )
             }
 
-            is SshDeliveryResult.Failed -> {
+            is GlassesDeliveryResult.Failed -> {
                 val nextRetries = record.retryCount + 1
                 val updated = record.copy(
                     status = CaptureDeliveryStatus.FAILED,

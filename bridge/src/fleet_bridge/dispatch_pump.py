@@ -27,7 +27,7 @@ from typing import Any, Callable, TextIO
 
 import yaml
 
-from .config import _load_dotenv_if_present, validate_remote_identifier
+from .config import _load_dotenv_if_present, validate_agent_identifier
 
 DEFAULT_CONFIG_FILENAME = "hermes-dispatch-pump.yaml"
 EXAMPLE_CONFIG_FILENAME = "hermes-dispatch-pump.example.yaml"
@@ -102,7 +102,7 @@ def _parse_identifier_tuple(value: Any, *, kind: str) -> tuple[str, ...]:
         items = [str(part).strip() for part in value if str(part).strip()]
     else:
         raise ValueError(f"{kind} must be a list or comma-separated string")
-    return tuple(dict.fromkeys(validate_remote_identifier(item, kind=kind) for item in items))
+    return tuple(dict.fromkeys(validate_agent_identifier(item, kind=kind) for item in items))
 
 
 def _parse_string_tuple(value: Any, *, name: str) -> tuple[str, ...]:
@@ -264,7 +264,7 @@ class DispatchPumpConfig:
             ),
             default=True,
         )
-        default_agent_name = validate_remote_identifier(
+        default_agent_name = validate_agent_identifier(
             str(
                 environ.get(
                     "HERMES_DISPATCH_PUMP_DEFAULT_AGENT_NAME",
@@ -273,7 +273,7 @@ class DispatchPumpConfig:
             ),
             kind="default_agent_name",
         )
-        default_agent_label = validate_remote_identifier(
+        default_agent_label = validate_agent_identifier(
             str(
                 environ.get(
                     "HERMES_DISPATCH_PUMP_DEFAULT_AGENT_LABEL",

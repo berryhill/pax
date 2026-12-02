@@ -297,21 +297,6 @@ class JobManager:
             if any(alias.lower() == key for alias in adapter.info.aliases):
                 return adapter
 
-        remote_agy_name = next(
-            (name for name, a in self._adapters.items() if a.info.kind == "remote_agy"),
-            "agy_workstation",
-        )
-        remote_hermes_name = next(
-            (
-                name
-                for name, a in self._adapters.items()
-                if a.info.kind == "remote_hermes" and not a.info.profile
-            ),
-            next(
-                (name for name, a in self._adapters.items() if a.info.kind == "remote_hermes"),
-                "remote_hermes",
-            ),
-        )
         aliases = {
             "default": "hermes",
             "local_hermes": "hermes",
@@ -327,10 +312,6 @@ class JobManager:
             "agy_local": "agy",
             "laptop_agy": "agy",
             "agy_laptop": "agy",
-            "remote_agy": remote_agy_name,
-            "workstation_agy": remote_agy_name,
-            "agy_remote": remote_agy_name,
-            "remote_hermes": remote_hermes_name,
         }
         mapped = aliases.get(key)
         if mapped and mapped in self._adapters:
@@ -511,9 +492,9 @@ class JobManager:
             worktree and adapter.info.kind == "agy" and not worktree_path and resolved_workdir
         )
 
-        # Per-workdir collision guard for agy / remote_agy when not isolated into a separate new worktree
+        # Per-workdir collision guard for local agy when not isolated into a separate new worktree
         if (
-            adapter.info.kind in ("agy", "remote_agy")
+            adapter.info.kind == "agy"
             and not allow_concurrent
             and not will_create_worktree
         ):
@@ -586,7 +567,7 @@ class JobManager:
         requested_workdir = workdir.strip() if isinstance(workdir, str) and workdir.strip() else None
         resolved_workdir = self._resolve_adapter_workdir(adapter, requested_workdir)
 
-        if adapter.info.kind in ("agy", "remote_agy") and not allow_concurrent and resolved_workdir:
+        if adapter.info.kind == "agy" and not allow_concurrent and resolved_workdir:
             conflicts = self._find_workdir_conflicts(adapter.info.name, resolved_workdir)
             if conflicts:
                 handles = ", ".join(f"{c['handle']} ({c['title']})" for c in conflicts)

@@ -138,11 +138,8 @@ dependencies {
     // SwipeRefreshLayout for pull-to-refresh
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")
 
-    // WorkManager for offline-resilient Meta glasses SSH delivery outbox
+    // WorkManager for offline-resilient Meta glasses bridge HTTP(S) delivery outbox
     implementation("androidx.work:work-runtime-ktx:2.9.1")
-
-    // Maintained pure-JVM SSH/SFTP client (Ed25519/RSA)
-    implementation("com.github.mwiede:jsch:0.2.21")
 
     // Meta Wearables Device Access Toolkit (Ray-Ban Meta glasses camera capture)
     implementation(libs.mwdat.core)

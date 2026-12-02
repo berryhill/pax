@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  Pax direct multi-bridge Network Security Configuration.
+  - Trusts system CAs for HTTPS everywhere (Gemini Live API, tailscale serve / TLS bridges).
+  - Enforces HTTPS-only for public Gemini/Google API domains.
+  - Permits cleartext HTTP at base-config because Android <domain-config> does not support
+    CIDR ranges for raw Tailscale (100.64.0.0/10) or RFC1918 LAN IP bridge endpoints
+    (e.g., http://<tailscale-ip>:8765). All bridge traffic is independently authenticated
+    with Ed25519 request signatures (X-Pax-*) and same-origin pinning.
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+
+    <!-- Enforce HTTPS-only for Gemini / Google API endpoints -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">googleapis.com</domain>
+        <domain includeSubdomains="true">google.com</domain>
+    </domain-config>
+</network-security-config>

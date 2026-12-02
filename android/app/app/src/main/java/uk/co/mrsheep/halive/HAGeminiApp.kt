@@ -12,7 +12,6 @@ import uk.co.mrsheep.halive.core.DeviceIdentity
 import uk.co.mrsheep.halive.core.DeviceIdentityStore
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
-import uk.co.mrsheep.halive.core.GlassesSshConfig
 import uk.co.mrsheep.halive.core.LocalProfileRepository
 import uk.co.mrsheep.halive.core.ProfileService
 import uk.co.mrsheep.halive.core.control.UiCommandBus
@@ -20,7 +19,8 @@ import uk.co.mrsheep.halive.services.SharedConfig
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import uk.co.mrsheep.halive.services.glasses.AndroidGlassesCaptureFeedback
-import uk.co.mrsheep.halive.services.glasses.AtomicGlassesSshUploader
+import uk.co.mrsheep.halive.services.glasses.GlassesBridgeTarget
+import uk.co.mrsheep.halive.services.glasses.GlassesBridgeUploader
 import uk.co.mrsheep.halive.services.glasses.GlassesCaptureCoordinator
 import uk.co.mrsheep.halive.services.glasses.GlassesCaptureStore
 import uk.co.mrsheep.halive.services.glasses.GlassesLocalProcessor
@@ -90,12 +90,24 @@ class HAGeminiApp : Application() {
     val glassesOutboxProcessor: GlassesOutboxProcessor by lazy {
         GlassesOutboxProcessor(
             store = glassesCaptureStore,
-            uploader = AtomicGlassesSshUploader(),
-            settingsProvider = { GlassesSshConfig.getSettings(this) },
+            uploader = GlassesBridgeUploader(sharedHttpClient),
+            targetsProvider = { getGlassesUploadTargets() },
             onDeliveryConfirmed = { captureId, _, _ ->
                 glassesCaptureCoordinator.notifyDeliveryConfirmed(captureId)
             }
         )
+    }
+
+    fun getGlassesUploadTargets(): List<GlassesBridgeTarget> {
+        return FleetConfig.getEnabledBridges(this).map { bridge ->
+            GlassesBridgeTarget(
+                bridgeId = bridge.bridgeId,
+                bridgeName = bridge.name.ifBlank { bridge.bridgeId },
+                baseUrl = bridge.url,
+                bearerToken = bridge.bearerToken.takeIf { it.isNotBlank() },
+                requestSigner = getFleetRequestSigner(bridge)
+            )
+        }
     }
 
     override fun onCreate() {

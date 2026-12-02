@@ -1,6 +1,6 @@
 ---
 name: fleet-triage
-description: Voice workflow for routing between direct bridge tools (web_search, web_fetch, manage_skills) and dispatched workstation/remote fleet agents cleanly without overlapping dispatches.
+description: Voice workflow for routing cleanly between direct bridge tools (web_search, web_fetch, manage_skills) and directly paired multi-bridge agents without overlapping dispatches.
 tags:
   - voice
   - fleet
@@ -8,21 +8,22 @@ tags:
   - routing
 ---
 
-# Voice Fleet Triage
+# Voice Fleet Triage (Direct Multi-Bridge)
 
-Use this procedure to decide whether to handle a request directly via bridge-local tools or dispatch to a workstation or remote fleet agent.
+Use this procedure to decide whether to handle a request directly via bridge-local tools or dispatch directly to an agent on a paired bridge.
 
 ## Rules
 1. **Default to direct bridge tools first:**
-   - Web lookup, current events, documentation, or quick fact checks → `web_search` and `web_fetch` directly (no agent dispatch needed).
+   - Web lookup, current events, documentation, or quick fact checks → `web_search`, `web_fetch`, `reddit_search`, `reddit_browse`, or `reddit_fetch_post` directly (no agent dispatch needed).
    - Workflow procedures or operational instructions → `manage_skills(action="search" | "load")`.
-2. **Dispatch to fleet agents when needed:**
-   - Dispatch to local workstation agents (`agy`, `hermes`) or paired remote/specialist agents (`remote_hermes`, `agy_workstation`, or named remote specialist profiles) when the user asks about repositories, code edits, specialist agents, desktop tooling (`agy`), or workstation services.
-   - If a paired workstation or remote host is asleep or unreachable, report that cleanly and offer what can be done on connected bridges or on-device.
+2. **Route directly to the owning paired bridge:**
+   - Every paired machine runs its own `pax-fleet-bridge` and exposes only its own local agents (`agy`, `hermes`, `hermes_worker`, `hermes_doer`, and any local specialist profiles).
+   - Pass the optional `bridge` parameter (machine name or `bridge_id`) whenever the user specifies a machine or when multiple connected bridges expose the same agent name.
+   - If a target bridge is offline or asleep, report that cleanly and offer what can be done on currently connected bridges.
 3. **Pick ONE primary target per question** instead of shotgunning multiple parallel dispatches at once:
-   - Local or remote codebase / Antigravity coding & GitHub tasks → `agy` or `agy_workstation`.
-   - Direct 1:1 message to a named remote specialist profile (e.g., `alice` / `alice-ops`) → dispatch directly to that specialist agent (never bounce through `remote_hermes` / gateway).
-   - Gateway or workstation-wide orchestration (Kanban task board, Slack gateway, dispatch pump, cross-agent status/coordination) → `remote_hermes` (or `hermes` if local).
+   - Codebase, PR, or Antigravity coding & GitHub tasks → `agy` on the bridge hosting that repository.
+   - Direct 1:1 message to a named specialist profile (e.g., `alice` / `alice-ops`) → dispatch directly to that specialist agent on its hosting bridge (never bounce through a default/gateway agent).
+   - Host-wide orchestration, shell/system checks, or Hermes workflows → `hermes` on that host's bridge.
 4. **Never send two agents to inspect the same host simultaneously.**
-5. **Track incoming `[Fleet update]` labels carefully:** each update names both the agent and the exact original question it answered, plus any jobs still running. Summarize the completed answer in 2–3 clear spoken sentences and mention briefly if another job is still in progress.
+5. **Track incoming `[Fleet update]` labels carefully:** each update names the bridge, agent, and original task, plus any jobs still running. Summarize the completed answer in 2–3 clear spoken sentences and mention briefly if another job is still in progress.
 6. **If the user asks to go deeper**, only then dispatch a targeted follow-up to the single best agent (passing any relevant skill name in `skills`).
