@@ -403,11 +403,12 @@ for line in sys.stdin:
         <title>Python 3.13 Release Notes</title>
         <link>https://docs.python.org/3.13/whatsnew/3.13.html</link>
         <description>Official summary of new features in Python 3.13.</description>
+        <source>Python Docs</source>
       </item>
     </channel></rss>"""
 
     def handler(request: httpx.Request) -> httpx.Response:
-        assert "bing.com/search" in str(request.url)
+        assert "news.google.com/rss/search" in str(request.url)
         return httpx.Response(200, text=rss_xml, headers={"content-type": "application/xml"})
 
     transport = httpx.MockTransport(handler)
@@ -417,10 +418,147 @@ for line in sys.stdin:
     try:
         payload, is_err = await mgr.web_search(query="python 3.13 release notes", max_results=3)
         assert is_err is False
-        assert payload["provider"] == "bing-rss-fallback"
+        assert payload["provider"] == "google-news-rss-fallback"
         assert "Python 3.13 Release Notes" in payload["results"]
     finally:
         await mgr.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_web_search_rejects_irrelevant_decoy_results_and_returns_error(tmp_path: Path):
+    import httpx
+    from fleet_bridge.web_retrieval import DirectWebRetriever, RedditRetriever
+
+    def poisoned_ddgs(_query: str, _limit: int, _backend: str) -> list[dict[str, Any]]:
+        return [
+            {
+                "title": "Outlook email forwarding setup",
+                "href": "https://support.microsoft.com/outlook-forwarding",
+                "body": "Learn how to forward Outlook emails to another inbox.",
+            },
+            {
+                "title": "Manage your Gmail account",
+                "href": "https://accounts.google.com/gmail",
+                "body": "Sign in to manage your Google account settings.",
+            },
+        ]
+
+    poisoned_rss = """<?xml version="1.0" encoding="utf-8"?>
+    <rss version="2.0"><channel>
+      <item>
+        <title>BAC Credomatic Sucursal Electronica</title>
+        <link>https://www.baccredomatic.com/es-cr</link>
+        <description>Banca en linea y servicios financieros.</description>
+      </item>
+    </channel></rss>"""
+
+    transport = httpx.MockTransport(
+        lambda _req: httpx.Response(200, text=poisoned_rss, headers={"content-type": "application/xml"})
+    )
+    web_ret = DirectWebRetriever(
+        client_factory=lambda: httpx.AsyncClient(transport=transport),
+        ddgs_search_fn=poisoned_ddgs,
+    )
+    mgr = McpProxyManager({}, tmp_path, web_retriever=web_ret, reddit_retriever=RedditRetriever(web_retriever=web_ret))
+    payload, is_err = await mgr.web_search(query="DigiLens Argo smart glasses specs and discussion", max_results=5)
+    assert is_err is True
+    assert "error" in payload
+
+
+@pytest.mark.asyncio
+async def test_reddit_search_relaxes_pullpush_keywords_and_enforces_reddit_domain(tmp_path: Path):
+    import httpx
+    from fleet_bridge.web_retrieval import DirectWebRetriever, RedditRetriever
+
+    seen_pullpush_queries: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        url_str = str(request.url)
+        if "www.reddit.com" in url_str:
+            return httpx.Response(403, text="<html>Blocked</html>", headers={"content-type": "text/html"})
+        if "api.pullpush.io/reddit/search/submission/" in url_str:
+            q_val = request.url.params.get("q", "")
+            seen_pullpush_queries.append(q_val)
+            # Simulate PullPush returning empty for full multi-word query, but matching relaxed keywords
+            if q_val.lower() == "digilens argo":
+                return httpx.Response(
+                    200,
+                    json={
+                        "data": [
+                            {
+                                "id": "108g8fz",
+                                "subreddit": "AR_MR_XR",
+                                "title": "DIGILENS ARGO rugged enterprise augmented reality glasses",
+                                "author": "xr_dev",
+                                "score": 87,
+                                "num_comments": 19,
+                                "selftext": "Standalone XR2 smart glasses with crystal waveguides.",
+                            }
+                        ]
+                    },
+                )
+            return httpx.Response(200, json={"data": []})
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
+    client_factory = lambda: httpx.AsyncClient(transport=transport)
+    web_ret = DirectWebRetriever(client_factory=client_factory)
+    reddit_ret = RedditRetriever(client_factory=client_factory, web_retriever=web_ret)
+    mgr = McpProxyManager({}, tmp_path, web_retriever=web_ret, reddit_retriever=reddit_ret)
+
+    res, is_err = await mgr.reddit_search(query="DigiLens Argo smart glasses specs and discussion", limit=5)
+    assert is_err is False
+    assert res["provider"] == "reddit-pullpush"
+    assert "DIGILENS ARGO" in res["results"]
+    assert "digilens argo" in [q.lower() for q in seen_pullpush_queries]
+
+    # When PullPush returns nothing and web fallback returns non-reddit decoy URLs, reject them with err=True
+    empty_transport = httpx.MockTransport(
+        lambda req: httpx.Response(403)
+        if "www.reddit.com" in str(req.url)
+        else httpx.Response(200, json={"data": []})
+    )
+    bad_ddgs = lambda _q, _lim, _b: [
+        {
+            "title": "DigiLens Argo on non-Reddit site",
+            "href": "https://www.baccredomatic.com/digilens-argo",
+            "body": "DigiLens Argo mention on a non-reddit host.",
+        }
+    ]
+    bad_web = DirectWebRetriever(
+        client_factory=lambda: httpx.AsyncClient(transport=empty_transport),
+        ddgs_search_fn=bad_ddgs,
+    )
+    bad_reddit = RedditRetriever(
+        client_factory=lambda: httpx.AsyncClient(transport=empty_transport),
+        web_retriever=bad_web,
+    )
+    bad_mgr = McpProxyManager({}, tmp_path, web_retriever=bad_web, reddit_retriever=bad_reddit)
+    bad_res, bad_err = await bad_mgr.reddit_search(query="DigiLens Argo smart glasses", limit=5)
+    assert bad_err is True
+    assert "No matching Reddit posts" in bad_res["error"]
+
+    # When web fallback returns genuine reddit.com results matching the query, accept them
+    good_ddgs = lambda _q, _lim, _b: [
+        {
+            "title": "DIGILENS ARGO rugged enterprise AR glasses",
+            "href": "https://www.reddit.com/r/AR_MR_XR/comments/108g8fz/digilens_argo/",
+            "body": "Specs and developer discussion on DigiLens Argo smart glasses.",
+        }
+    ]
+    good_web = DirectWebRetriever(
+        client_factory=lambda: httpx.AsyncClient(transport=empty_transport),
+        ddgs_search_fn=good_ddgs,
+    )
+    good_reddit = RedditRetriever(
+        client_factory=lambda: httpx.AsyncClient(transport=empty_transport),
+        web_retriever=good_web,
+    )
+    good_mgr = McpProxyManager({}, tmp_path, web_retriever=good_web, reddit_retriever=good_reddit)
+    good_res, good_err = await good_mgr.reddit_search(query="DigiLens Argo smart glasses", limit=5)
+    assert good_err is False
+    assert good_res["provider"] == "reddit-ddgs-fallback"
+    assert "DIGILENS ARGO" in good_res["results"]
 
 
 @pytest.mark.asyncio
