@@ -17,6 +17,7 @@ from pax_pipecat.pipeline import (
     build_session_bundle,
     build_transport_params,
 )
+from pax_pipecat.providers import ProviderNotConfiguredError
 
 
 class _DummyLLM(FrameProcessor):
@@ -25,7 +26,7 @@ class _DummyLLM(FrameProcessor):
 
 def test_build_gemini_live_service_requires_key() -> None:
     cfg = ServerConfig(gemini_api_key="")
-    with pytest.raises(ValueError, match="GEMINI_API_KEY"):
+    with pytest.raises(ProviderNotConfiguredError, match="GEMINI_API_KEY"):
         build_gemini_live_service(cfg)
 
 

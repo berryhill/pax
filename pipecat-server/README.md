@@ -23,9 +23,12 @@ uv run pax-pipecat
 Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`).
 
 ### Live Endpoints
-- `GET /health` — Service health, Pipecat version, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
-- `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer and trickle ICE endpoints.
-- `GET /api/v1/sessions` — Active & recent session summaries with per-session latency/turn counts.
+- `GET /health` — Service health, Pipecat version, registered providers, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
+- `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`ProviderCapabilities`).
+- `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer (with optional `request_data` session-start provider/model/voice/FPS selection) and trickle ICE endpoints.
+- `GET /api/v1/sessions` — Active & recent session summaries with capabilities, latency, turns, and error telemetry.
+- `POST /api/v1/sessions/{session_id}/context` — Inject asynchronous context into an active session (`interruptible=False`, capability-gated).
+- `POST /api/v1/sessions/{session_id}/interrupt` — Cancel active spoken output only (`InterruptionFrame`, leaving background tasks running).
 - `GET /api/v1/metrics/summary` — Aggregate P50/P95/P99 user-bot latency, service TTFB/TTFA, turn, and interruption statistics.
 - `GET /client/` — Optional `pipecat-ai-prebuilt` browser WebRTC test UI for immediate audio + webcam validation.
 

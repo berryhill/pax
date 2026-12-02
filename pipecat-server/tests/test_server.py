@@ -120,3 +120,60 @@ def test_prebuilt_ui_mounted_at_client() -> None:
         ui_res = client.get("/client/index.html")
         assert ui_res.status_code == 200
         assert "html" in ui_res.text.lower()
+
+
+def test_providers_discovery_and_capability_gating_on_offer() -> None:
+    cfg = ServerConfig(gemini_api_key="test-key-placeholder", mount_prebuilt_ui=False)
+    handler = _FakeWebRTCHandler()
+    app = create_app(cfg, webrtc_handler=handler)
+
+    with TestClient(app) as client:
+        prov_res = client.get("/api/v1/providers")
+        assert prov_res.status_code == 200
+        body = prov_res.json()
+        assert body["default_provider"] == "gemini_live"
+        assert len(body["providers"]) == 1
+        assert body["providers"][0]["capabilities"]["supports_video_stream"] is True
+
+        # Unknown provider -> 400
+        bad_prov = client.post(
+            "/api/offer",
+            json={"sdp": "v=0", "type": "offer", "request_data": {"provider": "nonexistent"}},
+        )
+        assert bad_prov.status_code == 400
+        assert bad_prov.json()["detail"]["code"] == "PROVIDER_NOT_FOUND"
+
+        # Unsupported capability (voice cloning on Gemini) -> 400
+        bad_cap = client.post(
+            "/api/offer",
+            json={
+                "sdp": "v=0",
+                "type": "offer",
+                "request_data": {"reference_voice_path": "/tmp/voice.wav"},
+            },
+        )
+        assert bad_cap.status_code == 400
+        assert bad_cap.json()["detail"]["code"] == "UNSUPPORTED_CAPABILITY"
+
+        # Valid session-start override succeeds and returns session_id + provider/model
+        ok_offer = client.post(
+            "/api/offer",
+            json={
+                "sdp": "v=0",
+                "type": "offer",
+                "request_data": {
+                    "provider": "gemini_live",
+                    "model": "models/gemini-3.8-live",
+                    "voice": "Aoede",
+                    "camera_fps": 2,
+                },
+            },
+        )
+        assert ok_offer.status_code == 200
+        assert ok_offer.json()["provider_id"] == "gemini_live"
+        assert ok_offer.json()["model"] == "models/gemini-3.8-live"
+        assert ok_offer.json()["session_id"]
+
+        # Unknown session context/interrupt -> 404
+        assert client.post("/api/v1/sessions/missing/context", json={"text": "hi"}).status_code == 404
+        assert client.post("/api/v1/sessions/missing/interrupt").status_code == 404
