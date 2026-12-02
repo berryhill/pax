@@ -3,6 +3,7 @@
 Standalone **Lane 2 (`Pipecat Multi-Model`)** proof-of-concept server introduced under Epic [#79](https://github.com/berryhill/pax/issues/79) / Workstream 2 ([#82](https://github.com/berryhill/pax/issues/82)).
 
 - **Strictly isolated from Lane 1 (`Gemini Direct`) and `bridge/` (`pax-fleet-bridge`)**: `bridge/` retains zero Pipecat or WebRTC dependencies, and Lane 1 Android sessions continue connecting directly to Gemini Live unchanged.
+- **Reconciled Deployment Topology:** Designed to colocate with local inference runtimes on a single rented Vast.ai `2 × RTX 5060 Ti 16 GB` Linux instance (or run CPU/cloud-only fallback on owned Linux/macOS hosts) while connecting securely to distributed `pax-fleet-bridge` machines over Tailscale/Ed25519 (see [Dual-Lane Architecture & Infrastructure Strategy](../docs/architecture/dual-lane-architecture.md)).
 - **Linux / macOS server runtime only** (Termux-on-Android hosting is deprecated per [#78](https://github.com/berryhill/pax/issues/78)).
 - Built on canonical **`pipecat-ai >= 1.17.0`** primitives:
   - `PipelineWorker` + `WorkerRunner(auto_end=False)`
