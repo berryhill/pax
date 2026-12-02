@@ -18,6 +18,7 @@ from .web_retrieval import (
     DirectWebRetriever,
     RedditRetriever,
     is_empty_ddg_result,
+    is_relevant_search_text,
     parse_reddit_target,
 )
 
@@ -527,28 +528,32 @@ class McpProxyManager:
                 args["safeSearch"] = str(safesearch).strip()
             try:
                 res = await client.call_tool("search", args)
-                if not res["is_error"] and not is_empty_ddg_result(res["text"]):
+                if (
+                    not res["is_error"]
+                    and not is_empty_ddg_result(res["text"])
+                    and is_relevant_search_text(q, res["text"])
+                ):
                     return {
                         "query": q,
                         "provider": "ddg-search",
                         "results": res["text"],
                     }, False
                 ddg_error = res["text"] or "DuckDuckGo returned no results."
-                logger.info("ddg-search returned empty/throttled response; trying fallback for %r", q)
+                logger.info("ddg-search returned empty/irrelevant response; trying fallback for %r", q)
             except McpProxyError as exc:
                 ddg_error = str(exc)
                 logger.warning("ddg-search failed (%s); trying fallback for %r", exc, q)
 
         try:
-            fb_text, fb_items = await self._web_retriever.fallback_search(
+            fb_text, fb_items, fb_provider = await self._web_retriever.search_with_provider(
                 q,
                 max_results=eff_max,
                 normalizer=normalize_voice_text,
             )
-            if fb_text:
+            if fb_text and fb_items:
                 return {
                     "query": q,
-                    "provider": "bing-rss-fallback",
+                    "provider": fb_provider or "web-search-fallback",
                     "results": fb_text,
                     "items": fb_items,
                 }, False

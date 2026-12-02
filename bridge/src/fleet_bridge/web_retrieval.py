@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import os
@@ -57,6 +58,234 @@ _REDDIT_SUB_PATH_RE = re.compile(
 _VALID_BROWSE_SORTS = frozenset({"hot", "new", "top", "rising"})
 _VALID_SEARCH_SORTS = frozenset({"relevance", "hot", "top", "new", "comments"})
 _VALID_TIME_FILTERS = frozenset({"hour", "day", "week", "month", "year", "all"})
+
+_SITE_OPERATOR_RE = re.compile(r"(?:^|\s)site:([^\s]+)", re.IGNORECASE)
+_TOKEN_RE = re.compile(r"[a-z0-9][a-z0-9._+-]*", re.IGNORECASE)
+_QUERY_STOPWORDS = frozenset(
+    {
+        "a",
+        "an",
+        "and",
+        "are",
+        "as",
+        "at",
+        "be",
+        "been",
+        "being",
+        "but",
+        "by",
+        "can",
+        "could",
+        "did",
+        "do",
+        "does",
+        "for",
+        "from",
+        "had",
+        "has",
+        "have",
+        "how",
+        "in",
+        "into",
+        "is",
+        "it",
+        "its",
+        "just",
+        "like",
+        "me",
+        "more",
+        "most",
+        "my",
+        "no",
+        "not",
+        "of",
+        "on",
+        "only",
+        "or",
+        "our",
+        "over",
+        "please",
+        "should",
+        "so",
+        "some",
+        "such",
+        "than",
+        "that",
+        "the",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "they",
+        "this",
+        "to",
+        "very",
+        "was",
+        "we",
+        "were",
+        "what",
+        "when",
+        "where",
+        "which",
+        "who",
+        "why",
+        "will",
+        "with",
+        "would",
+        "you",
+        "your",
+    }
+)
+_REDDIT_FILLER_TOKENS = frozenset(
+    {
+        "about",
+        "discussion",
+        "discussions",
+        "find",
+        "info",
+        "information",
+        "post",
+        "posts",
+        "reddit",
+        "search",
+        "tell",
+        "thread",
+        "threads",
+    }
+)
+
+
+def extract_site_constraint(query: str) -> tuple[str | None, str | None]:
+    """Extract optional `site:host[/path]` constraint from a search query."""
+    m = _SITE_OPERATOR_RE.search(query or "")
+    if not m:
+        return None, None
+    raw = m.group(1).strip().strip("/")
+    if not raw:
+        return None, None
+    if "://" in raw:
+        parsed = urlparse(raw)
+        host = (parsed.hostname or "").strip().lower().rstrip(".")
+        path = (parsed.path or "").strip()
+    else:
+        parts = raw.split("/", 1)
+        host = parts[0].strip().lower().rstrip(".")
+        path = f"/{parts[1]}" if len(parts) > 1 and parts[1].strip() else ""
+    if not host:
+        return None, None
+    host = host.removeprefix("www.")
+    norm_path = path.rstrip("/") if path and path != "/" else None
+    return host, norm_path
+
+
+def extract_meaningful_query_tokens(query: str, *, drop_reddit_filler: bool = False) -> list[str]:
+    """Return deduplicated lowercase content tokens from a query (excluding site: and stopwords)."""
+    stripped = _SITE_OPERATOR_RE.sub(" ", query or "")
+    tokens: list[str] = []
+    seen: set[str] = set()
+    for raw_tok in _TOKEN_RE.findall(stripped.lower()):
+        tok = raw_tok.strip("._+-")
+        if len(tok) < 2 or tok in _QUERY_STOPWORDS:
+            continue
+        if drop_reddit_filler and tok in _REDDIT_FILLER_TOKENS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            tokens.append(tok)
+    return tokens
+
+
+def _url_matches_site(url: str, required_host: str | None, required_path: str | None = None) -> bool:
+    if not required_host:
+        return True
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").strip().lower().rstrip(".")
+    req = required_host.strip().lower().rstrip(".").removeprefix("www.")
+    if not host:
+        return False
+    if host != req and not host.endswith(f".{req}"):
+        return False
+    if required_path:
+        path = (parsed.path or "").lower()
+        if not path.startswith(required_path.lower()):
+            return False
+    return True
+
+
+def _text_matches_query_tokens(text: str, tokens: list[str]) -> bool:
+    if not tokens:
+        return True
+    haystack = (text or "").lower()
+    return any(tok in haystack for tok in tokens)
+
+
+def validate_search_items(
+    query: str,
+    items: list[dict[str, str]],
+    *,
+    require_host: str | None = None,
+    require_path_prefix: str | None = None,
+) -> list[dict[str, str]]:
+    """Filter search results to reject domain-mismatched or completely unrelated decoy items."""
+    site_host, site_path = extract_site_constraint(query)
+    eff_host = require_host or site_host
+    eff_path = require_path_prefix if require_path_prefix is not None else site_path
+    tokens = extract_meaningful_query_tokens(query)
+
+    validated: list[dict[str, str]] = []
+    for item in items:
+        title = str(item.get("title") or "").strip()
+        url = str(item.get("url") or "").strip()
+        snippet = str(item.get("snippet") or "").strip()
+        if not title and not snippet:
+            continue
+        if eff_host and not _url_matches_site(url, eff_host, eff_path):
+            continue
+        combined = f"{title} {snippet} {url}"
+        if tokens and not _text_matches_query_tokens(combined, tokens):
+            continue
+        validated.append(
+            {
+                "title": title,
+                "url": url,
+                "snippet": snippet,
+                "source": str(item.get("source") or (urlparse(url).hostname or "").removeprefix("www.")),
+            }
+        )
+    return validated
+
+
+def is_relevant_search_text(query: str, text: str | None) -> bool:
+    """Guardrail for plain-text search responses (e.g. upstream MCP) to reject decoy outputs."""
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return False
+    tokens = extract_meaningful_query_tokens(query)
+    if not tokens:
+        return True
+    return _text_matches_query_tokens(cleaned, tokens)
+
+
+def _build_relaxed_reddit_queries(query: str) -> list[str]:
+    """Generate progressively shorter keyword queries for strict AND-matching APIs like PullPush."""
+    q = (query or "").strip()
+    if not q:
+        return []
+    candidates: list[str] = [q]
+    core_tokens = extract_meaningful_query_tokens(q, drop_reddit_filler=True)
+    if not core_tokens:
+        core_tokens = extract_meaningful_query_tokens(q, drop_reddit_filler=False)
+    for size in (3, 2):
+        if len(core_tokens) > size:
+            relaxed = " ".join(core_tokens[:size])
+            if relaxed.lower() != q.lower() and relaxed not in candidates:
+                candidates.append(relaxed)
+    if len(core_tokens) >= 2:
+        joined = " ".join(core_tokens)
+        if joined.lower() != q.lower() and joined not in candidates:
+            candidates.insert(1, joined)
+    return candidates
 
 
 def is_empty_ddg_result(text: str | None) -> bool:
@@ -295,9 +524,29 @@ class DirectWebRetriever:
         *,
         timeout_sec: float = 12.0,
         client_factory: Callable[[], httpx.AsyncClient] | None = None,
+        ddgs_search_fn: Callable[[str, int, str], list[dict[str, Any]]] | None = None,
+        brave_api_key: str | None = None,
+        tavily_api_key: str | None = None,
+        searxng_url: str | None = None,
     ) -> None:
         self._timeout_sec = timeout_sec
         self._client_factory = client_factory
+        self._ddgs_search_fn = ddgs_search_fn
+        self._brave_api_key = (
+            brave_api_key
+            if brave_api_key is not None
+            else os.environ.get("BRAVE_SEARCH_API_KEY", "").strip()
+        )
+        self._tavily_api_key = (
+            tavily_api_key
+            if tavily_api_key is not None
+            else os.environ.get("TAVILY_API_KEY", "").strip()
+        )
+        self._searxng_url = (
+            searxng_url
+            if searxng_url is not None
+            else os.environ.get("SEARXNG_URL", "").strip().rstrip("/")
+        )
 
     def _make_client(self) -> httpx.AsyncClient:
         if self._client_factory is not None:
@@ -308,6 +557,248 @@ class DirectWebRetriever:
             headers={"User-Agent": DEFAULT_WEB_USER_AGENT},
         )
 
+    @staticmethod
+    def _format_search_items(
+        items: list[dict[str, str]],
+        *,
+        normalizer: Callable[[str, int], str],
+        max_chars: int = 2800,
+    ) -> str:
+        lines: list[str] = []
+        for idx, item in enumerate(items, start=1):
+            title = item.get("title") or ""
+            link = item.get("url") or ""
+            desc = item.get("snippet") or ""
+            domain = item.get("source") or (urlparse(link).hostname or "").removeprefix("www.")
+            src_tag = f" [{domain}]" if domain else ""
+            snippet_part = f" — {_shorten(desc, 220)}" if desc else ""
+            url_part = f" ({link})" if link else ""
+            lines.append(f"{idx}. {title}{src_tag}{snippet_part}{url_part}")
+        return normalizer("\n".join(lines), max_chars)
+
+    async def _search_brave_api(self, query: str, limit: int) -> list[dict[str, str]]:
+        if not self._brave_api_key:
+            return []
+        async with self._make_client() as client:
+            resp = await client.get(
+                "https://api.search.brave.com/res/v1/web/search",
+                params={"q": query, "count": limit},
+                headers={
+                    "Accept": "application/json",
+                    "X-Subscription-Token": self._brave_api_key,
+                },
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        raw_results = ((payload or {}).get("web") or {}).get("results") or []
+        items: list[dict[str, str]] = []
+        for r in raw_results[:limit]:
+            if not isinstance(r, dict):
+                continue
+            url = str(r.get("url") or "").strip()
+            items.append(
+                {
+                    "title": html.unescape(str(r.get("title") or "").strip()),
+                    "url": url,
+                    "snippet": html.unescape(str(r.get("description") or "").strip()),
+                    "source": (urlparse(url).hostname or "").removeprefix("www."),
+                }
+            )
+        return items
+
+    async def _search_tavily_api(self, query: str, limit: int) -> list[dict[str, str]]:
+        if not self._tavily_api_key:
+            return []
+        async with self._make_client() as client:
+            resp = await client.post(
+                "https://api.tavily.com/search",
+                json={
+                    "api_key": self._tavily_api_key,
+                    "query": query,
+                    "max_results": limit,
+                    "search_depth": "basic",
+                },
+                headers={"Accept": "application/json"},
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        raw_results = (payload or {}).get("results") or []
+        items: list[dict[str, str]] = []
+        for r in raw_results[:limit]:
+            if not isinstance(r, dict):
+                continue
+            url = str(r.get("url") or "").strip()
+            items.append(
+                {
+                    "title": html.unescape(str(r.get("title") or "").strip()),
+                    "url": url,
+                    "snippet": html.unescape(str(r.get("content") or "").strip()),
+                    "source": (urlparse(url).hostname or "").removeprefix("www."),
+                }
+            )
+        return items
+
+    async def _search_searxng(self, query: str, limit: int) -> list[dict[str, str]]:
+        if not self._searxng_url:
+            return []
+        async with self._make_client() as client:
+            resp = await client.get(
+                f"{self._searxng_url}/search",
+                params={"q": query, "format": "json"},
+                headers={"Accept": "application/json", "User-Agent": DEFAULT_WEB_USER_AGENT},
+                follow_redirects=True,
+            )
+            resp.raise_for_status()
+            payload = resp.json()
+        raw_results = (payload or {}).get("results") or []
+        items: list[dict[str, str]] = []
+        for r in raw_results[:limit]:
+            if not isinstance(r, dict):
+                continue
+            url = str(r.get("url") or "").strip()
+            items.append(
+                {
+                    "title": html.unescape(str(r.get("title") or "").strip()),
+                    "url": url,
+                    "snippet": html.unescape(str(r.get("content") or "").strip()),
+                    "source": (urlparse(url).hostname or "").removeprefix("www."),
+                }
+            )
+        return items
+
+    def _run_ddgs_sync(self, query: str, limit: int, backend: str) -> list[dict[str, Any]]:
+        if self._ddgs_search_fn is not None:
+            return list(self._ddgs_search_fn(query, limit, backend) or [])
+        try:
+            from ddgs import DDGS
+        except ImportError:
+            return []
+        timeout_int = max(5, int(self._timeout_sec))
+        return list(DDGS(timeout=timeout_int).text(query, max_results=limit, backend=backend) or [])
+
+    async def _search_ddgs(self, query: str, limit: int) -> list[dict[str, str]]:
+        # Skip live ddgs network calls when a mock HTTP client_factory is injected without a ddgs_search_fn
+        if self._client_factory is not None and self._ddgs_search_fn is None:
+            return []
+        backends = ("auto", "yahoo", "bing")
+        for backend in backends:
+            try:
+                raw_results = await asyncio.wait_for(
+                    asyncio.to_thread(self._run_ddgs_sync, query, limit, backend),
+                    timeout=self._timeout_sec,
+                )
+            except Exception as exc:
+                logger.debug("ddgs search failed (backend=%s): %s", backend, exc)
+                continue
+            items: list[dict[str, str]] = []
+            for r in raw_results[:limit]:
+                if not isinstance(r, dict):
+                    continue
+                url = str(r.get("href") or r.get("url") or "").strip()
+                title = html.unescape(str(r.get("title") or "").strip())
+                snippet = html.unescape(str(r.get("body") or r.get("snippet") or "").strip())
+                if not title and not snippet:
+                    continue
+                items.append(
+                    {
+                        "title": title,
+                        "url": url,
+                        "snippet": snippet,
+                        "source": (urlparse(url).hostname or "").removeprefix("www."),
+                    }
+                )
+            if items:
+                return items
+        return []
+
+    async def _search_google_news_rss(self, query: str, limit: int) -> list[dict[str, str]]:
+        url = (
+            f"https://news.google.com/rss/search?q={quote_plus(query)}"
+            "&hl=en-US&gl=US&ceid=US:en"
+        )
+        async with self._make_client() as client:
+            resp = await client.get(url, follow_redirects=True)
+            resp.raise_for_status()
+            xml_text = resp.text
+
+        root = ET.fromstring(xml_text)
+        items: list[dict[str, str]] = []
+        for item in root.findall(".//item")[:limit]:
+            title = html.unescape((item.findtext("title") or "").strip())
+            link = (item.findtext("link") or "").strip()
+            desc_raw = html.unescape((item.findtext("description") or "").strip())
+            desc = re.sub(r"<[^>]+>", " ", desc_raw)
+            desc = " ".join(desc.split())
+            source_el = item.find("source")
+            source_name = (source_el.text or "").strip() if source_el is not None else ""
+            if not title and not desc:
+                continue
+            domain = source_name or (urlparse(link).hostname or "").removeprefix("www.")
+            items.append({"title": title, "url": link, "snippet": desc, "source": domain})
+        return items
+
+    async def search_with_provider(
+        self,
+        query: str,
+        *,
+        max_results: int = 5,
+        normalizer: Callable[[str, int], str],
+        max_chars: int = 2800,
+        require_host: str | None = None,
+        require_path_prefix: str | None = None,
+    ) -> tuple[str, list[dict[str, str]], str]:
+        """Run validated multi-tier web search fallback without poisoned Bing RSS."""
+        q = (query or "").strip()
+        if not q:
+            return "", [], ""
+        limit = max(1, min(10, int(max_results)))
+        site_host, site_path = extract_site_constraint(q)
+        eff_host = require_host or site_host
+        eff_path = require_path_prefix if require_path_prefix is not None else site_path
+
+        providers: list[tuple[str, Callable[[str, int], Any]]] = []
+        if self._brave_api_key:
+            providers.append(("brave-api", self._search_brave_api))
+        if self._tavily_api_key:
+            providers.append(("tavily-api", self._search_tavily_api))
+        if self._searxng_url:
+            providers.append(("searxng", self._search_searxng))
+        providers.append(("ddgs-fallback", self._search_ddgs))
+        # Google News RSS wraps links under news.google.com, so skip it when a specific host is required
+        if not eff_host:
+            providers.append(("google-news-rss-fallback", self._search_google_news_rss))
+
+        for provider_name, fn in providers:
+            try:
+                raw_items = await fn(q, limit)
+            except Exception as exc:
+                logger.debug("Search fallback provider '%s' failed for %r: %s", provider_name, q, exc)
+                continue
+            validated = validate_search_items(
+                q,
+                raw_items,
+                require_host=eff_host,
+                require_path_prefix=eff_path,
+            )
+            if validated:
+                formatted = self._format_search_items(
+                    validated[:limit],
+                    normalizer=normalizer,
+                    max_chars=max_chars,
+                )
+                return formatted, validated[:limit], provider_name
+            if raw_items:
+                logger.warning(
+                    "Rejected %d irrelevant/domain-mismatched results from '%s' for %r",
+                    len(raw_items),
+                    provider_name,
+                    q,
+                )
+
+        return "", [], ""
+
     async def fallback_search(
         self,
         query: str,
@@ -316,36 +807,14 @@ class DirectWebRetriever:
         normalizer: Callable[[str, int], str],
         max_chars: int = 2800,
     ) -> tuple[str, list[dict[str, str]]]:
-        """Search via Bing RSS XML as a lightweight fallback when DuckDuckGo throttles."""
-        q = (query or "").strip()
-        if not q:
-            return "", []
-        limit = max(1, min(10, int(max_results)))
-        url = f"https://www.bing.com/search?q={quote_plus(q)}&format=rss"
-
-        async with self._make_client() as client:
-            resp = await client.get(url, follow_redirects=True)
-            resp.raise_for_status()
-            xml_text = resp.text
-
-        root = ET.fromstring(xml_text)
-        items: list[dict[str, str]] = []
-        lines: list[str] = []
-        for idx, item in enumerate(root.findall(".//item")[:limit], start=1):
-            title = html.unescape((item.findtext("title") or "").strip())
-            link = (item.findtext("link") or "").strip()
-            desc = html.unescape((item.findtext("description") or "").strip())
-            if not title and not desc:
-                continue
-            domain = urlparse(link).hostname or ""
-            domain = domain.removeprefix("www.")
-            items.append({"title": title, "url": link, "snippet": desc, "source": domain})
-            src_tag = f" [{domain}]" if domain else ""
-            snippet_part = f" — {_shorten(desc, 220)}" if desc else ""
-            url_part = f" ({link})" if link else ""
-            lines.append(f"{idx}. {title}{src_tag}{snippet_part}{url_part}")
-
-        return normalizer("\n".join(lines), max_chars), items
+        """Backward-compatible wrapper returning (formatted_text, validated_items)."""
+        text, items, _ = await self.search_with_provider(
+            query,
+            max_results=max_results,
+            normalizer=normalizer,
+            max_chars=max_chars,
+        )
+        return text, items
 
     async def direct_fetch(
         self,
@@ -403,7 +872,8 @@ class RedditRetriever:
 
     Uses Reddit OAuth when credentials are configured, then official Reddit public JSON,
     and falls back gracefully to public Reddit archive/search endpoints (Arctic Shift,
-    PullPush, Bing RSS) when Reddit blocks unauthenticated IPs with 403/302-login/429.
+    PullPush, and validated web search restricted to reddit.com) when Reddit blocks
+    unauthenticated IPs with 403/302-login/429.
     """
 
     def __init__(
@@ -666,85 +1136,109 @@ class RedditRetriever:
             posts = self._extract_reddit_listing_posts(data)
             provider = "reddit-json"
 
-            # Fallback 1: Arctic Shift (when subreddit is specified)
+            relaxed_queries = _build_relaxed_reddit_queries(q)
+            query_tokens = extract_meaningful_query_tokens(q, drop_reddit_filler=True) or extract_meaningful_query_tokens(q)
+
+            # Fallback 1: Arctic Shift (when subreddit is specified; try title then full-text query)
             if not posts and sub:
-                try:
-                    as_resp = await client.get(
-                        "https://arctic-shift.photon-reddit.com/api/posts/search",
-                        params={"subreddit": sub, "title": q, "limit": eff_limit, "sort": "desc"},
-                        headers={"User-Agent": self._user_agent, "Accept": "application/json"},
-                    )
-                    if as_resp.status_code == 200:
-                        raw_posts = (as_resp.json() or {}).get("data") or []
-                        posts = [
-                            {
-                                "id": p.get("id") or "",
-                                "subreddit": p.get("subreddit") or sub,
-                                "title": p.get("title") or "",
-                                "author": p.get("author") or "",
-                                "score": p.get("score"),
-                                "num_comments": p.get("num_comments"),
-                                "selftext": p.get("selftext") or "",
-                                "permalink": p.get("permalink") or "",
-                            }
-                            for p in raw_posts
-                            if isinstance(p, dict) and p.get("title")
-                        ]
-                        provider = "reddit-arctic-shift"
-                except Exception as exc:
-                    logger.debug("Arctic Shift search failed: %s", exc)
+                for candidate_q in relaxed_queries:
+                    for field_name in ("title", "query"):
+                        try:
+                            as_resp = await client.get(
+                                "https://arctic-shift.photon-reddit.com/api/posts/search",
+                                params={"subreddit": sub, field_name: candidate_q, "limit": eff_limit, "sort": "desc"},
+                                headers={"User-Agent": self._user_agent, "Accept": "application/json"},
+                            )
+                            if as_resp.status_code == 200:
+                                raw_posts = (as_resp.json() or {}).get("data") or []
+                                posts = [
+                                    {
+                                        "id": p.get("id") or "",
+                                        "subreddit": p.get("subreddit") or sub,
+                                        "title": p.get("title") or "",
+                                        "author": p.get("author") or "",
+                                        "score": p.get("score"),
+                                        "num_comments": p.get("num_comments"),
+                                        "selftext": p.get("selftext") or "",
+                                        "permalink": p.get("permalink") or "",
+                                    }
+                                    for p in raw_posts
+                                    if isinstance(p, dict)
+                                    and p.get("title")
+                                    and _text_matches_query_tokens(
+                                        f"{p.get('title') or ''} {p.get('selftext') or ''}",
+                                        query_tokens,
+                                    )
+                                ]
+                                if posts:
+                                    provider = "reddit-arctic-shift"
+                                    break
+                        except Exception as exc:
+                            logger.debug("Arctic Shift search failed: %s", exc)
+                    if posts:
+                        break
 
-            # Fallback 2: PullPush global/subreddit search
+            # Fallback 2: PullPush global/subreddit search with progressive keyword relaxation
             if not posts:
-                try:
-                    pp_params: dict[str, Any] = {"q": q, "size": eff_limit}
-                    if sub:
-                        pp_params["subreddit"] = sub
-                    pp_resp = await client.get(
-                        "https://api.pullpush.io/reddit/search/submission/",
-                        params=pp_params,
-                        headers={"User-Agent": self._user_agent, "Accept": "application/json"},
-                    )
-                    if pp_resp.status_code == 200:
-                        raw_posts = (pp_resp.json() or {}).get("data") or []
-                        posts = [
-                            {
-                                "id": p.get("id") or "",
-                                "subreddit": p.get("subreddit") or (sub or ""),
-                                "title": p.get("title") or "",
-                                "author": p.get("author") or "",
-                                "score": p.get("score"),
-                                "num_comments": p.get("num_comments"),
-                                "selftext": p.get("selftext") or "",
-                                "permalink": p.get("permalink") or "",
-                            }
-                            for p in raw_posts
-                            if isinstance(p, dict) and p.get("title")
-                        ]
-                        provider = "reddit-pullpush"
-                except Exception as exc:
-                    logger.debug("PullPush search failed: %s", exc)
+                for candidate_q in relaxed_queries:
+                    try:
+                        pp_params: dict[str, Any] = {"q": candidate_q, "size": eff_limit}
+                        if sub:
+                            pp_params["subreddit"] = sub
+                        pp_resp = await client.get(
+                            "https://api.pullpush.io/reddit/search/submission/",
+                            params=pp_params,
+                            headers={"User-Agent": self._user_agent, "Accept": "application/json"},
+                        )
+                        if pp_resp.status_code == 200:
+                            raw_posts = (pp_resp.json() or {}).get("data") or []
+                            posts = [
+                                {
+                                    "id": p.get("id") or "",
+                                    "subreddit": p.get("subreddit") or (sub or ""),
+                                    "title": p.get("title") or "",
+                                    "author": p.get("author") or "",
+                                    "score": p.get("score"),
+                                    "num_comments": p.get("num_comments"),
+                                    "selftext": p.get("selftext") or "",
+                                    "permalink": p.get("permalink") or "",
+                                }
+                                for p in raw_posts
+                                if isinstance(p, dict)
+                                and p.get("title")
+                                and _text_matches_query_tokens(
+                                    f"{p.get('title') or ''} {p.get('selftext') or ''}",
+                                    query_tokens,
+                                )
+                            ]
+                            if posts:
+                                provider = "reddit-pullpush"
+                                break
+                    except Exception as exc:
+                        logger.debug("PullPush search failed (%r): %s", candidate_q, exc)
 
-        # Fallback 3: Bing RSS site:reddit.com
+        # Fallback 3: Validated web search strictly restricted to reddit.com
         if not posts:
             try:
                 site_prefix = f"site:reddit.com/r/{sub}" if sub else "site:reddit.com"
-                text, items = await self._web_retriever.fallback_search(
+                text, items, fb_provider = await self._web_retriever.search_with_provider(
                     f"{site_prefix} {q}",
                     max_results=eff_limit,
                     normalizer=normalizer,
                     max_chars=max_chars,
+                    require_host="reddit.com",
+                    require_path_prefix=f"/r/{sub}" if sub else None,
                 )
-                if text:
+                if text and items:
                     return {
                         "query": q,
                         "subreddit": sub,
-                        "provider": "reddit-bing-rss-fallback",
+                        "provider": f"reddit-{fb_provider}" if fb_provider else "reddit-web-fallback",
                         "results": text,
                         "items": items,
                     }, False
             except Exception as exc:
-                logger.debug("Bing RSS Reddit fallback failed: %s", exc)
+                logger.debug("Validated web Reddit fallback failed: %s", exc)
 
         if not posts:
             return {
