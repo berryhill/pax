@@ -357,6 +357,77 @@ async def test_ed25519_auth_mcp_sse_and_messages(tmp_path: Path) -> None:
                 replay_resp = await client.post(endpoint_path, content=rpc_body, headers=msg_headers)
                 assert replay_resp.status_code == 401
                 assert replay_resp.json()["error"]["code"] == ErrorCode.NONCE_REPLAYED
+
+                # Tampered JSON-RPC body fails with 401 INVALID_SIGNATURE
+                tampered_rpc = json.dumps(
+                    {"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {"evil": True}}
+                ).encode("utf-8")
+                tampered_body_headers = _sign_headers(
+                    seed=seed,
+                    device_id=dev_id,
+                    method="POST",
+                    path_and_query=endpoint_path,
+                    body=rpc_body,
+                )
+                tampered_body_headers["Content-Type"] = "application/json"
+                tampered_body_resp = await client.post(
+                    endpoint_path, content=tampered_rpc, headers=tampered_body_headers
+                )
+                assert tampered_body_resp.status_code == 401
+                assert tampered_body_resp.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+                # Tampered session_id query string fails with 401 INVALID_SIGNATURE
+                tampered_q_headers = _sign_headers(
+                    seed=seed,
+                    device_id=dev_id,
+                    method="POST",
+                    path_and_query=endpoint_path,
+                    body=rpc_body,
+                )
+                tampered_q_headers["Content-Type"] = "application/json"
+                tampered_q_resp = await client.post(
+                    "/mcp_server/messages?session_id=forged-session-id",
+                    content=rpc_body,
+                    headers=tampered_q_headers,
+                )
+                assert tampered_q_resp.status_code == 401
+                assert tampered_q_resp.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+                # Revoking device immediately rejects subsequent MCP JSON-RPC POSTs and SSE reconnects
+                revoke_headers = _sign_headers(
+                    seed=seed,
+                    device_id=dev_id,
+                    method="POST",
+                    path_and_query=f"/api/v1/devices/{dev_id}/revoke",
+                )
+                revoke_resp = await client.post(
+                    f"/api/v1/devices/{dev_id}/revoke", headers=revoke_headers
+                )
+                assert revoke_resp.status_code == 200
+
+                post_revoke_msg_headers = _sign_headers(
+                    seed=seed,
+                    device_id=dev_id,
+                    method="POST",
+                    path_and_query=endpoint_path,
+                    body=rpc_body,
+                )
+                post_revoke_msg_headers["Content-Type"] = "application/json"
+                post_revoke_msg = await client.post(
+                    endpoint_path, content=rpc_body, headers=post_revoke_msg_headers
+                )
+                assert post_revoke_msg.status_code == 403
+                assert post_revoke_msg.json()["error"]["code"] == ErrorCode.DEVICE_REVOKED
+
+            post_revoke_sse_headers = _sign_headers(
+                seed=seed,
+                device_id=dev_id,
+                method="GET",
+                path_and_query="/mcp_server/sse",
+            )
+            post_revoke_sse = await client.get("/mcp_server/sse", headers=post_revoke_sse_headers)
+            assert post_revoke_sse.status_code == 403
+            assert post_revoke_sse.json()["error"]["code"] == ErrorCode.DEVICE_REVOKED
     finally:
         srv.should_exit = True
         await run
@@ -454,16 +525,147 @@ def test_legacy_bearer_transition_mode_and_loopback(
         assert health["ed25519_auth_enabled"] is True
         assert health["legacy_bearer_enabled"] is False
 
-    # 3. BridgeConfig.from_env() honors FLEET_ALLOW_LEGACY_BEARER
+    # 3. BridgeConfig.from_env() honors FLEET_ALLOW_LEGACY_BEARER (isolated from any local bridge/.env)
     monkeypatch.setenv("FLEET_BEARER_TOKEN", "some-token")
     monkeypatch.setenv("FLEET_ALLOW_LEGACY_BEARER", "0")
-    assert BridgeConfig.from_env().allow_legacy_bearer is False
+    assert BridgeConfig.from_env(load_dotenv=False).allow_legacy_bearer is False
 
     monkeypatch.setenv("FLEET_ALLOW_LEGACY_BEARER", "1")
-    assert BridgeConfig.from_env().allow_legacy_bearer is True
+    assert BridgeConfig.from_env(load_dotenv=False).allow_legacy_bearer is True
 
     monkeypatch.delenv("FLEET_ALLOW_LEGACY_BEARER", raising=False)
-    assert BridgeConfig.from_env().allow_legacy_bearer is True
+    assert BridgeConfig.from_env(load_dotenv=False).allow_legacy_bearer is True
 
     monkeypatch.delenv("FLEET_BEARER_TOKEN", raising=False)
-    assert BridgeConfig.from_env().allow_legacy_bearer is False
+    assert BridgeConfig.from_env(load_dotenv=False).allow_legacy_bearer is False
+
+
+def test_from_env_load_dotenv_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """BridgeConfig.from_env(load_dotenv=False) must ignore any local .env file on disk."""
+    dotenv_file = tmp_path / ".env"
+    dotenv_file.write_text(
+        "FLEET_BEARER_TOKEN=local-dotenv-secret\nFLEET_ALLOW_LEGACY_BEARER=1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.delenv("FLEET_BEARER_TOKEN", raising=False)
+    monkeypatch.delenv("FLEET_ALLOW_LEGACY_BEARER", raising=False)
+
+    isolated = BridgeConfig.from_env(load_dotenv=False)
+    assert isolated.bearer_token == ""
+    assert isolated.allow_legacy_bearer is False
+
+
+def test_ed25519_tampered_path_method_headers_future_skew_and_rest_endpoints(
+    tmp_path: Path,
+) -> None:
+    cfg = BridgeConfig(
+        host="0.0.0.0",
+        port=8765,
+        bearer_token="",
+        allow_legacy_bearer=False,
+        data_dir=tmp_path,
+        enable_agy=False,
+    )
+    app = create_app(cfg)
+
+    with TestClient(app) as client:
+        seed_a, _, dev_a = _pair_device(client, device_name="Pixel A")
+        seed_b, _, dev_b = _pair_device(client, device_name="Pixel B")
+
+        # 1. Enforced across additional REST endpoints (/api/v1/config, /api/v1/jobs, /api/v1/skills)
+        for endpoint in ("/api/v1/config", "/api/v1/jobs", "/api/v1/skills"):
+            unauth = client.get(endpoint)
+            assert unauth.status_code == 401
+            assert unauth.json()["error"]["code"] == ErrorCode.AUTH_HEADERS_MISSING
+
+            signed_hdrs = _sign_headers(
+                seed=seed_a,
+                device_id=dev_a,
+                method="GET",
+                path_and_query=endpoint,
+            )
+            ok = client.get(endpoint, headers=signed_hdrs)
+            assert ok.status_code == 200, f"{endpoint}: {ok.text}"
+
+        # 2. Tampered path (signed for /api/v1/agents, replayed to /api/v1/devices) -> INVALID_SIGNATURE
+        path_hdrs = _sign_headers(
+            seed=seed_a,
+            device_id=dev_a,
+            method="GET",
+            path_and_query="/api/v1/agents",
+        )
+        tampered_path = client.get("/api/v1/devices", headers=path_hdrs)
+        assert tampered_path.status_code == 401
+        assert tampered_path.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+        # 3. Tampered HTTP method (signed as GET, sent as POST) -> INVALID_SIGNATURE
+        body = b'{"turns":[]}'
+        method_hdrs = _sign_headers(
+            seed=seed_a,
+            device_id=dev_a,
+            method="GET",
+            path_and_query="/api/v1/context/turns",
+            body=body,
+        )
+        method_hdrs["Content-Type"] = "application/json"
+        tampered_method = client.post("/api/v1/context/turns", content=body, headers=method_hdrs)
+        assert tampered_method.status_code == 401
+        assert tampered_method.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+        # 4. Tampered auth headers (timestamp, nonce, device_id) -> INVALID_SIGNATURE
+        base_hdrs = _sign_headers(
+            seed=seed_a,
+            device_id=dev_a,
+            method="GET",
+            path_and_query="/api/v1/agents",
+        )
+
+        tampered_ts = dict(base_hdrs)
+        tampered_ts[HEADER_TIMESTAMP] = str(int(base_hdrs[HEADER_TIMESTAMP]) + 1)
+        resp_ts = client.get("/api/v1/agents", headers=tampered_ts)
+        assert resp_ts.status_code == 401
+        assert resp_ts.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+        tampered_nonce = dict(base_hdrs)
+        tampered_nonce[HEADER_NONCE] = b64url_encode(secrets.token_bytes(16))
+        resp_nonce = client.get("/api/v1/agents", headers=tampered_nonce)
+        assert resp_nonce.status_code == 401
+        assert resp_nonce.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+        swapped_dev = dict(base_hdrs)
+        swapped_dev[HEADER_DEVICE_ID] = dev_b
+        resp_dev = client.get("/api/v1/agents", headers=swapped_dev)
+        assert resp_dev.status_code == 401
+        assert resp_dev.json()["error"]["code"] == ErrorCode.INVALID_SIGNATURE
+
+        # 5. Future out-of-window timestamp (+120s) -> CLOCK_SKEW
+        future_hdrs = _sign_headers(
+            seed=seed_a,
+            device_id=dev_a,
+            method="GET",
+            path_and_query="/api/v1/agents",
+            timestamp=int(time.time()) + 120,
+        )
+        future_resp = client.get("/api/v1/agents", headers=future_hdrs)
+        assert future_resp.status_code == 401
+        assert future_resp.json()["error"]["code"] == ErrorCode.CLOCK_SKEW
+
+        # 6. Revoking device A immediately blocks device A while device B stays active
+        revoke_a_hdrs = _sign_headers(
+            seed=seed_b,
+            device_id=dev_b,
+            method="POST",
+            path_and_query=f"/api/v1/devices/{dev_a}/revoke",
+        )
+        assert client.post(f"/api/v1/devices/{dev_a}/revoke", headers=revoke_a_hdrs).status_code == 200
+
+        a_after = _sign_headers(seed=seed_a, device_id=dev_a, method="GET", path_and_query="/api/v1/agents")
+        a_resp = client.get("/api/v1/agents", headers=a_after)
+        assert a_resp.status_code == 403
+        assert a_resp.json()["error"]["code"] == ErrorCode.DEVICE_REVOKED
+
+        b_after = _sign_headers(seed=seed_b, device_id=dev_b, method="GET", path_and_query="/api/v1/agents")
+        assert client.get("/api/v1/agents", headers=b_after).status_code == 200

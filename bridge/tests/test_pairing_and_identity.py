@@ -244,6 +244,26 @@ def test_pair_complete_mutual_handshake_and_error_cases(tmp_path: Path) -> None:
         assert resp.status_code == 400
         assert resp.json()["error"]["code"] == ErrorCode.UNSUPPORTED_VERSION
 
+        # Unknown pairing token -> 401 PAIRING_TOKEN_UNKNOWN
+        unknown_body, _, _ = _build_signed_pair_request(token="unknown-token-value-1234567890ab")
+        resp = client.post("/pair/complete", json=unknown_body)
+        assert resp.status_code == 401
+        assert resp.json()["error"]["code"] == ErrorCode.PAIRING_TOKEN_UNKNOWN
+
+        # Expired pairing token -> 410 PAIRING_TOKEN_EXPIRED
+        expired_session = create_pairing_session(
+            identity=identity,
+            registry=registry,
+            bridge_name="workstation-alpha",
+            bridge_url="https://workstation.example.ts.net:8765",
+            ttl_seconds=60,
+            now=int(time.time()) - 400,
+        )
+        expired_body, _, _ = _build_signed_pair_request(token=expired_session.payload.token)
+        resp = client.post("/pair/complete", json=expired_body)
+        assert resp.status_code == 410
+        assert resp.json()["error"]["code"] == ErrorCode.PAIRING_TOKEN_EXPIRED
+
         # Valid mutual registration handshake -> 200 with bridge-signed confirmation
         good_body, _, dev_id_1 = _build_signed_pair_request(
             token=decoded.token,
@@ -331,6 +351,7 @@ def test_cli_pair_and_device_management_without_gemini_key(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    monkeypatch.setattr("fleet_bridge.config._load_dotenv_if_present", lambda: None)
     monkeypatch.setenv("FLEET_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("GEMINI_API_KEY", raising=False)
     monkeypatch.delenv("GOOGLE_API_KEY", raising=False)

@@ -33,6 +33,7 @@ import uk.co.mrsheep.halive.services.bridge.BridgePairingClient
 import uk.co.mrsheep.halive.services.bridge.PaxAuthProtocol
 import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import uk.co.mrsheep.halive.services.mcp.verifiedFleetRequest
+import uk.co.mrsheep.halive.ui.pairing.PairingUiFormatter
 import java.io.File
 import java.io.IOException
 import java.nio.charset.StandardCharsets
@@ -504,6 +505,396 @@ class AndroidOnboardingKeypairAndSigningTest {
         assertNotNull(mitmErr)
         assertEquals(PaxAuthProtocol.ErrorCode.BRIDGE_IDENTITY_MISMATCH, mitmErr?.code)
         assertEquals(0, persistedCount)
+    }
+
+    @Test
+    fun mutualPairingRejectsMismatchedBridgePubkeyAndTamperedConfirmationWithoutPersisting() = runBlocking {
+        val vectors = loadVectors()
+        val keys = vectors.getJSONObject("keys")
+        val bridgeSeed = hexToBytes(keys.getJSONObject("bridge").getString("seed_hex"))
+        val bridgePub = hexToBytes(keys.getJSONObject("bridge").getString("pubkey_hex"))
+        val otherSeed = hexToBytes(keys.getJSONObject("other").getString("seed_hex"))
+        val otherPub = hexToBytes(keys.getJSONObject("other").getString("pubkey_hex"))
+        val deviceSeed = hexToBytes(keys.getJSONObject("device").getString("seed_hex"))
+        val devicePub = hexToBytes(keys.getJSONObject("device").getString("pubkey_hex"))
+
+        val deviceIdentity = uk.co.mrsheep.halive.core.DeviceIdentity(
+            deviceId = PaxAuthProtocol.deriveDeviceId(devicePub),
+            deviceName = "Pixel 9 Pro",
+            publicKeyB64Url = PaxAuthProtocol.b64UrlEncode(devicePub),
+            publicKeyBytes = devicePub,
+            seedBytes = deviceSeed
+        )
+
+        // Case 1: QR payload with bridge_id derived from bridgePub but carrying otherPub (MITM QR)
+        var networkCalled = false
+        val noNetworkClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor {
+                networkCalled = true
+                throw AssertionError("Network must not be called when QR bridge_id != deriveBridgeId(pubkey)")
+            })
+            .build()
+        val spoofedQrJson = JSONObject()
+            .put("v", 1)
+            .put("bridge_id", PaxAuthProtocol.deriveBridgeId(bridgePub))
+            .put("name", "spoofed-workstation")
+            .put("url", "https://workstation.example.ts.net:8765")
+            .put("pubkey", PaxAuthProtocol.b64UrlEncode(otherPub))
+            .put("token", "tok_spoofed_qr_1234567890")
+            .put("exp", 1764600300L)
+            .toString()
+
+        var persistedCount = 0
+        val spoofedQrResult = BridgePairingClient(
+            sharedHttpClient = noNetworkClient,
+            clockEpochSeconds = { 1764600000L }
+        ).pair(
+            rawPayload = spoofedQrJson,
+            identity = deviceIdentity,
+            saveBridge = { b -> persistedCount++; b },
+            saveBootstrapGeminiKey = { false }
+        )
+        assertTrue(spoofedQrResult.isFailure)
+        assertEquals(
+            PaxAuthProtocol.ErrorCode.BRIDGE_IDENTITY_MISMATCH,
+            (spoofedQrResult.exceptionOrNull() as? PaxAuthProtocol.ProtocolException)?.code
+        )
+        assertFalse(networkCalled)
+        assertEquals(0, persistedCount)
+
+        val validQr = PaxAuthProtocol.PairingPayload(
+            v = 1,
+            bridgeId = PaxAuthProtocol.deriveBridgeId(bridgePub),
+            name = "workstation-1",
+            url = "https://workstation.example.ts.net:8765",
+            pubkey = PaxAuthProtocol.b64UrlEncode(bridgePub),
+            token = "tok_mitm_checks_1234567890",
+            exp = 1764600300L
+        )
+        val validQrUri = PaxAuthProtocol.encodePairingUri(validQr)
+
+        // Case 2: Confirmation claims a different bridge_id signed by attacker's key
+        val wrongBridgeId = PaxAuthProtocol.deriveBridgeId(otherPub)
+        val wrongIdClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val canonicalResp = PaxAuthProtocol.canonicalPairResponse(
+                    bridgeId = wrongBridgeId,
+                    deviceId = deviceIdentity.deviceId,
+                    pairedAt = 1764600001L,
+                    bridgeName = "workstation-1",
+                    bridgeVersion = "0.3.1",
+                    runtimes = listOf("agy", "hermes")
+                )
+                val sig = PaxAuthProtocol.ed25519Sign(otherSeed, canonicalResp.toByteArray(StandardCharsets.UTF_8))
+                val respJson = JSONObject()
+                    .put("v", 1)
+                    .put("bridge_id", wrongBridgeId)
+                    .put("device_id", deviceIdentity.deviceId)
+                    .put("paired_at", 1764600001L)
+                    .put("bridge_name", "workstation-1")
+                    .put("bridge_version", "0.3.1")
+                    .put("runtimes", JSONArray(listOf("agy", "hermes")))
+                    .put("signature", sig)
+                    .toString()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(respJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+        val wrongIdResult = BridgePairingClient(
+            sharedHttpClient = wrongIdClient,
+            clockEpochSeconds = { 1764600000L }
+        ).pair(
+            rawPayload = validQrUri,
+            identity = deviceIdentity,
+            saveBridge = { b -> persistedCount++; b },
+            saveBootstrapGeminiKey = { false }
+        )
+        assertTrue(wrongIdResult.isFailure)
+        assertEquals(
+            PaxAuthProtocol.ErrorCode.BRIDGE_IDENTITY_MISMATCH,
+            (wrongIdResult.exceptionOrNull() as? PaxAuthProtocol.ProtocolException)?.code
+        )
+        assertEquals(0, persistedCount)
+
+        // Case 3: Valid bridge signature over ["agy","hermes"], but MITM tampers runtimes in transit
+        val tamperedRespClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val canonicalResp = PaxAuthProtocol.canonicalPairResponse(
+                    bridgeId = validQr.bridgeId,
+                    deviceId = deviceIdentity.deviceId,
+                    pairedAt = 1764600001L,
+                    bridgeName = "workstation-1",
+                    bridgeVersion = "0.3.1",
+                    runtimes = listOf("agy", "hermes")
+                )
+                val genuineSig = PaxAuthProtocol.ed25519Sign(bridgeSeed, canonicalResp.toByteArray(StandardCharsets.UTF_8))
+                val tamperedJson = JSONObject()
+                    .put("v", 1)
+                    .put("bridge_id", validQr.bridgeId)
+                    .put("device_id", deviceIdentity.deviceId)
+                    .put("paired_at", 1764600001L)
+                    .put("bridge_name", "workstation-1")
+                    .put("bridge_version", "0.3.1")
+                    .put("runtimes", JSONArray(listOf("agy", "hermes", "tampered")))
+                    .put("signature", genuineSig)
+                    .toString()
+                Response.Builder()
+                    .request(chain.request())
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(tamperedJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+        val tamperedRespResult = BridgePairingClient(
+            sharedHttpClient = tamperedRespClient,
+            clockEpochSeconds = { 1764600000L }
+        ).pair(
+            rawPayload = validQrUri,
+            identity = deviceIdentity,
+            saveBridge = { b -> persistedCount++; b },
+            saveBootstrapGeminiKey = { false }
+        )
+        assertTrue(tamperedRespResult.isFailure)
+        assertEquals(
+            PaxAuthProtocol.ErrorCode.BRIDGE_IDENTITY_MISMATCH,
+            (tamperedRespResult.exceptionOrNull() as? PaxAuthProtocol.ProtocolException)?.code
+        )
+        assertEquals(0, persistedCount)
+    }
+
+    @Test
+    fun multiMachineOnboardingBootstrapsWithoutGeminiKeyStoresKeyOnceAndJoinsSecondWorkstation() = runBlocking {
+        val ctx = mockContext()
+        val devicePrefs = InMemorySharedPreferences()
+        val fleetPrefs = InMemorySharedPreferences()
+        val geminiPrefs = InMemorySharedPreferences()
+        DeviceIdentityStore.setPrefsForTesting(devicePrefs)
+        FleetConfig.setPrefsForTesting(fleetPrefs)
+        GeminiConfig.setPrefsForTesting(geminiPrefs)
+
+        val vectors = loadVectors()
+        val keys = vectors.getJSONObject("keys")
+        val ws1Seed = hexToBytes(keys.getJSONObject("bridge").getString("seed_hex"))
+        val ws1Pub = hexToBytes(keys.getJSONObject("bridge").getString("pubkey_hex"))
+        val ws2Seed = hexToBytes(keys.getJSONObject("other").getString("seed_hex"))
+        val ws2Pub = hexToBytes(keys.getJSONObject("other").getString("pubkey_hex"))
+
+        val ws1Id = PaxAuthProtocol.deriveBridgeId(ws1Pub)
+        val ws2Id = PaxAuthProtocol.deriveBridgeId(ws2Pub)
+        val ws1Url = "https://workstation-1.example.ts.net:8765"
+        val ws2Url = "https://workstation-2.example.ts.net:8765"
+
+        // 1. Fresh install: no Gemini key and no paired bridges
+        assertFalse(GeminiConfig.isConfigured(ctx))
+        assertTrue(FleetConfig.getPairedBridges(ctx).isEmpty())
+        assertEquals(
+            PairingUiFormatter.OnboardingStep.PAIR_BRIDGE,
+            PairingUiFormatter.resolveOnboardingStep(
+                hasBridgeConfigured = FleetConfig.isConfigured(ctx),
+                hasGeminiKeyConfigured = GeminiConfig.isConfigured(ctx)
+            )
+        )
+
+        val deviceIdentity = DeviceIdentityStore.getOrCreate(devicePrefs) { "Pixel 9 Pro" }
+
+        // Mock HTTP layer serving two independent workstations with distinct Ed25519 keys
+        val mockHttpClient = OkHttpClient.Builder()
+            .addInterceptor(Interceptor { chain ->
+                val req = chain.request()
+                val buf = Buffer()
+                req.body!!.writeTo(buf)
+                val reqJson = JSONObject(buf.readUtf8())
+
+                val canonicalReq = PaxAuthProtocol.canonicalPairRequest(
+                    deviceId = reqJson.getString("device_id"),
+                    deviceName = reqJson.getString("device_name"),
+                    pubkey = reqJson.getString("pubkey"),
+                    token = reqJson.getString("token"),
+                    timestamp = reqJson.getLong("timestamp"),
+                    nonce = reqJson.getString("nonce")
+                )
+                assertTrue(
+                    PaxAuthProtocol.ed25519Verify(
+                        deviceIdentity.publicKeyBytes,
+                        canonicalReq.toByteArray(StandardCharsets.UTF_8),
+                        reqJson.getString("signature")
+                    )
+                )
+
+                val isWs1 = req.url.host.startsWith("workstation-1")
+                val bSeed = if (isWs1) ws1Seed else ws2Seed
+                val bId = if (isWs1) ws1Id else ws2Id
+                val bName = if (isWs1) "workstation-1" else "workstation-2"
+                val runtimes = listOf("agy", "hermes")
+                val canonicalResp = PaxAuthProtocol.canonicalPairResponse(
+                    bridgeId = bId,
+                    deviceId = deviceIdentity.deviceId,
+                    pairedAt = if (isWs1) 1764600001L else 1764600100L,
+                    bridgeName = bName,
+                    bridgeVersion = "0.3.1",
+                    runtimes = runtimes
+                )
+                val sig = PaxAuthProtocol.ed25519Sign(bSeed, canonicalResp.toByteArray(StandardCharsets.UTF_8))
+                val respJson = JSONObject()
+                    .put("v", 1)
+                    .put("bridge_id", bId)
+                    .put("device_id", deviceIdentity.deviceId)
+                    .put("paired_at", if (isWs1) 1764600001L else 1764600100L)
+                    .put("bridge_name", bName)
+                    .put("bridge_version", "0.3.1")
+                    .put("runtimes", JSONArray(runtimes))
+                    .put("signature", sig)
+                    .toString()
+
+                Response.Builder()
+                    .request(req)
+                    .protocol(Protocol.HTTP_1_1)
+                    .code(200)
+                    .message("OK")
+                    .body(respJson.toResponseBody("application/json".toMediaType()))
+                    .build()
+            })
+            .build()
+
+        val pairingClient = BridgePairingClient(
+            sharedHttpClient = mockHttpClient,
+            clockEpochSeconds = { 1764600000L }
+        )
+
+        // 2. Initial QR onboarding of Workstation 1 WITHOUT any Gemini API key in QR or phone storage
+        val qr1 = PaxAuthProtocol.encodePairingUri(
+            PaxAuthProtocol.PairingPayload(
+                v = 1,
+                bridgeId = ws1Id,
+                name = "workstation-1",
+                url = ws1Url,
+                pubkey = PaxAuthProtocol.b64UrlEncode(ws1Pub),
+                token = "tok_ws1_single_use_1234567890",
+                exp = 1764600300L,
+                bootstrap = null
+            )
+        )
+        val res1 = pairingClient.pair(
+            rawPayload = qr1,
+            identity = deviceIdentity,
+            saveBridge = { b -> FleetConfig.upsertPairedBridge(ctx, b.copy(enabled = true)) },
+            saveBootstrapGeminiKey = { key -> GeminiConfig.saveBootstrapApiKeyIfUnset(ctx, key) },
+            discoverAgents = { _, _ ->
+                listOf(
+                    BridgeAgent(name = "agy", kind = "agy", profile = "default"),
+                    BridgeAgent(name = "hermes", kind = "hermes", profile = "voice-router"),
+                    BridgeAgent(name = "hermes_doer", kind = "hermes", profile = "doer")
+                )
+            }
+        )
+        assertTrue("Workstation 1 pairing should succeed: ${res1.exceptionOrNull()}", res1.isSuccess)
+        val paired1 = res1.getOrThrow()
+        assertFalse(paired1.bootstrapGeminiKeySaved)
+        assertEquals(listOf("agy", "hermes"), paired1.bridge.runtimes)
+        assertEquals(listOf("agy", "hermes"), paired1.bridge.enabledRuntimes)
+        assertTrue(paired1.bridge.discoveredProfiles.containsAll(listOf("agy", "hermes", "doer")))
+        assertEquals(1, FleetConfig.getPairedBridges(ctx).size)
+
+        // App now prompts ONCE for the Gemini API key
+        assertEquals(
+            PairingUiFormatter.OnboardingStep.ENTER_GEMINI_KEY,
+            PairingUiFormatter.resolveOnboardingStep(
+                hasBridgeConfigured = FleetConfig.isConfigured(ctx),
+                hasGeminiKeyConfigured = GeminiConfig.isConfigured(ctx)
+            )
+        )
+        assertTrue(
+            PairingUiFormatter.shouldPromptForGeminiKeyAfterPairing(
+                isInitialOnboarding = true,
+                hasGeminiKeyConfigured = GeminiConfig.isConfigured(ctx),
+                bootstrapGeminiKeySaved = paired1.bootstrapGeminiKeySaved
+            )
+        )
+
+        // 3. One-time encrypted Gemini API key entry
+        val storedKey = "test-one-time-gemini-key-0001"
+        GeminiConfig.saveApiKey(ctx, storedKey)
+        assertEquals(storedKey, GeminiConfig.getApiKey(ctx))
+        assertEquals(
+            PairingUiFormatter.OnboardingStep.READY,
+            PairingUiFormatter.resolveOnboardingStep(
+                hasBridgeConfigured = FleetConfig.isConfigured(ctx),
+                hasGeminiKeyConfigured = GeminiConfig.isConfigured(ctx)
+            )
+        )
+
+        // 4. Join Workstation 2 via QR code WITHOUT re-entering Gemini key (and bootstrap cannot overwrite)
+        val qr2 = PaxAuthProtocol.encodePairingUri(
+            PaxAuthProtocol.PairingPayload(
+                v = 1,
+                bridgeId = ws2Id,
+                name = "workstation-2",
+                url = ws2Url,
+                pubkey = PaxAuthProtocol.b64UrlEncode(ws2Pub),
+                token = "tok_ws2_single_use_0987654321",
+                exp = 1764600300L,
+                bootstrap = mapOf("gemini_api_key" to "must-not-overwrite-existing-key")
+            )
+        )
+        val res2 = pairingClient.pair(
+            rawPayload = qr2,
+            identity = deviceIdentity,
+            saveBridge = { b -> FleetConfig.upsertPairedBridge(ctx, b.copy(enabled = true)) },
+            saveBootstrapGeminiKey = { key -> GeminiConfig.saveBootstrapApiKeyIfUnset(ctx, key) },
+            discoverAgents = { _, _ ->
+                listOf(
+                    BridgeAgent(name = "agy", kind = "agy", profile = "default"),
+                    BridgeAgent(name = "hermes", kind = "hermes", profile = "ops-specialist")
+                )
+            }
+        )
+        assertTrue("Workstation 2 pairing should succeed: ${res2.exceptionOrNull()}", res2.isSuccess)
+        val paired2 = res2.getOrThrow()
+        assertFalse(paired2.bootstrapGeminiKeySaved)
+        assertEquals(storedKey, GeminiConfig.getApiKey(ctx))
+        assertFalse(
+            PairingUiFormatter.shouldPromptForGeminiKeyAfterPairing(
+                isInitialOnboarding = false,
+                hasGeminiKeyConfigured = GeminiConfig.isConfigured(ctx),
+                bootstrapGeminiKeySaved = paired2.bootstrapGeminiKeySaved
+            )
+        )
+        assertEquals(listOf("agy", "hermes"), paired2.bridge.runtimes)
+        assertEquals(listOf("agy", "hermes"), paired2.bridge.enabledRuntimes)
+        assertTrue(paired2.bridge.discoveredProfiles.containsAll(listOf("agy", "hermes", "ops-specialist")))
+
+        // Both workstations persisted and simultaneously enabled with independent identities
+        val allBridges = FleetConfig.getPairedBridges(ctx)
+        assertEquals(2, allBridges.size)
+        assertEquals(2, FleetConfig.getEnabledBridges(ctx).size)
+        assertEquals(setOf(ws1Id, ws2Id), allBridges.map { it.bridgeId }.toSet())
+
+        // 5. Same persistent Ed25519 device identity signs requests cleanly for both workstations
+        val signer = PaxRequestSigner(
+            deviceId = deviceIdentity.deviceId,
+            seedBytes = deviceIdentity.seedBytes,
+            clockEpochSeconds = { 1764600200L },
+            nonceGenerator = { "MultiMachineNonce12345" }
+        )
+        for (url in listOf(ws1Url, ws2Url)) {
+            val signed = verifiedFleetRequest(
+                request = Request.Builder().url("$url/api/v1/agents").get().build(),
+                origin = url.toHttpUrl(),
+                token = null,
+                privateMode = false,
+                requestSigner = signer
+            )
+            assertNull(signed.header("Authorization"))
+            assertEquals(deviceIdentity.deviceId, signed.header(PaxAuthProtocol.HEADER_DEVICE_ID))
+            assertNotNull(signed.header(PaxAuthProtocol.HEADER_SIGNATURE))
+        }
     }
 
     // ---- 5. Ed25519 Request Signing Interceptor & Golden Vector Parity ----

@@ -27,14 +27,14 @@ bash ~/pax/termux/doctor.sh
 ```
 See [termux/README.md](termux/README.md) for Android background-survival settings (Unrestricted battery mode for Termux & Pax, `termux-wake-lock`, and Android 12+ Phantom Process Killer mitigation).
 
-### Option B: Linux / Workstation Fleet MCP SSE Bridge
+### Option B: Per-Workstation Fleet MCP SSE Bridge (Linux / macOS)
+Run an independent Pax bridge on each workstation you want to control — every workstation maintains its own Ed25519 identity (`~/.local/share/pax/bridge_ed25519.key`, mode `0600`) and SQLite paired-device registry (`~/.local/share/pax/devices.sqlite3`, WAL mode) with zero shared static secrets:
 ```bash
 cd bridge
 cp fleet_context.example.md fleet_context.md   # optional: customize your agent roster/context
 ./start.sh
 ```
-On first run, `start.sh` generates `bridge/.env` (`chmod 600`, gitignored) with a random `FLEET_BEARER_TOKEN` and listens on `0.0.0.0:8765` (or `127.0.0.1:8765` on Termux).
-Check health: `curl http://127.0.0.1:8765/health`
+Check health: `curl http://127.0.0.1:8765/health` (exposes `bridge_id`, `paired_devices`, `ed25519_auth_enabled`, and `legacy_bearer_enabled`).
 
 > **Upgrading from a legacy `voicerr` Linux systemd unit:** stop and disable the old unit first (`systemctl --user disable --now voicerr-fleet-bridge.service`) before enabling a renamed `pax-fleet-bridge.service` so port `8765` does not collide. Existing data in `~/.local/share/voicerr` is preserved automatically when `FLEET_DATA_DIR` is unset.
 
@@ -54,14 +54,43 @@ adb install -r app/build/outputs/apk/nowake/debug/app-nowake-debug.apk
 ```
 On Linux, run `sudo ./setup-adb-udev.sh` once if `adb` reports missing USB permissions for a Google Pixel.
 
-### 3. Configure on Your Pixel
-Open **Pax** on your Pixel (or run `./fill-pixel-onboarding.sh http://127.0.0.1:8765` over USB ADB), tap **Local Termux (On-Device)** or **Remote Host**, and enter:
-- **Gemini API Key** (from Google AI Studio)
-- **Fleet MCP Bridge URL** (`http://127.0.0.1:8765` for Termux, or `http://<tailscale-ip>:8765` for a remote host)
-- **Bearer Token** (`FLEET_BEARER_TOKEN` in `bridge/.env`)
+### 3. Secure QR Onboarding & Simultaneous Multi-Machine Pairing
+Fresh Pax installs require **no pre-installed Gemini API key** and **no static bearer token copy-paste**:
 
-### 4. Optional: Connect Chrome Browser Control Extension
-Load `browser-extension/extension/` unpacked in `chrome://extensions`, open the **Pax Bridge Control** popup, set `ws://127.0.0.1:8765/ws/extension` (or your Tailscale host) + `FLEET_BEARER_TOKEN`, and click **Save** -> **Connect**. See [browser-extension/README.md](browser-extension/README.md) for CLI and protocol details.
+1. **Generate a single-use pairing QR code on a workstation** (5-minute default TTL; never embeds a Gemini API key):
+   ```bash
+   cd bridge
+   uv run pax-bridge pair --url https://workstation.example.ts.net:8765 --name workstation-1
+   ```
+   Use `--invert` on light-background terminals or copy the printed `pax://pair?d=...` fallback URI if camera scanning is unavailable.
+2. **Scan the QR code in Pax on Android**:
+   - The phone generates a persistent Ed25519 keypair in Android KeyStore `EncryptedSharedPreferences`, completes the mutual `POST /pair/complete` handshake (verifying the bridge's Ed25519 signature against the QR public key to prevent MITM), and automatically onboards both **AGY** and **Hermes** runtimes and their profiles in a single scan.
+3. **Enter your Gemini API key once**:
+   - On first-time setup, enter your Google AI Studio Gemini API key once in encrypted on-device storage. It is reused automatically across all paired machines.
+4. **Join additional workstations (simultaneous multi-bridge mode)**:
+   - On a second workstation, start its independent bridge and run `uv run pax-bridge pair --url https://workstation-2.example.ts.net:8765 --name workstation-2`.
+   - In Pax (**Settings → Paired Machines → Add Machine**), scan the second QR code. Pax joins the new workstation immediately without re-entering the Gemini API key and connects to all enabled workstations simultaneously.
+
+### 4. Managing Paired Devices & Migrating off Legacy `FLEET_BEARER_TOKEN`
+Inspect, rename, or immediately revoke paired devices on any workstation:
+```bash
+cd bridge
+uv run pax-bridge devices list                # add --active-only or --json
+uv run pax-bridge devices rename <device_id> "Work Phone"
+uv run pax-bridge devices revoke <device_id>  # rejected immediately on REST + MCP SSE
+```
+
+**Migrating an existing bridge from `FLEET_BEARER_TOKEN` to strict Ed25519 auth:**
+1. Pair your Android device(s) via `uv run pax-bridge pair ...` while transition mode is active (when `FLEET_BEARER_TOKEN` is set in `bridge/.env`, legacy bearer requests log a deprecation warning so you can pair without downtime).
+2. Confirm `paired_devices >= 1` via `curl http://127.0.0.1:8765/health` or `uv run pax-bridge devices list --active-only`.
+3. Disable static bearer fallback in `bridge/.env` and restart the bridge:
+   ```bash
+   FLEET_ALLOW_LEGACY_BEARER=0
+   ```
+   (Optionally remove `FLEET_BEARER_TOKEN` once no legacy clients such as older extensions rely on it.) Local Termux loopback (`127.0.0.1`) continues to work seamlessly when no static bearer token is set. See [docs/qr-onboarding-protocol.md](docs/qr-onboarding-protocol.md) for the full v1 cryptographic protocol and migration checklist.
+
+### 5. Optional: Connect Chrome Browser Control Extension
+Load `browser-extension/extension/` unpacked in `chrome://extensions`, open the **Pax Bridge Control** popup, set `ws://127.0.0.1:8765/ws/extension` (or your Tailscale host) + token, and click **Save** -> **Connect**. See [browser-extension/README.md](browser-extension/README.md) for CLI and protocol details.
 
 ## Pax v3 Status (Epic #11)
 - **Implemented & Closed:** Core 5-tab UI shell, top bar, theming, and connection status ribbon ([#12](https://github.com/berryhill/pax/issues/12)); compact live talk dock, animated 3-state orb visualizer, and barge-in ([#13](https://github.com/berryhill/pax/issues/13)).

@@ -323,3 +323,54 @@ The vectors cover:
    - `GET /api/fleet/status?include_profiles=true&limit=10` (GET with query string)
    - `POST /api/fleet/dispatch` (JSON REST body with UTF-8 characters)
 5. Negative verification cases (tampered signature, wrong public key, tampered body/path, mismatched `bridge_id`).
+
+---
+
+## 8. Operator Setup, Multi-Machine Pairing & Migration Guide
+
+### 8.1 Per-Workstation Bridge Setup
+Each workstation runs its own independent `pax-fleet-bridge` instance with its own persistent Ed25519 identity (`<data_dir>/bridge_ed25519.key`, mode `0600`) and SQLite registry (`<data_dir>/devices.sqlite3`, WAL mode, mode `0600`). Default `<data_dir>` is `~/.local/share/pax` (overridable via `FLEET_DATA_DIR`).
+
+Optional environment variables in `bridge/.env` (mode `0600`, gitignored):
+- `FLEET_BRIDGE_NAME` — human-readable machine name embedded in QR payloads (defaults to hostname).
+- `FLEET_PUBLIC_URL` — externally reachable bridge base URL (e.g., `https://workstation.example.ts.net:8765` or `http://<tailscale-ip>:8765`).
+- `FLEET_ALLOW_LEGACY_BEARER=0` — disable static `FLEET_BEARER_TOKEN` fallback and enforce Ed25519 signatures exclusively.
+
+### 8.2 Terminal QR Pairing (`pax-bridge pair`)
+Run on the target workstation:
+```bash
+cd bridge
+uv run pax-bridge pair \
+  --url https://workstation.example.ts.net:8765 \
+  --name workstation-1 \
+  --ttl 300
+```
+Useful flags:
+- `--invert` — invert block colors for light-background terminals.
+- `--no-qr` — print metadata and the copyable `pax://pair?d=...` fallback URI only.
+- `--json` — emit machine-readable JSON (`bridge_id`, `bridge_name`, `url`, `pubkey`, `exp`, `uri`).
+
+The QR payload contains a single-use token (only its SHA-256 hash is stored in SQLite) and omits any Gemini API key by default.
+
+### 8.3 Simultaneous Multi-Machine Onboarding on Android
+1. **Initial setup (no pre-installed Gemini key):** Open Pax, scan the first workstation's QR code (or paste its `pax://pair?d=...` URI). Pax completes the mutual Ed25519 handshake, verifies the bridge's signature against the QR public key, and automatically enables both `agy` and `hermes` runtimes and their profiles.
+2. **One-time Gemini API key:** Enter your Gemini API key once when prompted; it is saved in Android KeyStore `EncryptedSharedPreferences` independently from paired bridges.
+3. **Add additional workstations:** Open **Settings → Paired Machines → Add Machine** and scan each additional workstation's QR code. Pax pairs the new workstation without asking for the Gemini API key again and maintains simultaneous MCP connections to all enabled bridges (each machine can be renamed, toggled on/off, or removed independently).
+
+### 8.4 Listing, Renaming & Revoking Paired Devices
+Use the CLI on any workstation (or authenticated `/api/v1/devices` REST endpoints):
+```bash
+cd bridge
+uv run pax-bridge devices list                  # all paired devices (active + revoked)
+uv run pax-bridge devices list --active-only    # active devices only
+uv run pax-bridge devices list --json           # JSON output
+uv run pax-bridge devices rename <device_id> "Work Phone"
+uv run pax-bridge devices revoke <device_id>    # immediate 403 DEVICE_REVOKED on REST & MCP SSE
+```
+Revocation takes effect immediately on all subsequent HTTP REST calls, MCP JSON-RPC posts, and MCP SSE connections without restarting the bridge.
+
+### 8.5 Migrating from Legacy `FLEET_BEARER_TOKEN`
+1. **Pair devices during transition mode:** With an existing `FLEET_BEARER_TOKEN` in `bridge/.env`, the bridge accepts both Ed25519-signed requests and legacy `Authorization: Bearer` requests (emitting a throttled deprecation warning). Partial `X-Pax-*` headers always fail closed and never fall back to Bearer.
+2. **Verify active Ed25519 pairings:** Confirm paired devices appear in `uv run pax-bridge devices list --active-only` and `GET /health` reports `ed25519_auth_enabled: true` and `paired_devices >= 1`.
+3. **Enforce strict Ed25519 mode:** Set `FLEET_ALLOW_LEGACY_BEARER=0` in `bridge/.env` (and optionally remove `FLEET_BEARER_TOKEN` once no legacy clients remain), then restart the bridge (`systemctl --user restart pax-fleet-bridge.service`).
+4. **Confirm enforcement:** Verify `GET /health` reports `legacy_bearer_enabled: false` and unauthenticated/legacy Bearer requests return `401 AUTH_HEADERS_MISSING`. Local Termux loopback (`127.0.0.1` with no `FLEET_BEARER_TOKEN`) remains supported for on-device bridges.
