@@ -37,16 +37,21 @@ import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.CameraConfig
 import uk.co.mrsheep.halive.core.CameraFrameRate
 import uk.co.mrsheep.halive.core.CameraResolution
+import uk.co.mrsheep.halive.core.ConversationLane
 import uk.co.mrsheep.halive.core.DebugConfig
+import uk.co.mrsheep.halive.core.DeviceIdentityStore
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.Lane2Settings
+import uk.co.mrsheep.halive.core.LaneConfig
 import uk.co.mrsheep.halive.core.LiveSessionConfig
 import uk.co.mrsheep.halive.core.LiveSessionSettings
 import uk.co.mrsheep.halive.core.PerformanceMode
 import uk.co.mrsheep.halive.core.QuickMessage
 import uk.co.mrsheep.halive.core.QuickMessageConfig
+import uk.co.mrsheep.halive.core.SecretRedactor
 import uk.co.mrsheep.halive.core.ThemeConfig
 import uk.co.mrsheep.halive.core.WakeWordConfig
 import uk.co.mrsheep.halive.core.WakeWordRuntime
@@ -55,7 +60,9 @@ import uk.co.mrsheep.halive.services.bridge.BridgeConfigSnapshot
 import uk.co.mrsheep.halive.services.bridge.BridgeHealthResult
 import uk.co.mrsheep.halive.services.bridge.BridgeUpdateStatus
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
+import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
+import uk.co.mrsheep.halive.services.pipecat.PipecatSignalingClient
 import uk.co.mrsheep.halive.ui.DebugLogsBottomSheet
 import uk.co.mrsheep.halive.ui.MemoryBottomSheet
 import uk.co.mrsheep.halive.ui.SettingsActivity
@@ -130,6 +137,9 @@ class SettingsTabRenderer(
 
         // 1c. Bridge Runtime Config (Live read/edit/reset for voice & UI parity)
         renderBridgeRuntimeConfigCard(container, app)
+
+        // 1d. Conversational Lane Selector (Lane 1: Gemini Direct vs Lane 2: Pipecat Multi-Model)
+        renderConversationalLaneCard(container, app, locked)
 
         // 2. Gemini Live API status + Edit/Rotate Key
         val geminiCard = makeCard()
@@ -1644,6 +1654,259 @@ class SettingsTabRenderer(
                 }
             }
         }
+    }
+
+    private fun renderConversationalLaneCard(
+        container: LinearLayout,
+        app: HAGeminiApp,
+        locked: Boolean
+    ) {
+        val card = makeCard()
+        val col = LinearLayout(context).apply { orientation = LinearLayout.VERTICAL }
+        col.addView(sectionTitle("Conversational Lane (Dual-Lane Architecture)"))
+
+        val effectiveLane = LaneConfig.getEffectiveLane(context)
+        val selectedLane = LaneConfig.getSelectedLane(context)
+        val currentSettings = LaneConfig.getLane2Settings(context)
+
+        val statusSummary = TextView(context).apply {
+            textSize = 12f
+            setPadding(0, 0, 0, 8)
+            text = when {
+                effectiveLane == ConversationLane.LANE_2_PIPECAT ->
+                    "Active: Lane 2 (Pipecat Multi-Model) · ${currentSettings.normalizedServerUrl}\n" +
+                        "WebRTC full-duplex audio, >=1 FPS camera & glasses stills (Lane 1 untouched)."
+                selectedLane == ConversationLane.LANE_2_PIPECAT && !currentSettings.isConfigured ->
+                    "Lane 2 selected but server URL not set — safely falling back to Lane 1 (Gemini Direct)."
+                else ->
+                    "Active: Lane 1 (Gemini Direct — Default).\n" +
+                        "Configure a Lane 2 Pipecat server below to opt into WebRTC multi-model sessions."
+            }
+        }
+        col.addView(statusSummary)
+
+        val laneOptions = listOf(
+            ConversationLane.LANE_1_GEMINI_DIRECT,
+            ConversationLane.LANE_2_PIPECAT
+        )
+        var updatingLaneUi = false
+        val laneSpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_dropdown_item,
+                laneOptions.map { it.displayName }
+            )
+            isEnabled = !locked
+            setSelection(laneOptions.indexOf(selectedLane).coerceAtLeast(0), false)
+        }
+        col.addView(laneSpinner)
+
+        val serverUrlInput = EditText(context).apply {
+            hint = "Lane 2 Pipecat Server URL (e.g. http://workstation:8766)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            setText(currentSettings.serverUrl)
+            isEnabled = !locked
+        }
+        col.addView(serverUrlInput)
+
+        val providerInput = EditText(context).apply {
+            hint = "Provider ID (optional — blank uses server default)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setText(currentSettings.providerId)
+            isEnabled = !locked
+        }
+        col.addView(providerInput)
+
+        val modelVoiceRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val modelInput = EditText(context).apply {
+            hint = "Model override (optional)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setText(currentSettings.modelName)
+            isEnabled = !locked
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val voiceInput = EditText(context).apply {
+            hint = "Voice (optional)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setText(currentSettings.voiceName)
+            isEnabled = !locked
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        modelVoiceRow.addView(modelInput)
+        modelVoiceRow.addView(voiceInput)
+        col.addView(modelVoiceRow)
+
+        val fpsValues = listOf(1, 2, 5, 10)
+        val fpsRow = LinearLayout(context).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        fpsRow.addView(TextView(context).apply {
+            text = "Lane 2 Camera FPS: "
+            textSize = 12f
+        })
+        val fpsSpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_dropdown_item,
+                fpsValues.map { "$it FPS" }
+            )
+            isEnabled = !locked
+            val idx = fpsValues.indexOf(currentSettings.cameraFps).takeIf { it >= 0 } ?: 0
+            setSelection(idx, false)
+        }
+        fpsRow.addView(fpsSpinner)
+        col.addView(fpsRow)
+
+        val iceUrlInput = EditText(context).apply {
+            hint = "Optional custom STUN/TURN URL (blank uses server ICE)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
+            setText(currentSettings.customIceServerUrl)
+            isEnabled = !locked
+        }
+        col.addView(iceUrlInput)
+
+        val iceCredRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        val iceUserInput = EditText(context).apply {
+            hint = "TURN username (optional)"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine(true)
+            setText(currentSettings.customIceUsername)
+            isEnabled = !locked
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        val icePassInput = EditText(context).apply {
+            hint = if (currentSettings.customIceCredential.isNotBlank()) "TURN credential (saved)" else "TURN credential (optional)"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+            setSingleLine(true)
+            setText(currentSettings.customIceCredential)
+            isEnabled = !locked
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        iceCredRow.addView(iceUserInput)
+        iceCredRow.addView(icePassInput)
+        col.addView(iceCredRow)
+
+        val discoveryStatus = TextView(context).apply {
+            textSize = 11f
+            setPadding(0, 4, 0, 6)
+            visibility = View.GONE
+        }
+        col.addView(discoveryStatus)
+
+        fun collectSettingsFromInputs(): Lane2Settings {
+            val fps = fpsValues.getOrElse(fpsSpinner.selectedItemPosition) { Lane2Settings.DEFAULT_CAMERA_FPS }
+            return Lane2Settings(
+                serverUrl = serverUrlInput.text?.toString().orEmpty(),
+                providerId = providerInput.text?.toString().orEmpty(),
+                modelName = modelInput.text?.toString().orEmpty(),
+                voiceName = voiceInput.text?.toString().orEmpty(),
+                cameraFps = fps,
+                customIceServerUrl = iceUrlInput.text?.toString().orEmpty(),
+                customIceUsername = iceUserInput.text?.toString().orEmpty(),
+                customIceCredential = icePassInput.text?.toString().orEmpty()
+            )
+        }
+
+        laneSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (updatingLaneUi || locked) return
+                val chosen = laneOptions.getOrElse(position) { ConversationLane.LANE_1_GEMINI_DIRECT }
+                val draft = collectSettingsFromInputs()
+                if (chosen == ConversationLane.LANE_2_PIPECAT && !draft.isConfigured) {
+                    Toast.makeText(
+                        context,
+                        "Enter a valid Lane 2 http(s):// server URL and tap Save first",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+                LaneConfig.setSelectedLane(context, chosen)
+                onRefreshHeader()
+                val effective = LaneConfig.getEffectiveLane(context)
+                statusSummary.text = if (effective == ConversationLane.LANE_2_PIPECAT) {
+                    "Active: Lane 2 (Pipecat Multi-Model) · ${LaneConfig.getLane2Settings(context).normalizedServerUrl}"
+                } else if (chosen == ConversationLane.LANE_2_PIPECAT) {
+                    "Lane 2 selected (save valid server URL to activate; currently falling back to Lane 1)."
+                } else {
+                    "Active: Lane 1 (Gemini Direct — Default)."
+                }
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+
+        val btnRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
+        btnRow.addView(smallBtn("Save Lane 2") {
+            if (locked) return@smallBtn
+            val draft = collectSettingsFromInputs()
+            if (draft.serverUrl.isNotBlank() && !draft.isConfigured) {
+                Toast.makeText(context, "Server URL must start with http:// or https://", Toast.LENGTH_SHORT).show()
+                return@smallBtn
+            }
+            val saved = LaneConfig.saveLane2Settings(context, draft)
+            val chosen = laneOptions.getOrElse(laneSpinner.selectedItemPosition) { ConversationLane.LANE_1_GEMINI_DIRECT }
+            LaneConfig.setSelectedLane(context, chosen)
+            onRefreshHeader()
+            Toast.makeText(
+                context,
+                if (LaneConfig.isLane2Active(context)) {
+                    "Saved Lane 2 (${saved.normalizedServerUrl})"
+                } else {
+                    "Saved Lane 2 settings (active: ${LaneConfig.getEffectiveLane(context).shortBadge})"
+                },
+                Toast.LENGTH_SHORT
+            ).show()
+            render(container)
+        }.apply { isEnabled = !locked })
+
+        btnRow.addView(smallBtn("Test & Discover") {
+            val draft = collectSettingsFromInputs()
+            if (!draft.isConfigured) {
+                Toast.makeText(context, "Enter a valid http:// or https:// Pipecat server URL first", Toast.LENGTH_SHORT).show()
+                return@smallBtn
+            }
+            discoveryStatus.visibility = View.VISIBLE
+            discoveryStatus.text = "Checking ${draft.normalizedServerUrl}/health and /api/v1/providers..."
+            scope.launch {
+                val signer = runCatching {
+                    val id = app.deviceIdentity ?: DeviceIdentityStore.getOrCreate(context)
+                    PaxRequestSigner(id.deviceId, id.seedBytes)
+                }.getOrNull()
+                val client = PipecatSignalingClient(app.sharedHttpClient) { signer }
+                val healthRes = client.checkHealth(draft.normalizedServerUrl)
+                val providersRes = client.fetchProviders(draft.normalizedServerUrl)
+                healthRes.onSuccess { health ->
+                    val provList = providersRes.getOrDefault(emptyList())
+                    val provSummary = if (provList.isEmpty()) {
+                        "default=${health.defaultProvider}"
+                    } else {
+                        provList.joinToString(", ") { p ->
+                            "${p.providerId}(${if (p.configured) "ready" else "unconfigured"})"
+                        }
+                    }
+                    if (providerInput.text.isNullOrBlank() && health.defaultProvider.isNotBlank()) {
+                        providerInput.setText(health.defaultProvider)
+                    }
+                    discoveryStatus.text =
+                        "OK · Pipecat ${health.pipecatVersion} · Server ${health.serverVersion}\n" +
+                            "Providers: $provSummary\n" +
+                            "Bridges: ${health.connectedBridges}/${health.totalBridges} · " +
+                            "Auth: ${if (health.authRequired) "Ed25519 required" else "open/optional"} · " +
+                            "TURN: ${if (health.turnEphemeralEnabled) "ephemeral Coturn" else "static/STUN"}"
+                }.onFailure { err ->
+                    discoveryStatus.text = "Connection failed: ${SecretRedactor.redact(err.message ?: "unknown error")}"
+                }
+            }
+        })
+        col.addView(btnRow)
+
+        card.addView(col)
+        container.addView(card)
     }
 
     private fun findHostActivity(ctx: Context): Activity? {

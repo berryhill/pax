@@ -11,6 +11,7 @@ from dotenv import load_dotenv
 from pipecat.transports.smallwebrtc.connection import IceServer
 from pydantic import BaseModel, Field, field_validator
 
+from pax_pipecat.auth import load_allowed_devices
 from pax_pipecat.execution.bridge_client import BridgeEndpointConfig
 
 DEFAULT_SYSTEM_INSTRUCTION = (
@@ -83,6 +84,13 @@ class ServerConfig(BaseModel):
     metrics_path: str | None = None
     max_session_history: int = Field(default=50, ge=1, le=1000)
     bridges: list[BridgeEndpointConfig] = Field(default_factory=list)
+    require_auth: bool = False
+    allowed_devices: dict[str, str] = Field(default_factory=dict, repr=False)
+    signaling_token_secret: str = Field(default="", repr=False)
+    signaling_token_ttl_seconds: int = Field(default=300, ge=30, le=3600)
+    turn_urls: list[str] = Field(default_factory=list)
+    turn_secret: str = Field(default="", repr=False)
+    turn_ttl_seconds: int = Field(default=600, ge=60, le=86400)
 
     @field_validator("gemini_model")
     @classmethod
@@ -134,6 +142,22 @@ class ServerConfig(BaseModel):
                     )
                 ]
 
+        raw_turn_urls = os.environ.get("PAX_PIPECAT_TURN_URLS", "").strip()
+        if raw_turn_urls.startswith("["):
+            parsed_turn = json.loads(raw_turn_urls)
+            if not isinstance(parsed_turn, list):
+                raise ValueError("PAX_PIPECAT_TURN_URLS JSON must be an array")
+            turn_urls = [str(u).strip() for u in parsed_turn if str(u).strip()]
+        elif raw_turn_urls:
+            turn_urls = [part.strip() for part in raw_turn_urls.split(",") if part.strip()]
+        else:
+            turn_urls = []
+
+        allowed_devices = load_allowed_devices(
+            inline_json=os.environ.get("PAX_PIPECAT_ALLOWED_DEVICES_JSON"),
+            paired_devices_path=os.environ.get("PAX_PIPECAT_PAIRED_DEVICES_PATH"),
+        )
+
         return cls(
             host=os.environ.get("PAX_PIPECAT_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_env_int("PAX_PIPECAT_PORT", 8766),
@@ -162,6 +186,13 @@ class ServerConfig(BaseModel):
             metrics_path=metrics_path,
             max_session_history=_env_int("PAX_PIPECAT_MAX_SESSION_HISTORY", 50),
             bridges=bridges,
+            require_auth=_env_bool("PAX_PIPECAT_REQUIRE_AUTH", False),
+            allowed_devices=allowed_devices,
+            signaling_token_secret=os.environ.get("PAX_PIPECAT_SIGNALING_SECRET", "").strip(),
+            signaling_token_ttl_seconds=_env_int("PAX_PIPECAT_SIGNALING_TOKEN_TTL", 300),
+            turn_urls=turn_urls,
+            turn_secret=os.environ.get("PAX_PIPECAT_TURN_SECRET", "").strip(),
+            turn_ttl_seconds=_env_int("PAX_PIPECAT_TURN_TTL_SECONDS", 600),
         )
 
     def pipecat_ice_servers(self) -> list[IceServer]:
@@ -186,4 +217,7 @@ class ServerConfig(BaseModel):
             "tracing_enabled": self.enable_tracing,
             "metrics_export_enabled": bool(self.metrics_path),
             "configured_bridges": [b.redacted() for b in self.bridges],
+            "auth_required": self.require_auth,
+            "allowed_devices_count": len(self.allowed_devices),
+            "turn_ephemeral_enabled": bool(self.turn_urls and self.turn_secret),
         }

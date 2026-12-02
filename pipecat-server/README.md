@@ -26,9 +26,11 @@ Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`
 - `GET /health` — Service health, Pipecat version, registered providers, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
 - `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`ProviderCapabilities`).
 - `GET /api/v1/bridges` — Connected `pax-fleet-bridge` execution plane status, tool count, and auth mode (redacted).
+- `GET/POST /api/v1/ice-config` — Returns STUN/TURN ICE servers (including optional ephemeral Coturn HMAC-SHA1 TURN credentials) and a short-lived signaling bearer token; authenticates Pax v1 Ed25519 `X-Pax-*` headers when enabled.
 - `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer (with optional `request_data` session-start provider/model/voice/FPS selection) and trickle ICE endpoints.
 - `GET /api/v1/sessions` — Active & recent session summaries with capabilities, latency, turns, and error telemetry.
 - `POST /api/v1/sessions/{session_id}/context` — Inject asynchronous context into an active session (`interruptible=False`, capability-gated).
+- `POST /api/v1/sessions/{session_id}/image` — Submit single-still images (e.g. Meta Ray-Ban glasses captures via `UserImageRawFrame`) or `>=1 FPS` camera frames (`InputImageRawFrame`) into an active session.
 - `POST /api/v1/sessions/{session_id}/interrupt` — Cancel active spoken output only (`InterruptionFrame`, leaving background tasks running).
 - `GET /api/v1/metrics/summary` — Aggregate P50/P95/P99 user-bot latency, service TTFB/TTFA, turn, and interruption statistics.
 - `GET /client/` — Optional `pipecat-ai-prebuilt` browser WebRTC test UI for immediate audio + webcam validation.

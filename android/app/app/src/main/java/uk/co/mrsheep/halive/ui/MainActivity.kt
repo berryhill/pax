@@ -57,6 +57,7 @@ import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.LaneConfig
 import uk.co.mrsheep.halive.core.HomeAssistantAuth
 import uk.co.mrsheep.halive.core.ThemeConfig
 import uk.co.mrsheep.halive.core.ThemeMode
@@ -193,19 +194,16 @@ class MainActivity : AppCompatActivity() {
     private var callStartEpochSec: Long = 0L
 
     private fun checkConfigurationAndLaunch() {
-        // Check if app is configured - need Gemini API key AND Home Assistant
-        val geminiConfigured = GeminiConfig.isConfigured(this)
-        val haConfigured = HAConfig.isConfigured(this)
-        android.util.Log.d("MainActivity", "checkConfiguration: gemini=$geminiConfigured, ha=$haConfigured")
-
-        if (!geminiConfigured || !haConfigured) {
-            android.util.Log.d("MainActivity", "Launching onboarding: gemini=$geminiConfigured, ha=$haConfigured")
-            // Launch onboarding - need Gemini API configuration and HA
-            val intent = Intent(this, OnboardingActivity::class.java)
-            startActivity(intent)
-            finish()
+        // Lane 2 (Pipecat) requires only its server URL; Lane 1 retains exact Gemini + HA checks.
+        if (LaneConfig.isActiveLaneReady(this)) {
             return
         }
+        val geminiConfigured = GeminiConfig.isConfigured(this)
+        val haConfigured = HAConfig.isConfigured(this)
+        android.util.Log.d("MainActivity", "Launching onboarding: gemini=$geminiConfigured, ha=$haConfigured")
+        val intent = Intent(this, OnboardingActivity::class.java)
+        startActivity(intent)
+        finish()
     }
 
     private fun transitionToTopAlignedLayout() {
@@ -1023,11 +1021,20 @@ class MainActivity : AppCompatActivity() {
         val app = application as HAGeminiApp
         val enabledBridges = FleetConfig.getEnabledBridges(this)
         val snap = app.uiCommandBus.state.value
-        bridgeModeLabel.text = PairingUiFormatter.formatHeaderBridgeSummary(
-            enabledBridges = enabledBridges,
-            connectedNames = snap.connectedBridgeNames,
-            isSessionActive = viewModel.isSessionActive()
-        )
+        bridgeModeLabel.text = if (LaneConfig.isLane2Active(this)) {
+            val l2 = LaneConfig.getLane2Settings(this)
+            val host = runCatching { java.net.URI(l2.normalizedServerUrl).host }.getOrNull()
+                ?.takeIf { it.isNotBlank() }
+                ?: l2.normalizedServerUrl
+            val stateLabel = if (viewModel.isSessionActive()) "Live" else "Ready"
+            "Lane 2 · Pipecat ($stateLabel) · $host"
+        } else {
+            PairingUiFormatter.formatHeaderBridgeSummary(
+                enabledBridges = enabledBridges,
+                connectedNames = snap.connectedBridgeNames,
+                isSessionActive = viewModel.isSessionActive()
+            )
+        }
         dummyToolsBadge.visibility = if (DummyToolsConfig.isEnabled(this)) View.VISIBLE else View.GONE
         wakeStatusBadge.visibility = if (BuildConfig.HAS_WAKE_WORD && viewModel.wakeWordEnabled.value) View.VISIBLE else View.GONE
         lifecycleScope.launch {
@@ -1365,7 +1372,12 @@ class MainActivity : AppCompatActivity() {
                     mainButton.performClick()
                 }
             },
-            onRefreshHeader = { refreshPaxHeaderBadges() },
+            onRefreshHeader = {
+                refreshPaxHeaderBadges()
+                if (!viewModel.isSessionActive()) {
+                    viewModel.recheckConfiguration()
+                }
+            },
             onRefreshQuickMessages = { populateQuickMessageChips() },
             onShowCrashLogs = { showCrashLogsQuickDialog() },
             onAddMachine = { focusPaste ->

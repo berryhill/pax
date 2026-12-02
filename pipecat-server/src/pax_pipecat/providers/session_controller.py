@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import io
 import time
 from dataclasses import dataclass, field
 from typing import Any
 
+from PIL import Image
+from pipecat.frames.frames import InputImageRawFrame, UserImageRawFrame
 from pipecat.pipeline.worker import PipelineWorker
 
 from pax_pipecat.observability import SessionMetricsCollector
@@ -14,6 +17,7 @@ from pax_pipecat.providers.capabilities import (
     CapabilityValidationResult,
     ProviderCapabilities,
     ProviderLifecycleError,
+    UnsupportedCapabilityError,
 )
 
 
@@ -39,6 +43,7 @@ class Lane2SessionController:
     metrics: SessionMetricsCollector
     errors: list[SessionErrorRecord] = field(default_factory=list)
     context_injections: int = 0
+    image_injections: int = 0
     speech_interruptions: int = 0
 
     @property
@@ -77,6 +82,73 @@ class Lane2SessionController:
             "count": self.context_injections,
         }
 
+    async def inject_image(
+        self,
+        image_bytes: bytes,
+        *,
+        caption: str | None = None,
+        run_llm: bool = True,
+        mode: str = "still",
+        user_id: str = "",
+    ) -> dict[str, Any]:
+        """Inject a decoded RGB image frame (Meta glasses still or camera snapshot) into the session."""
+        if not self.active:
+            raise ProviderLifecycleError(
+                f"Session '{self.session_id}' is not active",
+                code="SESSION_INACTIVE",
+                details={"session_id": self.session_id},
+            )
+        if mode == "stream":
+            if not self.capabilities.supports_video_stream:
+                raise UnsupportedCapabilityError(
+                    f"Provider '{self.provider.provider_id}' model '{self.model}' does not support video streaming",
+                    code="VISION_UNSUPPORTED",
+                    details={"provider_id": self.provider.provider_id, "model": self.model, "mode": mode},
+                )
+        else:
+            if not (self.capabilities.supports_single_image or self.capabilities.supports_video_stream):
+                raise UnsupportedCapabilityError(
+                    f"Provider '{self.provider.provider_id}' model '{self.model}' does not support single image input",
+                    code="VISION_UNSUPPORTED",
+                    details={"provider_id": self.provider.provider_id, "model": self.model, "mode": mode},
+                )
+        try:
+            with Image.open(io.BytesIO(image_bytes)) as img:
+                rgb = img.convert("RGB")
+                size = rgb.size
+                raw_rgb = rgb.tobytes()
+        except Exception as exc:
+            raise ValueError(f"Invalid image payload: {exc}") from exc
+
+        if mode == "stream":
+            frame: InputImageRawFrame | UserImageRawFrame = InputImageRawFrame(
+                image=raw_rgb,
+                size=size,
+                format="RGB",
+            )
+        else:
+            frame = UserImageRawFrame(
+                image=raw_rgb,
+                size=size,
+                format="RGB",
+                user_id=user_id,
+                text=caption.strip() if caption and caption.strip() else None,
+                append_to_context=True,
+                run_llm=run_llm,
+            )
+
+        await self.worker.queue_frame(frame)
+        self.image_injections += 1
+        return {
+            "session_id": self.session_id,
+            "injected": True,
+            "mode": mode,
+            "width": size[0],
+            "height": size[1],
+            "run_llm": run_llm if mode != "stream" else False,
+            "count": self.image_injections,
+        }
+
     async def interrupt_speech(self) -> dict[str, Any]:
         """Cancel active spoken output only (background tasks continue unaffected)."""
         if not self.active:
@@ -108,6 +180,7 @@ class Lane2SessionController:
                 "capabilities": self.capabilities.model_dump(mode="json"),
                 "effective_media": self.validation.model_dump(mode="json"),
                 "context_injections": self.context_injections,
+                "image_injections": self.image_injections,
                 "speech_interruptions": self.speech_interruptions,
                 "error_count": len(self.errors),
                 "recent_errors": [

@@ -13,6 +13,7 @@ import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.CameraConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.HAConfig
+import uk.co.mrsheep.halive.core.LaneConfig
 import uk.co.mrsheep.halive.core.WakeWordConfig
 import uk.co.mrsheep.halive.services.LiveSessionService
 import uk.co.mrsheep.halive.services.WakeWordService
@@ -162,12 +163,24 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         checkConfiguration()
     }
 
+    fun recheckConfiguration() {
+        checkConfiguration()
+    }
+
     /**
      * Check what needs to be configured.
      */
     private fun checkConfiguration() {
         viewModelScope.launch {
             _uiState.value = UiState.Loading
+
+            // Lane 2 (Pipecat Multi-Model): requires only its Pipecat server URL, no on-device Gemini key.
+            if (LaneConfig.isLane2Active(getApplication())) {
+                runCatching { app.reloadFleetConfig() }
+                _uiState.value = UiState.ReadyToTalk
+                checkAutoStart()
+                return@launch
+            }
 
             // Step 1: Check if Gemini API is configured
             if (!GeminiConfig.isConfigured(getApplication())) {

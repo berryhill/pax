@@ -9,6 +9,7 @@ appcompat = "1.6.1"
 material = "1.10.0"
 onnxRuntime = "1.23.2"
 mwdat = "1.1.0"
+pipecatSmallWebrtc = "1.2.2"
 
 [libraries]
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
@@ -20,6 +21,7 @@ material = { group = "com.google.android.material", name = "material", version.r
 onnx-runtime = { group = "com.microsoft.onnxruntime", name = "onnxruntime-android", version.ref = "onnxRuntime" }
 mwdat-core = { group = "com.meta.wearable", name = "mwdat-core", version.ref = "mwdat" }
 mwdat-camera = { group = "com.meta.wearable", name = "mwdat-camera", version.ref = "mwdat" }
+pipecat-small-webrtc = { group = "ai.pipecat", name = "small-webrtc-transport", version.ref = "pipecatSmallWebrtc" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }
