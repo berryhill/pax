@@ -1,8 +1,8 @@
 {
   "name": "pax-browser-extension",
-  "version": "0.4.0",
+  "version": "0.5.0",
   "private": true,
-  "description": "Proof of concept Chrome MV3 browser extension connected to the Pax Bridge for full browser control.",
+  "description": "Zero-build Chrome MV3 browser extension with Pax Side Panel (text chat + Gemini Live voice) and Pax Bridge browser control.",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"
@@ -10,9 +10,9 @@
   "scripts": {
     "bridge:mock": "node bridge/server.js",
     "cli": "node bridge/cli.js",
-    "test": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js",
+    "test": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js",
     "test:e2e": "node --test test/e2e-chrome.test.js",
     "test:e2e:pax": "node --test test/e2e-pax-bridge.test.js",
-    "test:all": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/e2e-chrome.test.js test/e2e-pax-bridge.test.js"
+    "test:all": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js test/e2e-chrome.test.js test/e2e-pax-bridge.test.js"
   }
 }

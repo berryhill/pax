@@ -150,8 +150,9 @@ test('E2E: Real Chrome loads Pax MV3 extension, connects to Pax Bridge, and exec
     assert.ok(client.clientId.startsWith('pax-ext-'));
 
     // 2. Query browser.info & browser.methods
+    const manifest = JSON.parse(await fs.readFile(path.join(extDir, 'manifest.json'), 'utf8'));
     const info = await controller.send('browser.info');
-    assert.equal(info.extensionVersion, '0.1.0');
+    assert.equal(info.extensionVersion, manifest.version);
     assert.ok(info.methodCount >= 30);
 
     // 3. Open local fixture page and wait for complete load
