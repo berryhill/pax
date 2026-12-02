@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 
 from pax_pipecat import __version__ as SERVER_VERSION
 from pax_pipecat.config import ServerConfig
+from pax_pipecat.execution.plane import MultiBridgeExecutionPlane
 from pax_pipecat.observability import (
     SessionMetricsCollector,
     aggregate_metrics,
@@ -125,6 +126,7 @@ def create_app(
     config: ServerConfig | None = None,
     *,
     provider_registry: ProviderRegistry | None = None,
+    execution_plane: MultiBridgeExecutionPlane | None = None,
     webrtc_handler: SmallWebRTCRequestHandler | None = None,
     session_factory: Callable[..., SessionBundle] = build_session_bundle,
 ) -> FastAPI:
@@ -135,6 +137,31 @@ def create_app(
     tracing_active = configure_tracing(cfg.enable_tracing)
     providers = provider_registry if provider_registry is not None else build_default_registry(cfg)
     registry = SessionRegistry(max_history=cfg.max_session_history)
+    bridges = (
+        execution_plane
+        if execution_plane is not None
+        else MultiBridgeExecutionPlane(cfg.bridges)
+    )
+
+    async def _forward_bridge_push(text: str, provenance: dict[str, Any]) -> None:
+        for ctrl in registry.controllers():
+            if not ctrl.active or not ctrl.capabilities.supports_context_injection:
+                continue
+            try:
+                await ctrl.inject_context(
+                    text,
+                    role="developer",
+                    run_llm=True,
+                    provenance=provenance,
+                )
+            except Exception as exc:
+                logger.warning(
+                    "Failed injecting bridge push into session '%s': %s",
+                    ctrl.session_id,
+                    exc,
+                )
+
+    bridges.set_event_sink(_forward_bridge_push)
     handler = (
         webrtc_handler
         if webrtc_handler is not None
@@ -154,17 +181,23 @@ def create_app(
         runner = WorkerRunner(name="pax-pipecat-runner", handle_sigint=False, handle_sigterm=False)
         _app.state.runner = runner
         runner_task = asyncio.create_task(runner.run(auto_end=False), name="pax-pipecat-worker-runner")
+        await bridges.start()
         logger.info(
-            "Started Pax Lane 2 Pipecat server (pipecat=%s, default_provider=%s, providers=%s)",
+            "Started Pax Lane 2 Pipecat server (pipecat=%s, default_provider=%s, bridges=%d/%d)",
             pipecat.__version__,
             providers.default_provider_id,
-            providers.provider_ids(),
+            len(bridges.connected_clients()),
+            len(cfg.bridges),
         )
         try:
             yield
         finally:
             for collector in registry.collectors():
                 collector.mark_ended()
+            try:
+                await bridges.close()
+            except Exception as exc:
+                logger.warning("Error closing MultiBridgeExecutionPlane: %s", exc)
             try:
                 await handler.close()
             except Exception as exc:
@@ -200,8 +233,13 @@ def create_app(
             "active_sessions": registry.active_count(),
             "total_sessions": registry.total_count(),
             "providers": providers.list_providers(),
+            "execution_plane": bridges.status_summary(),
             **cfg.safe_summary(),
         }
+
+    @app.get("/api/v1/bridges")
+    async def list_bridges() -> dict[str, Any]:
+        return bridges.status_summary()
 
     @app.get("/api/v1/providers")
     async def list_providers() -> dict[str, Any]:
@@ -298,6 +336,7 @@ def create_app(
                 session_id,
                 provider=selected_provider,
                 session_spec=spec,
+                execution_plane=bridges,
             )
             registry.register(bundle.controller)
 
@@ -357,6 +396,7 @@ def create_app(
 
     app.state.config = cfg
     app.state.providers = providers
+    app.state.execution_plane = bridges
     app.state.registry = registry
     app.state.runner = runner
     app.state.webrtc_handler = handler
