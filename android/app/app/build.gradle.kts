@@ -145,6 +145,9 @@ dependencies {
     implementation(libs.mwdat.core)
     implementation(libs.mwdat.camera)
 
+    // Lane 2 (Pipecat Multi-Model) isolated WebRTC client transport
+    implementation(libs.pipecat.small.webrtc)
+
     // Testing
     testImplementation(libs.junit)
     testImplementation("org.mockito:mockito-core:5.7.0")

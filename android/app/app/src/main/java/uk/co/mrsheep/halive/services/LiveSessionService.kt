@@ -46,6 +46,7 @@ import uk.co.mrsheep.halive.services.CameraEntity
 import uk.co.mrsheep.halive.core.DummyToolsConfig
 import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
+import uk.co.mrsheep.halive.core.LaneConfig
 import uk.co.mrsheep.halive.core.LogEntry
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.SecretRedactor
@@ -60,6 +61,7 @@ import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 import uk.co.mrsheep.halive.services.conversation.ConversationService
 import uk.co.mrsheep.halive.services.conversation.ConversationServiceFactory
+import uk.co.mrsheep.halive.services.pipecat.PipecatWebRtcConversationService
 import uk.co.mrsheep.halive.services.mcp.BridgeConnectionState
 import uk.co.mrsheep.halive.services.mcp.McpClientManager
 import uk.co.mrsheep.halive.services.mcp.McpInputSchema
@@ -332,10 +334,11 @@ class LiveSessionService : Service(), AppLogger {
                 val app = application as HAGeminiApp
 
                 conversationService = ConversationServiceFactory.create(this@LiveSessionService)
+                val isLane2 = LaneConfig.isLane2Active(this@LiveSessionService)
 
                 // Connect simultaneously to all enabled paired bridges
                 val enabledBridges = FleetConfig.getEnabledBridges(this@LiveSessionService)
-                if (enabledBridges.isEmpty()) {
+                if (enabledBridges.isEmpty() && !isLane2) {
                     throw IllegalStateException("No enabled Fleet MCP bridges configured")
                 }
                 val incognitoMode = FleetConfig.incognito(this@LiveSessionService)
@@ -1039,12 +1042,37 @@ class LiveSessionService : Service(), AppLogger {
             val app = application as? HAGeminiApp
             if (app != null) {
                 serviceScope.launch(Dispatchers.IO) {
-                    app.glassesCaptureCoordinator.requestCapture(
+                    val outcome = app.glassesCaptureCoordinator.requestCapture(
                         spokenCaption = match.spokenCaption,
                         source = "voice_transcript"
                     )
+                    forwardGlassesStillToLane2IfActive(app, outcome, match.spokenCaption)
                 }
             }
+        }
+    }
+
+    private suspend fun forwardGlassesStillToLane2IfActive(
+        app: HAGeminiApp,
+        outcome: uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome,
+        spokenCaption: String?
+    ) {
+        val pipecatService = conversationService as? PipecatWebRtcConversationService ?: return
+        val captured = outcome as? uk.co.mrsheep.halive.services.glasses.GlassesCaptureOutcome.CapturedLocally
+            ?: return
+        runCatching {
+            val imageFile = app.glassesCaptureStore.imageFile(captured.captureId)
+            if (imageFile.isFile) {
+                val bytes = imageFile.readBytes()
+                pipecatService.sendStillImage(
+                    jpegBytes = bytes,
+                    caption = spokenCaption?.takeIf { it.isNotBlank() } ?: captured.caption,
+                    captureId = captured.captureId,
+                    source = "meta_glasses"
+                )
+            }
+        }.onFailure { err ->
+            Log.w(TAG, "Failed forwarding Meta glasses still to Lane 2 Pipecat session: ${err.message}")
         }
     }
 
