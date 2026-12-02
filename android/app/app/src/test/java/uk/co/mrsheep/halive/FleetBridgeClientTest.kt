@@ -171,4 +171,148 @@ class FleetBridgeClientTest {
         assertTrue(res.isFailure)
         assertTrue(res.exceptionOrNull()!!.message!!.contains("422"))
     }
+
+    @Test
+    fun testHealthParsesVersionGitMetadataAndBrowserExtensions() = runBlocking {
+        nextStatus = 200
+        nextResponseBody = """
+            {
+              "status": "ok",
+              "server": {"name": "pax-fleet-bridge", "version": "0.4.0"},
+              "git_sha": "5c653f6",
+              "git_branch": "main",
+              "git_dirty": false,
+              "update_channel": "main",
+              "install_mode": "git",
+              "supervisor": "systemd",
+              "browser_extensions": [
+                {"clientId": "pax-ext-1", "extensionVersion": "0.4.0"}
+              ],
+              "bridge_id": "brg_workstation",
+              "bridge_name": "Workstation",
+              "active_jobs": 1,
+              "skills_indexed": 7,
+              "agents": [{"name": "agy"}]
+            }
+        """.trimIndent()
+
+        val res = newClient().testHealth()
+        assertTrue(res.isSuccess)
+        val health = res.getOrThrow()
+        assertTrue(health.ok)
+        assertEquals("0.4.0", health.serverVersion)
+        assertEquals("5c653f6", health.gitSha)
+        assertEquals("main", health.gitBranch)
+        assertFalse(health.gitDirty)
+        assertEquals("main", health.updateChannel)
+        assertEquals("git", health.installMode)
+        assertEquals("systemd", health.supervisor)
+        assertEquals(1, health.browserExtensions.size)
+        assertEquals("pax-ext-1", health.browserExtensions[0].clientId)
+        assertEquals("0.4.0", health.browserExtensions[0].extensionVersion)
+    }
+
+    @Test
+    fun getBridgeUpdateStatusAndApplyBridgeUpdateParseResponses() = runBlocking {
+        val client = newClient()
+
+        nextStatus = 200
+        nextResponseBody = """
+            {
+              "update_channel": "main",
+              "install_mode": "git",
+              "supervisor": "systemd",
+              "current_version": "0.4.0",
+              "current_sha": "5c653f6",
+              "git_branch": "main",
+              "git_dirty": false,
+              "latest_version": "0.4.1",
+              "latest_sha": "abc1234",
+              "target_ref": "origin/main",
+              "commits_behind": 2,
+              "update_available": true,
+              "summary": "2 commits behind origin/main",
+              "recent_commits": ["abc1234 feat: new tool"],
+              "can_update": true,
+              "blocking_reasons": [],
+              "active_jobs": 0,
+              "active_rooms": 0,
+              "repo_extension_version": "0.4.0",
+              "browser_extensions": [
+                {"clientId": "ext-1", "extensionVersion": "0.3.9", "repoVersion": "0.4.0", "stale": true}
+              ],
+              "extensions_stale": true,
+              "cached": false
+            }
+        """.trimIndent()
+
+        val statusRes = client.getBridgeUpdateStatus(refresh = true)
+        assertTrue(statusRes.isSuccess)
+        assertEquals("GET", lastMethod)
+        assertEquals("/api/v1/update/status", lastPath)
+        assertEquals("refresh=1", lastQuery)
+
+        val status = statusRes.getOrThrow()
+        assertTrue(status.updateAvailable)
+        assertEquals("0.4.0", status.currentVersion)
+        assertEquals("0.4.1", status.latestVersion)
+        assertEquals(2, status.commitsBehind)
+        assertTrue(status.extensionsStale)
+        assertEquals(1, status.browserExtensions.size)
+        assertTrue(status.browserExtensions[0].stale)
+
+        // Apply with confirmed=true -> 202 restarting
+        nextStatus = 202
+        nextResponseBody = """
+            {
+              "applied": true,
+              "status": "restarting",
+              "from_version": "0.4.0",
+              "to_version": "0.4.1",
+              "from_sha": "5c653f6",
+              "to_sha": "abc1234",
+              "target_ref": "origin/main",
+              "extensions_reloaded": [{"clientId": "ext-1", "ok": true}],
+              "restarting": true
+            }
+        """.trimIndent()
+
+        val applyRes = client.applyBridgeUpdate(
+            target = "main",
+            force = false,
+            reloadExtensions = true,
+            confirmed = true
+        )
+        assertTrue(applyRes.isSuccess)
+        assertEquals("POST", lastMethod)
+        assertEquals("/api/v1/update/apply", lastPath)
+        assertTrue(lastBody!!.contains("\"confirmed\":true"))
+        assertTrue(lastBody!!.contains("\"reload_extensions\":true"))
+
+        val applied = applyRes.getOrThrow()
+        assertTrue(applied.applied)
+        assertTrue(applied.restarting)
+        assertEquals("0.4.1", applied.toVersion)
+        assertEquals("abc1234", applied.toSha)
+        assertEquals(1, applied.extensionsReloadedCount)
+
+        // Rollback 500 with structured JSON is parsed cleanly
+        nextStatus = 500
+        nextResponseBody = """
+            {
+              "applied": false,
+              "status": "rolled_back",
+              "rolled_back": true,
+              "from_sha": "5c653f6",
+              "error": "Smoke test failed; rolled back"
+            }
+        """.trimIndent()
+
+        val rbRes = client.applyBridgeUpdate(confirmed = true)
+        assertTrue(rbRes.isSuccess)
+        val rb = rbRes.getOrThrow()
+        assertFalse(rb.applied)
+        assertTrue(rb.rolledBack)
+        assertEquals("rolled_back", rb.status)
+    }
 }

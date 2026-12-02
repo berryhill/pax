@@ -17,6 +17,7 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.sse.EventSource
 import okhttp3.sse.EventSourceListener
 import okhttp3.sse.EventSources
+import uk.co.mrsheep.halive.BuildConfig
 import uk.co.mrsheep.halive.services.ToolExecutor
 import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import java.util.concurrent.ConcurrentHashMap
@@ -160,7 +161,7 @@ class McpClientManager(
             capabilities = ClientCapabilities(),
             clientInfo = ClientInfo(
                 name = "PaxAndroid",
-                version = "1.0.0"
+                version = BuildConfig.VERSION_NAME
             )
         )
 

@@ -204,6 +204,15 @@ export function createCommandRouter({ cdpManager, eventForwarder }) {
       methods: Object.keys(handlers).sort(),
     }),
 
+    'browser.reload': async () => {
+      const result = {
+        reloading: true,
+        extensionVersion: manifest.version,
+      };
+      setTimeout(() => chrome.runtime.reload(), 150);
+      return result;
+    },
+
     // -------------------------------------------------------------------------
     // windows.*
     // -------------------------------------------------------------------------

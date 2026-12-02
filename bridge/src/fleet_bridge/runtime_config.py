@@ -280,6 +280,13 @@ CONFIG_SCHEMA: dict[str, ConfigFieldSpec] = {
         allow_empty=True,
         description="Custom default preview text template for voice previews (max 240 chars).",
     ),
+    "update_channel": ConfigFieldSpec(
+        key="update_channel",
+        value_type="enum",
+        tier=1,
+        choices=("main", "stable"),
+        description="Bridge self-update channel ('main' tracks origin/main; 'stable' tracks v*.*.* release tags).",
+    ),
     # Tier 2 — High-Impact / Privileged Settings (Explicit confirmed=True Gate)
     "agy_skip_permissions": ConfigFieldSpec(
         key="agy_skip_permissions",

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from . import get_bridge_version
 from .web_retrieval import (
     DirectWebRetriever,
     RedditRetriever,
@@ -25,7 +26,7 @@ from .web_retrieval import (
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-CLIENT_INFO = {"name": "pax-fleet-bridge", "version": "0.3.1"}
+CLIENT_INFO = {"name": "pax-fleet-bridge", "version": get_bridge_version()}
 
 _CGNAT_NETWORK = ipaddress.IPv4Network("100.64.0.0/10")
 _HTML_TAG_RE = re.compile(r"<[^>]+>")

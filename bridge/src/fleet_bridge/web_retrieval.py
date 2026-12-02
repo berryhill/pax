@@ -13,9 +13,11 @@ from urllib.parse import quote_plus, urljoin, urlparse
 
 import httpx
 
+from . import get_bridge_version
+
 logger = logging.getLogger(__name__)
 
-DEFAULT_REDDIT_USER_AGENT = "python:pax-fleet-bridge:0.3.1 (by /u/pax_voice_bridge)"
+DEFAULT_REDDIT_USER_AGENT = f"python:pax-fleet-bridge:{get_bridge_version()} (by /u/pax_voice_bridge)"
 DEFAULT_WEB_USER_AGENT = (
     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"

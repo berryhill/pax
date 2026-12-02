@@ -139,6 +139,13 @@ data class BridgeMemoryItem(
     val bridgeName: String = ""
 )
 
+data class ConnectedBrowserExtension(
+    val clientId: String,
+    val extensionVersion: String = "unknown",
+    val repoVersion: String? = null,
+    val stale: Boolean = false
+)
+
 data class BridgeHealthResult(
     val ok: Boolean,
     val status: String,
@@ -150,6 +157,62 @@ data class BridgeHealthResult(
     val activeJobs: Int = 0,
     val activeRooms: Int = 0,
     val agentsCount: Int = 0,
+    val error: String? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = "",
+    val serverVersion: String? = null,
+    val gitSha: String? = null,
+    val gitBranch: String? = null,
+    val gitDirty: Boolean = false,
+    val updateChannel: String? = null,
+    val installMode: String? = null,
+    val supervisor: String? = null,
+    val browserExtensions: List<ConnectedBrowserExtension> = emptyList()
+)
+
+data class BridgeUpdateStatus(
+    val updateChannel: String = "main",
+    val installMode: String = "git",
+    val supervisor: String = "standalone",
+    val currentVersion: String = "",
+    val currentSha: String? = null,
+    val gitBranch: String? = null,
+    val gitDirty: Boolean = false,
+    val latestVersion: String = "",
+    val latestSha: String? = null,
+    val targetRef: String? = null,
+    val commitsBehind: Int = 0,
+    val updateAvailable: Boolean = false,
+    val summary: String = "",
+    val recentCommits: List<String> = emptyList(),
+    val canUpdate: Boolean = false,
+    val blockingReasons: List<String> = emptyList(),
+    val activeJobs: Int = 0,
+    val activeRooms: Int = 0,
+    val repoExtensionVersion: String? = null,
+    val browserExtensions: List<ConnectedBrowserExtension> = emptyList(),
+    val extensionsStale: Boolean = false,
+    val cached: Boolean = false,
+    val fetchWarning: String? = null,
+    val bridgeId: String = "",
+    val bridgeName: String = ""
+)
+
+data class BridgeUpdateApplyResult(
+    val applied: Boolean,
+    val status: String,
+    val confirmationRequired: Boolean = false,
+    val restarting: Boolean = false,
+    val rolledBack: Boolean = false,
+    val fromVersion: String? = null,
+    val toVersion: String? = null,
+    val fromSha: String? = null,
+    val toSha: String? = null,
+    val targetRef: String? = null,
+    val blockingReasons: List<String> = emptyList(),
+    val extensionsReloadedCount: Int = 0,
+    val extensionWarnings: List<String> = emptyList(),
+    val message: String? = null,
     val error: String? = null,
     val bridgeId: String = "",
     val bridgeName: String = ""
@@ -369,6 +432,7 @@ class FleetBridgeClient(
                     JsonObject(emptyMap())
                 }
                 val agentsCount = (obj["agents"] as? JsonArray)?.size ?: 0
+                val serverObj = obj["server"] as? JsonObject
                 BridgeHealthResult(
                     ok = obj.str("status") == "ok" || response.isSuccessful,
                     status = obj.str("status") ?: "ok",
@@ -381,7 +445,15 @@ class FleetBridgeClient(
                     activeRooms = obj.int("active_rooms") ?: 0,
                     agentsCount = agentsCount,
                     bridgeId = obj.str("bridge_id") ?: bridgeId,
-                    bridgeName = obj.str("bridge_name") ?: bridgeName
+                    bridgeName = obj.str("bridge_name") ?: bridgeName,
+                    serverVersion = serverObj?.str("version"),
+                    gitSha = obj.str("git_sha"),
+                    gitBranch = obj.str("git_branch"),
+                    gitDirty = obj.bool("git_dirty") ?: false,
+                    updateChannel = obj.str("update_channel"),
+                    installMode = obj.str("install_mode"),
+                    supervisor = obj.str("supervisor"),
+                    browserExtensions = (obj["browser_extensions"] as? JsonArray).toBrowserExtensions()
                 )
             }
         }
@@ -785,6 +857,114 @@ class FleetBridgeClient(
         )
     }
 
+    suspend fun getBridgeUpdateStatus(
+        refresh: Boolean = false,
+        channel: String? = null
+    ): Result<BridgeUpdateStatus> = runCatching {
+        val obj = executeJson(
+            pathSegments = listOf("api", "v1", "update", "status"),
+            queryParams = buildMap {
+                if (refresh) put("refresh", "1")
+                if (!channel.isNullOrBlank()) put("channel", channel.trim())
+            }
+        )
+        BridgeUpdateStatus(
+            updateChannel = obj.str("update_channel") ?: "main",
+            installMode = obj.str("install_mode") ?: "git",
+            supervisor = obj.str("supervisor") ?: "standalone",
+            currentVersion = obj.str("current_version").orEmpty(),
+            currentSha = obj.str("current_sha"),
+            gitBranch = obj.str("git_branch"),
+            gitDirty = obj.bool("git_dirty") ?: false,
+            latestVersion = obj.str("latest_version").orEmpty(),
+            latestSha = obj.str("latest_sha"),
+            targetRef = obj.str("target_ref"),
+            commitsBehind = obj.int("commits_behind") ?: 0,
+            updateAvailable = obj.bool("update_available") ?: false,
+            summary = obj.str("summary").orEmpty(),
+            recentCommits = obj.strList("recent_commits"),
+            canUpdate = obj.bool("can_update") ?: false,
+            blockingReasons = obj.strList("blocking_reasons"),
+            activeJobs = obj.int("active_jobs") ?: 0,
+            activeRooms = obj.int("active_rooms") ?: 0,
+            repoExtensionVersion = obj.str("repo_extension_version"),
+            browserExtensions = (obj["browser_extensions"] as? JsonArray).toBrowserExtensions(),
+            extensionsStale = obj.bool("extensions_stale") ?: false,
+            cached = obj.bool("cached") ?: false,
+            fetchWarning = obj.str("fetch_warning"),
+            bridgeId = bridgeId,
+            bridgeName = bridgeName
+        )
+    }
+
+    suspend fun applyBridgeUpdate(
+        target: String? = null,
+        force: Boolean = false,
+        reloadExtensions: Boolean = true,
+        confirmed: Boolean = false,
+        channel: String? = null
+    ): Result<BridgeUpdateApplyResult> = withContext(Dispatchers.IO) {
+        runCatching {
+            val payload = buildJsonObject {
+                if (!target.isNullOrBlank()) put("target", target.trim())
+                put("force", force)
+                put("reload_extensions", reloadExtensions)
+                put("confirmed", confirmed)
+                if (!channel.isNullOrBlank()) put("channel", channel.trim())
+            }.toString()
+            val origin = resolveOrigin()
+            val url = origin.newBuilder()
+                .addPathSegment("api")
+                .addPathSegment("v1")
+                .addPathSegment("update")
+                .addPathSegment("apply")
+                .build()
+            val request = buildVerifiedRequest(
+                origin = origin,
+                url = url,
+                method = "POST",
+                jsonBody = payload
+            )
+            client.newCall(request).execute().use { response ->
+                val bodyStr = response.body?.string().orEmpty()
+                val parsedObj = if (bodyStr.isNotBlank()) {
+                    runCatching { json.parseToJsonElement(bodyStr) as? JsonObject }.getOrNull()
+                } else {
+                    null
+                }
+                val isStructuredOutcome = parsedObj != null && (
+                    response.isSuccessful ||
+                        response.code == 409 ||
+                        (response.code == 500 && parsedObj.bool("rolled_back") == true)
+                    )
+                if (!isStructuredOutcome) {
+                    throw IOException("Bridge HTTP ${response.code}: ${bodyStr.take(300)}")
+                }
+                val obj = parsedObj!!
+                val reloadedCount = (obj["extensions_reloaded"] as? JsonArray)?.size ?: 0
+                BridgeUpdateApplyResult(
+                    applied = obj.bool("applied") ?: false,
+                    status = obj.str("status") ?: if (response.isSuccessful) "ok" else "error",
+                    confirmationRequired = obj.bool("confirmation_required") ?: false,
+                    restarting = obj.bool("restarting") ?: (obj.str("status") == "restarting"),
+                    rolledBack = obj.bool("rolled_back") ?: false,
+                    fromVersion = obj.str("from_version") ?: obj.str("current_version"),
+                    toVersion = obj.str("to_version"),
+                    fromSha = obj.str("from_sha") ?: obj.str("current_sha"),
+                    toSha = obj.str("to_sha"),
+                    targetRef = obj.str("target_ref"),
+                    blockingReasons = obj.strList("blocking_reasons"),
+                    extensionsReloadedCount = reloadedCount,
+                    extensionWarnings = obj.strList("extension_warnings"),
+                    message = obj.str("message"),
+                    error = obj.str("error"),
+                    bridgeId = bridgeId,
+                    bridgeName = bridgeName
+                )
+            }
+        }
+    }
+
     suspend fun fetchVoicePreviewBytes(
         voiceName: String,
         text: String? = null,
@@ -853,6 +1033,20 @@ class FleetBridgeClient(
                 val item = elem as? JsonObject ?: continue
                 put(k, BridgeConfigChange(oldValue = item["old"], newValue = item["new"]))
             }
+        }
+    }
+
+    private fun JsonArray?.toBrowserExtensions(): List<ConnectedBrowserExtension> {
+        if (this == null) return emptyList()
+        return mapNotNull { elem ->
+            val item = elem as? JsonObject ?: return@mapNotNull null
+            val cid = item.str("clientId") ?: item.str("client_id") ?: return@mapNotNull null
+            ConnectedBrowserExtension(
+                clientId = cid,
+                extensionVersion = item.str("extensionVersion") ?: item.str("extension_version") ?: "unknown",
+                repoVersion = item.str("repoVersion") ?: item.str("repo_version"),
+                stale = item.bool("stale") ?: false
+            )
         }
     }
 
