@@ -1482,7 +1482,6 @@ object LocalUiControlToolProvider {
                                     put("ok", h.ok)
                                     put("status", h.status)
                                     put("latency_ms", h.latencyMs)
-                                    put("termux_mode", h.termuxMode)
                                     put("auth_enabled", h.authEnabled)
                                     put("memory_enabled", h.memoryEnabled)
                                     put("skills_indexed", h.skillsIndexed)

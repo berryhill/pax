@@ -67,7 +67,7 @@ import java.util.UUID
  * Modular Pax v3 Settings tab renderer (#17, #39):
  * - Active-call read-only lock banner with quick "End Call" unlock
  * - Paired Machines list (Add Machine via QR / Paste URI, Switch, Test, Rename, Remove)
- * - Fleet MCP Bridge manual presets (Termux Local / Tailscale Host), masked Bearer token, Test & Save
+ * - Fleet MCP Bridge manual URL entry (workstation/Tailscale/loopback), masked Bearer token, Test & Save
  * - Gemini Live API status + Edit/Rotate Key (KeyStore + WSS/PCM/AEC/WakeLock/resumption)
  * - Wake Word settings (gated by BuildConfig.HAS_WAKE_WORD)
  * - Camera resolution/FPS settings
@@ -1347,11 +1347,11 @@ class SettingsTabRenderer(
             setPadding(40, 24, 40, 12)
         }
         val nameInput = EditText(context).apply {
-            hint = "Machine name (optional, e.g. Local Termux)"
+            hint = "Machine name (optional, e.g. Workstation)"
             setSingleLine(true)
         }
         val urlInput = EditText(context).apply {
-            hint = "Bridge URL (e.g. http://127.0.0.1:8765 or Tailscale URL)"
+            hint = "Bridge URL (e.g. https://workstation.example.ts.net:8765 or http://127.0.0.1:8765)"
             setSingleLine(true)
         }
         val tokenInput = EditText(context).apply {

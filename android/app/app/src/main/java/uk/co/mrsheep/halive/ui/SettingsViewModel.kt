@@ -37,8 +37,8 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             val fleetUrl = app.fleetBaseUrl ?: "Not configured"
             val profileLabel = when {
                 app.fleetBaseUrl == null -> ""
-                FleetConfig.isLoopbackUrl(app.fleetBaseUrl) -> "Local Termux • "
-                else -> "Remote Host • "
+                FleetConfig.isLoopbackUrl(app.fleetBaseUrl) -> "Local Loopback • "
+                else -> "Workstation • "
             }
             val tokenDisplay = when {
                 app.fleetBaseUrl == null -> "Not configured"
@@ -125,7 +125,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
                 if (tools.isNotEmpty()) {
                     val names = tools.joinToString(", ") { it.name }
                     val msg = if (FleetConfig.isLoopbackUrl(url)) {
-                        "Bridge reachable (127.0.0.1:8765) — Found ${tools.size} tools: $names"
+                        "Bridge reachable ($url) — Found ${tools.size} tools: $names"
                     } else {
                         "Connected! Found ${tools.size} tools: $names"
                     }
@@ -136,7 +136,7 @@ class SettingsViewModel(application: Application) : AndroidViewModel(application
             } catch (e: Exception) {
                 val url = app.fleetBaseUrl
                 val msg = if (FleetConfig.isLoopbackUrl(url)) {
-                    "Termux bridge stopped (open Termux and run sv up pax-bridge) — ${e.message ?: "Connection failed"}"
+                    "Local loopback bridge unreachable ($url) — ${e.message ?: "Connection failed"}"
                 } else {
                     e.message ?: "Connection failed"
                 }

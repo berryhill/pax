@@ -72,8 +72,8 @@ class LocalUiControlToolsTest {
                 enabledRuntimes = listOf("agy", "hermes")
             ),
             BridgeStatusSummary(
-                bridgeId = "local_termux",
-                name = "Local Termux",
+                bridgeId = "local_loopback",
+                name = "Local Bridge",
                 url = "http://127.0.0.1:8765",
                 enabled = false,
                 authType = "loopback",
@@ -437,6 +437,18 @@ class LocalUiControlToolsTest {
         val result = executor.callTool("backup_local_database", emptyMap())
         assertFalse(result.isError == true)
         assertEquals(listOf("flush:syncToBridge=false", "backup:false"), events)
+    }
+
+    @Test
+    fun testBridgeConnectionOmitsDeprecatedTermuxModeField() = runBlocking {
+        val runtime = FakeAppControlRuntime()
+        val tools = LocalUiControlToolProvider.buildAll(runtime)
+
+        val res = tools["test_bridge_connection"]!!.execute("test_bridge_connection", emptyMap())
+        assertFalse(res.isError == true)
+        val text = res.content.first().text!!
+        assertTrue(text.contains("\"ok\":true"))
+        assertFalse(text.contains("termux_mode"))
     }
 
     @Test

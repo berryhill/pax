@@ -356,7 +356,7 @@ def _clean_subreddit(raw: str) -> str:
 
 
 class _ReadableHTMLParser(HTMLParser):
-    """Lightweight stdlib HTML-to-text extractor suitable for Linux and Termux."""
+    """Lightweight stdlib HTML-to-text extractor suitable for Linux and macOS."""
 
     _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "iframe", "template", "canvas"})
     _CHROME_TAGS = frozenset({"nav", "footer", "header", "aside"})
@@ -870,7 +870,7 @@ class DirectWebRetriever:
 
 
 class RedditRetriever:
-    """Direct Reddit browsing, search, and thread/comment reading for Linux and Termux.
+    """Direct Reddit browsing, search, and thread/comment reading for Linux and macOS.
 
     Uses Reddit OAuth when credentials are configured, then official Reddit public JSON,
     and falls back gracefully to public Reddit archive/search endpoints (Arctic Shift,

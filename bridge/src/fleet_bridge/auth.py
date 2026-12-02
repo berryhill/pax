@@ -219,7 +219,7 @@ class BridgeAuthVerifier:
         """Verify an incoming HTTP/MCP request per protocol §5.3.
 
         Returns the authenticated PairedDevice on Ed25519 auth, or None when allowed via
-        opt-in legacy bearer transition or Local Termux loopback mode.
+        opt-in legacy bearer transition or local loopback dev mode.
         Raises ProtocolError with canonical ErrorCode on authentication failure.
         """
         device_id = (request.headers.get(HEADER_DEVICE_ID) or "").strip()
@@ -244,7 +244,7 @@ class BridgeAuthVerifier:
                     "Missing X-Pax-* authentication headers.",
                 )
 
-            # 1b. Local Termux / loopback dev mode when no static bearer token is configured.
+            # 1b. Local loopback dev/test mode when no static bearer token is configured.
             peer_host = request.client.host if request.client else None
             if (
                 not self.cfg.bearer_token

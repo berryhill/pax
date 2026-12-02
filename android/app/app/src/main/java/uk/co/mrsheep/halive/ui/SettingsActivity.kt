@@ -471,31 +471,10 @@ class SettingsActivity : AppCompatActivity() {
 
         val urlInput = dialogView.findViewById<android.widget.EditText>(R.id.oauthUrlInput)
         val tokenInput = dialogView.findViewById<android.widget.EditText>(R.id.fleetTokenInput)
-        val termuxPresetButton = dialogView.findViewById<Button>(R.id.termuxPresetButton)
-        val remotePresetButton = dialogView.findViewById<Button>(R.id.remotePresetButton)
 
         val app = application as HAGeminiApp
-        urlInput.setText(app.fleetBaseUrl ?: uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL)
+        urlInput.setText(app.fleetBaseUrl.orEmpty())
         tokenInput.setText(app.fleetBearerToken ?: "")
-
-        termuxPresetButton.setOnClickListener {
-            val saved = uk.co.mrsheep.halive.core.FleetConfig.getPairedBridge(
-                this,
-                uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_BRIDGE_ID
-            )
-            urlInput.setText(saved?.url?.ifBlank { uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL } ?: uk.co.mrsheep.halive.core.FleetConfig.LOCAL_TERMUX_URL)
-            tokenInput.setText(saved?.bearerToken.orEmpty())
-            urlInput.error = null
-        }
-
-        remotePresetButton.setOnClickListener {
-            val saved = uk.co.mrsheep.halive.core.FleetConfig.getPairedBridges(this)
-                .firstOrNull { !uk.co.mrsheep.halive.core.FleetConfig.isLoopbackUrl(it.url) }
-            urlInput.setText(saved?.url.orEmpty())
-            tokenInput.setText(saved?.bearerToken.orEmpty())
-            urlInput.error = null
-            urlInput.requestFocus()
-        }
 
         val dialog = AlertDialog.Builder(this)
             .setTitle("Edit Fleet MCP Bridge")

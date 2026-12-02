@@ -1,20 +1,19 @@
 ---
 name: deep-research
-description: Voice-optimized multi-step web research workflow using on-device DuckDuckGo search and page fetching before escalating to remote agents.
+description: Voice-optimized multi-step web research workflow using direct bridge DuckDuckGo search and page fetching before escalating to dispatched agents.
 tags:
   - research
   - web
   - search
   - voice
-  - termux
 ---
 
-# Deep Research (Voice & Termux-First)
+# Deep Research (Voice-First)
 
 Use this procedure whenever the user asks a factual, technical, documentation, or comparative research question that benefits from live web verification.
 
 ## Workflow
-1. **Start on-device with focused retrieval tools:**
+1. **Start with focused bridge retrieval tools:**
    - For general web facts, docs, and news, call `web_search` with a concise, high-signal query (`max_results: 5`). The bridge automatically falls back if DuckDuckGo throttles.
    - For community discussions, hardware/software feedback, or subreddit news, call `reddit_search` or `reddit_browse` directly instead of `site:reddit.com` scraping.
 2. **Verify primary sources with `web_fetch` or `reddit_fetch_post`:**

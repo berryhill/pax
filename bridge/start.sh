@@ -21,6 +21,7 @@ else
   DEFAULT_DATA_DIR="$PAX_DATA_DIR"
 fi
 if [ "$IS_TERMUX" -eq 1 ]; then
+  echo "[DEPRECATION WARNING] Termux-on-Android bridge hosting is deprecated and no longer actively maintained. Migrate to a per-workstation / server pax-fleet-bridge + Ed25519 QR onboarding (see README.md)." >&2
   DEFAULT_HOST="127.0.0.1"
   if ! command -v agy >/dev/null 2>&1; then
     DEFAULT_ENABLE_AGY="0"
@@ -67,7 +68,7 @@ PORT="${PORT:-8765}"
 
 echo "Starting Pax Fleet MCP SSE Bridge on ${HOST}:${PORT}"
 if [ "$IS_TERMUX" -eq 1 ]; then
-  echo "Local Termux URL for Pixel app: http://127.0.0.1:${PORT}"
+  echo "Legacy Termux loopback URL (deprecated): http://127.0.0.1:${PORT}"
 else
   TS_IP="$(tailscale ip -4 2>/dev/null | head -1 || true)"
   if [ -n "$TS_IP" ]; then

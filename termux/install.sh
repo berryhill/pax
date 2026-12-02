@@ -1,13 +1,21 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Idempotent Termux-on-Android bootstrap & runit daemon installer for Pax.
+# [DEPRECATED] Legacy Termux-on-Android bootstrap & runit daemon installer for Pax.
+# Termux-on-Android bridge hosting is deprecated; use per-workstation/server
+# pax-fleet-bridge + Ed25519 QR onboarding instead (see README.md).
 # Usage:
 #   bash termux/install.sh
 # Env overrides:
 #   PAX_DIR=~/pax          (legacy fallback: VOICERR_DIR)
 #   PAX_REPO_URL=...       (legacy fallback: VOICERR_REPO_URL)
 #   PAX_SKIP_CLIPBOARD=1   (legacy fallback: VOICERR_SKIP_CLIPBOARD)
+
+cat >&2 <<'EOF'
+[DEPRECATION WARNING] Termux-on-Android bridge hosting is DEPRECATED and no longer actively maintained.
+  Migrate to per-workstation / server pax-fleet-bridge + Ed25519 QR onboarding (see README.md).
+  Legacy Termux bootstrap scripts may drift behind current dependencies (e.g. python-cryptography).
+EOF
 
 PAX_DIR_EXPLICIT=0
 if [ -n "${PAX_DIR:-}" ] || [ -n "${VOICERR_DIR:-}" ]; then
@@ -203,4 +211,4 @@ echo ""
 echo "==> Done! Next steps:"
 echo "  1. If this is your first time installing termux-services, restart Termux once so runsvdir starts."
 echo "  2. Run: bash $PAX_DIR/termux/doctor.sh"
-echo "  3. In Pax on Android, tap 'Local Termux (On-Device)' (http://127.0.0.1:8765) and paste your Bearer token."
+echo "  3. In Pax on Android, use Manual Setup (Advanced) to enter http://127.0.0.1:8765 and your Bearer token, or migrate to QR onboarding with a workstation bridge."

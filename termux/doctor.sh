@@ -1,7 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Health & readiness checker for Pax Termux-on-Android bridge.
+# [DEPRECATED] Legacy health & readiness checker for Pax Termux-on-Android bridge.
+# Termux-on-Android bridge hosting is deprecated; use per-workstation/server
+# pax-fleet-bridge + Ed25519 QR onboarding instead (see README.md).
+cat >&2 <<'EOF'
+[DEPRECATION WARNING] Termux-on-Android bridge hosting is DEPRECATED and no longer actively maintained.
+  Migrate to per-workstation / server pax-fleet-bridge + Ed25519 QR onboarding (see README.md).
+EOF
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PAX_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 BRIDGE_DIR="$PAX_DIR/bridge"

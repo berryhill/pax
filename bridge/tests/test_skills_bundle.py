@@ -13,10 +13,13 @@ EXPECTED_BUNDLED_SKILLS = {
     "grounded-citations",
     "web-search-ddg",
     "reddit-browse",
-    "termux-host",
     "fleet-triage",
     "spotify-control",
     "browser-control",
+}
+DEPRECATED_REMOVED_SKILLS = {
+    "termux-host",
+    "device-ops-termux",
 }
 
 
@@ -31,12 +34,14 @@ def test_manifest_and_bundled_skills_parse_and_load():
 
     manifest_names = {entry["name"] for entry in entries}
     assert EXPECTED_BUNDLED_SKILLS.issubset(manifest_names)
+    assert manifest_names.isdisjoint(DEPRECATED_REMOVED_SKILLS)
 
     for entry in entries:
         skill_path = SKILLS_ROOT / entry["path"]
         assert skill_path.is_file(), f"Missing skill file: {skill_path}"
-        assert "termux" in entry.get("platforms", [])
         assert "linux" in entry.get("platforms", [])
+        assert "macos" in entry.get("platforms", [])
+        assert "termux" not in entry.get("platforms", [])
 
         raw = skill_path.read_text(encoding="utf-8")
         assert raw.startswith("---\n"), f"{skill_path} must start with YAML frontmatter"
@@ -353,12 +358,12 @@ def test_phone_harness_core_skills_schema_and_dependency_health():
         "local-web-design-viewer",
         "transcript-memory-analyst",
         "fleet-coordinator",
-        "device-ops-termux",
         "profile-architect",
     }
     registry = SkillRegistry([("voice", SKILLS_ROOT)])
     all_meta = {s["name"]: s for s in registry.list_skills_metadata()}
     assert core_skills.issubset(all_meta.keys())
+    assert set(all_meta.keys()).isdisjoint(DEPRECATED_REMOVED_SKILLS)
 
     for name in core_skills:
         meta = all_meta[name]

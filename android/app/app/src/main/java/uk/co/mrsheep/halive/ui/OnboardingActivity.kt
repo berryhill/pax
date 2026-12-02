@@ -34,14 +34,12 @@ class OnboardingActivity : AppCompatActivity() {
     private lateinit var geminiApiKeyInput: TextInputEditText
     private lateinit var finishOnboardingButton: MaterialButton
 
-    // Collapsible manual / Local Termux views
+    // Collapsible manual bridge URL setup views
     private lateinit var toggleManualSetupButton: MaterialButton
     private lateinit var manualSetupContainer: LinearLayout
     private lateinit var fleetUrlLayout: TextInputLayout
     private lateinit var fleetUrlInput: TextInputEditText
     private lateinit var fleetTokenInput: TextInputEditText
-    private lateinit var termuxPresetButton: Button
-    private lateinit var remotePresetButton: Button
     private lateinit var progressBar: ProgressBar
     private lateinit var statusText: TextView
     private lateinit var connectButton: Button
@@ -119,8 +117,6 @@ class OnboardingActivity : AppCompatActivity() {
         fleetUrlLayout = findViewById(R.id.fleetUrlLayout)
         fleetUrlInput = findViewById(R.id.fleetUrlInput)
         fleetTokenInput = findViewById(R.id.fleetTokenInput)
-        termuxPresetButton = findViewById(R.id.termuxPresetButton)
-        remotePresetButton = findViewById(R.id.remotePresetButton)
         progressBar = findViewById(R.id.progressBar)
         statusText = findViewById(R.id.statusText)
         connectButton = findViewById(R.id.connectButton)
@@ -160,29 +156,10 @@ class OnboardingActivity : AppCompatActivity() {
             val showing = manualSetupContainer.visibility == View.VISIBLE
             manualSetupContainer.visibility = if (showing) View.GONE else View.VISIBLE
             toggleManualSetupButton.text = if (showing) {
-                "Manual / Local Termux Setup (Advanced) ▾"
+                "Manual Bridge Setup (Advanced) ▾"
             } else {
-                "Manual / Local Termux Setup (Advanced) ▴"
+                "Manual Bridge Setup (Advanced) ▴"
             }
-        }
-
-        termuxPresetButton.setOnClickListener {
-            val saved = FleetConfig.getPairedBridge(this, FleetConfig.LOCAL_TERMUX_BRIDGE_ID)
-            fleetUrlInput.setText(saved?.url?.ifBlank { FleetConfig.LOCAL_TERMUX_URL } ?: FleetConfig.LOCAL_TERMUX_URL)
-            fleetTokenInput.setText(saved?.bearerToken.orEmpty())
-            fleetUrlLayout.error = null
-            statusText.visibility = View.VISIBLE
-            statusText.text = "Selected Local Termux preset (${FleetConfig.LOCAL_TERMUX_URL}). Paste your Bearer token from bridge/.env."
-        }
-
-        remotePresetButton.setOnClickListener {
-            val saved = FleetConfig.getPairedBridges(this).firstOrNull { !FleetConfig.isLoopbackUrl(it.url) }
-            fleetUrlInput.setText(saved?.url.orEmpty())
-            fleetTokenInput.setText(saved?.bearerToken.orEmpty())
-            fleetUrlLayout.error = null
-            fleetUrlInput.requestFocus()
-            statusText.visibility = View.VISIBLE
-            statusText.text = "Enter your remote Tailscale or LAN Fleet MCP URL and Bearer token."
         }
 
         connectButton.setOnClickListener {
@@ -196,12 +173,7 @@ class OnboardingActivity : AppCompatActivity() {
 
     private fun prefillExistingValues() {
         GeminiConfig.getLocalApiKey(this)?.let { geminiApiKeyInput.setText(it) }
-        val existingUrl = FleetConfig.getBaseUrl(this)
-        if (existingUrl != null) {
-            fleetUrlInput.setText(existingUrl)
-        } else {
-            fleetUrlInput.setText(FleetConfig.LOCAL_TERMUX_URL)
-        }
+        FleetConfig.getBaseUrl(this)?.let { fleetUrlInput.setText(it) }
         FleetConfig.getBearerToken(this)?.let { fleetTokenInput.setText(it) }
     }
 
@@ -289,7 +261,7 @@ class OnboardingActivity : AppCompatActivity() {
                         statusText.visibility = View.VISIBLE
                         val currentUrl = fleetUrlInput.text?.toString()?.trim().orEmpty()
                         statusText.text = if (manualSetupContainer.visibility == View.VISIBLE && FleetConfig.isLoopbackUrl(currentUrl)) {
-                            "Termux bridge stopped (open Termux and run sv up pax-bridge)\n\nDetails: ${state.error}"
+                            "Local loopback bridge unreachable ($currentUrl). Start your bridge or pair a workstation bridge via QR.\n\nDetails: ${state.error}"
                         } else {
                             state.error
                         }
