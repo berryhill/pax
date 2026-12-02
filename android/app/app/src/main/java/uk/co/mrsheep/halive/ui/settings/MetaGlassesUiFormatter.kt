@@ -104,6 +104,23 @@ object MetaGlassesUiFormatter {
         }
     }
 
+    fun formatBridgeDeliveryStatus(
+        enabledBridgeNames: List<String>,
+        pendingOutboxCount: Int = 0
+    ): String {
+        val cleanNames = enabledBridgeNames.map { it.trim() }.filter { it.isNotEmpty() }
+        val base = if (cleanNames.isEmpty()) {
+            "Bridge delivery: Not configured — pair a bridge to upload captures over Ed25519 HTTP(S)"
+        } else {
+            "Bridge delivery: Ed25519 HTTP(S) ready via ${cleanNames.joinToString(", ")}"
+        }
+        return if (pendingOutboxCount > 0) {
+            "$base ($pendingOutboxCount pending in outbox)"
+        } else {
+            base
+        }
+    }
+
     fun isUnregisteredErrorMessage(message: String?): Boolean {
         val lower = message?.lowercase().orEmpty()
         return lower.contains("unregistered") ||

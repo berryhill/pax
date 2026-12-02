@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import ipaddress
+import json
+import logging
+import shutil
 import socket
+import subprocess
 import time
 from dataclasses import dataclass
 from typing import Any, Sequence
@@ -97,14 +102,82 @@ def resolve_bridge_name(cfg: BridgeConfig, override_name: str | None = None) -> 
     return cleaned[:64]
 
 
+def detect_tailscale_bridge_url(port: int, *, timeout_sec: float = 3.0) -> str | None:
+    """Auto-detect a reachable Tailscale IPv4 or MagicDNS URL when tailscale is active."""
+    tailscale_bin = shutil.which("tailscale")
+    if not tailscale_bin:
+        return None
+
+    try:
+        proc = subprocess.run(
+            [tailscale_bin, "status", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            payload = json.loads(proc.stdout)
+            if isinstance(payload, dict):
+                backend_state = str(payload.get("BackendState") or "").strip()
+                if backend_state and backend_state != "Running":
+                    return None
+                self_node = payload.get("Self")
+                if isinstance(self_node, dict):
+                    raw_ips = self_node.get("TailscaleIPs") or []
+                    if isinstance(raw_ips, list):
+                        for candidate in raw_ips:
+                            try:
+                                ipv4 = ipaddress.IPv4Address(str(candidate).strip())
+                                return f"http://{ipv4}:{port}"
+                            except ValueError:
+                                continue
+                    dns_name = str(self_node.get("DNSName") or "").strip().rstrip(".")
+                    if dns_name:
+                        return f"http://{dns_name}:{port}"
+    except Exception:
+        pass
+
+    try:
+        proc_ip = subprocess.run(
+            [tailscale_bin, "ip", "-4"],
+            capture_output=True,
+            text=True,
+            timeout=timeout_sec,
+            check=False,
+        )
+        if proc_ip.returncode == 0 and proc_ip.stdout.strip():
+            first_line = proc_ip.stdout.strip().splitlines()[0].strip()
+            ipv4 = ipaddress.IPv4Address(first_line)
+            return f"http://{ipv4}:{port}"
+    except Exception:
+        pass
+
+    return None
+
+
 def resolve_bridge_url(cfg: BridgeConfig, override_url: str | None = None) -> str:
-    """Resolve and validate the bridge base URL for QR pairing payloads."""
+    """Resolve and validate the bridge base URL for QR pairing payloads.
+
+    Preference order:
+    1. Explicit ``override_url`` (e.g. ``--url``)
+    2. ``cfg.public_url`` (``FLEET_PUBLIC_URL``)
+    3. Explicit non-wildcard ``cfg.host`` (e.g. ``127.0.0.1`` or LAN IP)
+    4. Auto-detected Tailscale IPv4 / MagicDNS URL when ``cfg.host`` is wildcard (``0.0.0.0`` / ``::``)
+    5. ``socket.gethostname()`` fallback
+    """
     raw = (override_url or cfg.public_url or "").strip()
     if not raw:
         host = cfg.host.strip()
         if host in ("", "0.0.0.0", "::"):
-            host = socket.gethostname() or "127.0.0.1"
-        raw = f"http://{host}:{cfg.port}"
+            detected_ts = detect_tailscale_bridge_url(cfg.port)
+            if detected_ts:
+                raw = detected_ts
+            else:
+                host = socket.gethostname() or "127.0.0.1"
+                raw = f"http://{host}:{cfg.port}"
+        else:
+            raw = f"http://{host}:{cfg.port}"
 
     url = raw.rstrip("/")
     parsed = urlparse(url)

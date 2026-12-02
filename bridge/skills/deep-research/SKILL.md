@@ -26,4 +26,4 @@ Use this procedure whenever the user asks a factual, technical, documentation, o
    - Attribute sources naturally by publication or documentation name (never read raw URLs aloud).
    - If a detail could not be confirmed or a fetch failed, state that plainly.
 5. **Escalate only when genuinely required:**
-   - Dispatch to `remote_hermes` or `hermes` only when the task requires interactive browser rendering, PDF parsing, authenticated APIs, or deep multi-file codebase/fleet investigation.
+   - Dispatch to `hermes` (or `agy` on the appropriate paired bridge) only when the task requires interactive browser rendering, PDF parsing, authenticated APIs, or deep multi-file codebase/fleet investigation.

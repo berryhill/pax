@@ -119,8 +119,8 @@ sealed class GlassesCaptureOutcome {
  * - Enforces an in-flight mutex + configurable cooldown window (default 4s) so duplicate
  *   ASR finals or repeated tool invocations never take a second photo.
  * - Immediately acknowledges on the Pixel via [GlassesCaptureFeedback].
- * - Completes local capture, JPEG compression, and UTF-8 caption pairing even when the
- *   fleet bridge or SSH inbox is completely offline.
+ * - Completes local capture, JPEG compression, and UTF-8 caption pairing even when
+ *   paired fleet bridges are completely offline.
  * - Enqueues asynchronous outbox delivery under the same `captureId`.
  * - Clearly distinguishes `"captured locally"` from `"delivered to fleet"`.
  */
@@ -227,7 +227,7 @@ class GlassesCaptureCoordinator(
                         nowMs = clockMs()
                     )
 
-                    // 5. Enqueue async SSH delivery (never fails or blocks local capture)
+                    // 5. Enqueue async bridge HTTP(S) delivery (never fails or blocks local capture)
                     runCatching { outboxScheduler.enqueueDelivery(captureId) }
 
                     val completedAt = clockMs()
@@ -279,7 +279,7 @@ class GlassesCaptureCoordinator(
     }
 
     /**
-     * Called by [GlassesOutboxProcessor] after atomic SSH delivery is confirmed on the fleet inbox.
+     * Called by [GlassesOutboxProcessor] after authenticated bridge HTTP(S) upload is confirmed.
      * Updates status from `"captured locally"` to `"delivered to fleet"`.
      */
     fun notifyDeliveryConfirmed(captureId: String) {

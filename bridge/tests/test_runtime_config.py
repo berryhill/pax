@@ -11,7 +11,7 @@ from fastapi.testclient import TestClient
 
 import fleet_bridge.server as server_mod
 from fleet_bridge.adapters import AgentAdapter, AgentInfo
-from fleet_bridge.config import BridgeConfig, RemoteAgentSpec
+from fleet_bridge.config import BridgeConfig, LocalAgentSpec
 from fleet_bridge.jobs import JobManager
 from fleet_bridge.runtime_config import (
     CONFIG_SCHEMA,
@@ -35,15 +35,13 @@ def _make_config(tmp_path: Path, **overrides: Any) -> BridgeConfig:
         "hermes_run_budget_sec": 240,
         "agy_effort": "low",
         "agy_skip_permissions": False,
-        "remote_agy_skip_permissions": False,
-        "remote_ssh_host": "workstation",
         "enable_doer": True,
         "enable_agy": True,
-        "remote_agents": (
-            RemoteAgentSpec(
+        "local_agents": (
+            LocalAgentSpec(
                 name="alice-ops",
+                kind="hermes",
                 profile="alice-ops",
-                ssh_host="workstation",
                 aliases=("alice",),
                 description="Ops specialist",
                 timeout_sec=300,
@@ -133,11 +131,11 @@ class TestRuntimeConfigStoreValidation:
         with pytest.raises(ConfigValidationError):
             store.apply_updates({"agy_effort": "extreme"})
 
-        # Shell metacharacters rejected in remote_ssh_host
+        # Deprecated SSH relay keys are rejected
         with pytest.raises(ConfigValidationError):
-            store.apply_updates({"remote_ssh_host": "host; rm -rf /"}, confirmed=True)
+            store.apply_updates({"remote_ssh_host": "workstation"}, confirmed=True)
         with pytest.raises(ConfigValidationError):
-            store.apply_updates({"remote_ssh_host": "-oProxyCommand=evil"}, confirmed=True)
+            store.apply_updates({"remote_agy_skip_permissions": True}, confirmed=True)
 
         # Control chars rejected in voice_preview_text
         with pytest.raises(ConfigValidationError):
@@ -190,6 +188,42 @@ class TestRuntimeConfigStoreValidation:
         assert reloaded2.effective_config.bearer_token == "super-secret-bearer-token"
         assert reloaded2.effective_config.agy_timeout_sec == 240
         assert reloaded2.effective_config.agy_effort == "high"
+
+    def test_legacy_ssh_runtime_config_file_loads_cleanly_without_crash(
+        self,
+        tmp_path: Path,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        import logging
+
+        data_dir = tmp_path / "data"
+        data_dir.mkdir(parents=True, exist_ok=True)
+        (data_dir / "runtime_config.json").write_text(
+            json.dumps(
+                {
+                    "version": 1,
+                    "overrides": {
+                        "agy_timeout_sec": 900,
+                        "remote_ssh_host": "legacy-box",
+                        "remote_agy_skip_permissions": True,
+                    },
+                    "remote_agent_overrides": {"alice-ops": {"ssh_host": "legacy-box"}},
+                    "added_remote_agents": {
+                        "stale-ssh": {"name": "stale-ssh", "ssh_host": "legacy-box"}
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        cfg = _make_config(tmp_path)
+        with caplog.at_level(logging.WARNING):
+            store = RuntimeConfigStore(cfg, data_dir)
+
+        assert store.effective_config.agy_timeout_sec == 900
+        assert "remote_ssh_host" not in store.get_overrides()
+        assert "remote_agy_skip_permissions" not in store.get_overrides()
+        assert all(a["name"] != "stale-ssh" for a in store.list_local_agents())
+        assert any("deprecated" in rec.message.lower() for rec in caplog.records)
 
 
 class TestRestAndHotApplyIntegration:
@@ -428,7 +462,7 @@ class TestMcpConfigToolsAndFleetAgents:
             assert update_props["enable_agy"]["type"] == "boolean"
             assert "confirmed=true" in update_props["agy_skip_permissions"]["description"]
 
-            # Verify manage_fleet_agents.updates also declares explicit properties
+            # Verify manage_fleet_agents.updates declares explicit local properties (no ssh_host)
             agent_update_props = tools_by_name["manage_fleet_agents"]["inputSchema"]["properties"][
                 "updates"
             ]["properties"]
@@ -437,10 +471,11 @@ class TestMcpConfigToolsAndFleetAgents:
                 "description",
                 "aliases",
                 "requires_approval",
-                "ssh_host",
+                "kind",
                 "profile",
                 "enabled",
             }.issubset(agent_update_props.keys())
+            assert "ssh_host" not in agent_update_props
             assert agent_update_props["aliases"]["type"] == "array"
             assert agent_update_props["aliases"]["items"] == {"type": "string"}
 
@@ -513,8 +548,9 @@ class TestMcpConfigToolsAndFleetAgents:
             # 4. manage_fleet_agents: list, update timeout (Tier 1), disable/enable, add/remove (Tier 2)
             listed, is_err = await call_tool("manage_fleet_agents", {"action": "list"})
             assert not is_err
-            assert len(listed["remote_agents"]) == 1
-            assert listed["remote_agents"][0]["name"] == "alice-ops"
+            assert len(listed["local_agents"]) == 1
+            assert listed["local_agents"][0]["name"] == "alice-ops"
+            assert "ssh_host" not in listed["local_agents"][0]
 
             upd_agent, is_err = await call_tool(
                 "manage_fleet_agents",
@@ -529,13 +565,13 @@ class TestMcpConfigToolsAndFleetAgents:
             assert jobs._adapters["alice-ops"]._timeout_sec == 900
             assert jobs._adapters["alice-ops"].info.requires_approval is True
 
-            # Changing ssh_host requires confirmation
-            ssh_unconf, is_err = await call_tool(
+            # Deprecated ssh_host update is cleanly rejected
+            ssh_err, is_err = await call_tool(
                 "manage_fleet_agents",
                 {"action": "update", "name": "alice-ops", "updates": {"ssh_host": "box2"}},
             )
-            assert not is_err
-            assert ssh_unconf["confirmation_required"] is True
+            assert is_err
+            assert "ssh_host" in ssh_err["error"]
 
             # Disable removes agent from live registry; enable restores it
             dis, is_err = await call_tool("manage_fleet_agents", {"action": "disable", "name": "alice-ops"})
@@ -546,25 +582,37 @@ class TestMcpConfigToolsAndFleetAgents:
             assert not is_err and ena["applied"] is True
             assert "alice-ops" in jobs._adapters
 
-            # Adding new remote agent requires confirmation & rejects remote_bin
+            # Adding new local agent rejects binary path overrides and ssh_host, and requires confirmation
             bad_add, is_err = await call_tool(
                 "manage_fleet_agents",
                 {
                     "action": "add",
                     "name": "bob-ops",
-                    "updates": {"ssh_host": "workstation", "remote_bin": "/tmp/evil"},
+                    "updates": {"hermes_bin": "/tmp/evil"},
                     "confirmed": True,
                 },
             )
             assert is_err
-            assert "remote_bin" in bad_add["error"]
+            assert "hermes_bin" in bad_add["error"]
+
+            ssh_add, is_err = await call_tool(
+                "manage_fleet_agents",
+                {
+                    "action": "add",
+                    "name": "bob-ops",
+                    "updates": {"ssh_host": "workstation"},
+                    "confirmed": True,
+                },
+            )
+            assert is_err
+            assert "ssh_host" in ssh_add["error"]
 
             unconf_add, is_err = await call_tool(
                 "manage_fleet_agents",
                 {
                     "action": "add",
                     "name": "bob-ops",
-                    "updates": {"ssh_host": "workstation", "description": "Bob agent"},
+                    "updates": {"description": "Bob local agent"},
                 },
             )
             assert not is_err
@@ -576,12 +624,13 @@ class TestMcpConfigToolsAndFleetAgents:
                 {
                     "action": "add",
                     "name": "bob-ops",
-                    "updates": {"ssh_host": "workstation", "description": "Bob agent"},
+                    "updates": {"description": "Bob local agent"},
                     "confirmed": True,
                 },
             )
             assert not is_err and conf_add["applied"] is True
             assert "bob-ops" in jobs._adapters
+            assert jobs._adapters["bob-ops"].info.kind == "hermes"
 
             # Remove requires confirmation
             unconf_rm, is_err = await call_tool(
@@ -636,3 +685,6 @@ class TestMcpConfigToolsAndFleetAgents:
         assert "gemini_api_key" in text
         assert "agy_bin" in text
         assert "unprompted" in text.lower()
+        assert "remote_ssh_host" not in text
+        assert "remote_hermes" not in text
+        assert "agy_workstation" not in text

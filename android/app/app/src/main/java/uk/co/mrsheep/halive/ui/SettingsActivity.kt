@@ -28,6 +28,7 @@ import androidx.lifecycle.lifecycleScope
 import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.core.CrashLogger
 import uk.co.mrsheep.halive.core.ExecutionMode
+import uk.co.mrsheep.halive.core.FleetConfig
 import uk.co.mrsheep.halive.core.GeminiConfig
 import uk.co.mrsheep.halive.core.OptimizationLevel
 import uk.co.mrsheep.halive.core.WakeWordConfig
@@ -180,6 +181,7 @@ class SettingsActivity : AppCompatActivity() {
     // Meta Glasses section
     private lateinit var metaGlassesStatusText: TextView
     private lateinit var metaGlassesDevicesText: TextView
+    private lateinit var metaGlassesDeliveryStatusText: TextView
     private lateinit var metaGlassesRegisterButton: Button
     private lateinit var metaGlassesCameraPermButton: Button
     private var metaGlassesRegState: RegistrationState = RegistrationState.UNAVAILABLE
@@ -352,6 +354,7 @@ class SettingsActivity : AppCompatActivity() {
         // Meta Glasses section
         metaGlassesStatusText = findViewById(R.id.metaGlassesStatusText)
         metaGlassesDevicesText = findViewById(R.id.metaGlassesDevicesText)
+        metaGlassesDeliveryStatusText = findViewById(R.id.metaGlassesDeliveryStatusText)
         metaGlassesRegisterButton = findViewById(R.id.metaGlassesRegisterButton)
         metaGlassesCameraPermButton = findViewById(R.id.metaGlassesCameraPermButton)
         setupMetaGlassesSection()
@@ -1234,6 +1237,16 @@ class SettingsActivity : AppCompatActivity() {
     }
 
     private fun setupMetaGlassesSection() {
+        val enabledBridgeNames = FleetConfig.getEnabledBridges(this)
+            .map { it.name.ifBlank { it.bridgeId } }
+        val pendingCaptures = runCatching {
+            (application as HAGeminiApp).glassesCaptureStore.listPendingRecords().size
+        }.getOrDefault(0)
+        metaGlassesDeliveryStatusText.text = MetaGlassesUiFormatter.formatBridgeDeliveryStatus(
+            enabledBridgeNames = enabledBridgeNames,
+            pendingOutboxCount = pendingCaptures
+        )
+
         metaGlassesRegisterButton.setOnClickListener {
             val initialized = runCatching { MetaWearablesSdkCameraBridge.ensureInitialized(this) }.getOrDefault(false)
             if (!initialized) {

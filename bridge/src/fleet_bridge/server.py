@@ -1,10 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+import datetime
+import hashlib
 import hmac
 import json
 import logging
 import os
+import re
 import time
 import uuid
 from contextlib import asynccontextmanager
@@ -18,7 +21,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from . import REPO_ROOT, get_bridge_version
 from .adapters import (
     build_default_registry,
-    discover_remote_hermes_profiles,
+    discover_local_hermes_profiles,
     list_local_agy_conversations,
 )
 from .auth import BridgeAuthVerifier, is_loopback_host
@@ -81,8 +84,8 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "dispatch_task",
         "description": (
-            "Asynchronously start or resume a tracked background session on the exact agent requested "
-            "by the user (e.g. 'agy', 'agy_workstation', 'hermes', 'remote_hermes', 'hermes_worker', 'hermes_doer'). "
+            "Asynchronously start or resume a tracked background session on the exact local agent requested "
+            "by the user (e.g. 'agy', 'hermes', 'hermes_worker', 'hermes_doer', or a local specialist profile). "
             "Ground the prompt strictly in the CURRENT active topic (never copy stale prior-call tasks unless explicitly asked), "
             "and if the user hasn't stated what to ask yet, clarify briefly instead of guessing. "
             "Returns a short handle (e.g. 'S4') plus all currently active sessions; an automatic fleet "
@@ -151,7 +154,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "agent": {
                     "type": "string",
-                    "description": "Optional agent filter (e.g. 'agy', 'hermes', 'remote_hermes').",
+                    "description": "Optional agent filter (e.g. 'agy', 'hermes', or a local specialist profile).",
                 },
                 "workdir": {
                     "type": "string",
@@ -333,7 +336,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
         "name": "get_bridge_config",
         "description": (
             "Inspect the bridge's current effective operational configuration (timeouts, effort, "
-            "room TTLs, feature flags, remote agents), active runtime overrides vs startup defaults, "
+            "room TTLs, feature flags, local fleet agents), active runtime overrides vs startup defaults, "
             "and allowed bounds. Protected Tier-0 secrets and bootstrap paths are never exposed."
         ),
         "inputSchema": {
@@ -354,8 +357,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "hermes_run_budget_sec, agy_effort, heartbeat_interval_sec, max_job_history, "
             "room_disconnect_grace_sec, room_idle_ttl_sec, memory_chars, enable_agy, enable_doer) "
             "without restarting the bridge. Changes persist atomically across restarts. "
-            "Privileged Tier-2 settings (agy_skip_permissions, remote_agy_skip_permissions, "
-            "remote_ssh_host) require confirmed=true after explicit user confirmation."
+            "Privileged Tier-2 settings (agy_skip_permissions) require confirmed=true after explicit user confirmation."
         ),
         "inputSchema": {
             "type": "object",
@@ -393,9 +395,9 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
     {
         "name": "manage_fleet_agents",
         "description": (
-            "List, update, enable, disable, add, or remove remote SSH fleet agent profiles. "
+            "List, update, enable, disable, add, or remove local fleet agent profiles on this bridge. "
             "Operational updates (timeout_sec, description, aliases, requires_approval, enable/disable) "
-            "hot-apply immediately. Adding/removing agents or changing ssh_host requires confirmed=true."
+            "hot-apply immediately. Adding or removing agents requires confirmed=true."
         ),
         "inputSchema": {
             "type": "object",
@@ -403,15 +405,15 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 "action": {
                     "type": "string",
                     "enum": ["list", "update", "enable", "disable", "add", "remove"],
-                    "description": "Action to perform on remote fleet agent profiles.",
+                    "description": "Action to perform on local fleet agent profiles.",
                 },
                 "name": {
                     "type": "string",
-                    "description": "Target remote agent name (required for all actions except 'list').",
+                    "description": "Target local agent name (required for all actions except 'list').",
                 },
                 "updates": {
                     "type": "object",
-                    "description": "Fields for 'update' or 'add' (timeout_sec, description, aliases, requires_approval, ssh_host, profile, enabled).",
+                    "description": "Fields for 'update' or 'add' (timeout_sec, description, aliases, requires_approval, kind, profile, enabled).",
                     "properties": {
                         "timeout_sec": {
                             "type": "integer",
@@ -432,21 +434,22 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                             "type": "boolean",
                             "description": "Whether dispatching to this agent requires explicit user approval.",
                         },
-                        "ssh_host": {
+                        "kind": {
                             "type": "string",
-                            "description": "SSH host alias (Tier 2: requires confirmed=true when adding or changing).",
+                            "enum": ["hermes", "agy"],
+                            "description": "Local agent adapter type ('hermes' or 'agy', for 'add').",
                         },
                         "profile": {
                             "type": "string",
-                            "description": "Optional remote Hermes profile name (for 'add').",
+                            "description": "Optional local Hermes profile name (for 'add').",
                         },
                         "enabled": {
                             "type": "boolean",
-                            "description": "Enable or disable the remote agent.",
+                            "description": "Enable or disable the local agent.",
                         },
                         "rotate_daily": {
                             "type": "boolean",
-                            "description": "Rotate remote session daily (for 'add').",
+                            "description": "Rotate local session daily (for 'add').",
                         },
                         "gateway_only": {
                             "type": "boolean",
@@ -456,7 +459,7 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
                 },
                 "confirmed": {
                     "type": "boolean",
-                    "description": "Must be true after explicit user confirmation for 'add', 'remove', or changing 'ssh_host'.",
+                    "description": "Must be true after explicit user confirmation for 'add' or 'remove'.",
                 },
             },
             "required": ["action"],
@@ -781,6 +784,20 @@ BROWSER_TOOLS: list[dict[str, Any]] = [
 ]
 
 
+_MAX_MEDIA_UPLOAD_BYTES = 25 * 1024 * 1024
+_SAFE_MEDIA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+_SAFE_MEDIA_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+_SHA256_HEX_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+_CONTENT_TYPE_EXT: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/heic": ".heic",
+    "image/heif": ".heif",
+}
+
+
 def _load_fleet_instructions() -> str:
     if FLEET_CONTEXT_PATH.is_file():
         try:
@@ -788,9 +805,59 @@ def _load_fleet_instructions() -> str:
         except Exception as exc:
             logger.warning("Failed to read %s: %s", FLEET_CONTEXT_PATH, exc)
     return (
-        "Default agent is 'hermes'. Confirm dispatches briefly without speaking job IDs aloud, "
+        "This bridge exposes only its own local agents (default 'hermes'). "
+        "Confirm dispatches briefly without speaking job IDs aloud, "
         "and wait for [Fleet update] push-back notifications."
     )
+
+
+def _build_bridge_scope_header(
+    *,
+    bridge_id: str,
+    bridge_name: str,
+    agents: list[dict[str, Any]],
+) -> str:
+    label = bridge_name.strip() or "pax-fleet-bridge"
+    id_part = f" ({bridge_id})" if bridge_id else ""
+    available_agents = [
+        a["name"]
+        for a in agents
+        if a.get("available") and not a.get("gateway_only")
+    ]
+    roster = ", ".join(available_agents) if available_agents else "none"
+    return (
+        f"Bridge: {label}{id_part} — local agents: [{roster}]\n"
+        "Scope: This bridge executes only its own locally registered agents directly on this host "
+        "(no SSH relays). Dispatch to agents on other machines directly through their paired bridges."
+    )
+
+
+def _validate_media_filename(raw: str) -> str:
+    cleaned = raw.strip()
+    if (
+        not cleaned
+        or ".." in cleaned
+        or "/" in cleaned
+        or "\\" in cleaned
+        or "\x00" in cleaned
+        or not _SAFE_MEDIA_FILENAME_RE.match(cleaned)
+        or Path(cleaned).name != cleaned
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid filename {raw!r}: must be a simple filename without path traversal.",
+        )
+    return cleaned
+
+
+def _validate_media_id(raw: str) -> str:
+    cleaned = raw.strip()
+    if not cleaned or ".." in cleaned or not _SAFE_MEDIA_ID_RE.match(cleaned):
+        raise HTTPException(
+            status_code=400,
+            detail=f"Invalid capture id {raw!r}.",
+        )
+    return cleaned
 
 
 def _audit_event(event_type: str, data: dict[str, Any]) -> None:
@@ -821,6 +888,9 @@ def _audit_event(event_type: str, data: dict[str, Any]) -> None:
             "blocking_reasons",
             "extensions_reloaded",
             "force",
+            "media_id",
+            "filename",
+            "size_bytes",
         ):
             if k in data and data[k] is not None:
                 safe_fields[k] = data[k]
@@ -996,9 +1066,10 @@ def create_app(
         browser_hub=browser_hub,
         termux_mode=base_cfg.termux_mode,
     )
-    discovered_remote_agents = (
-        discover_remote_hermes_profiles(cfg.remote_ssh_host, cfg.remote_hermes_bin)
-        if cfg.remote_discover_profiles and cfg.remote_ssh_host
+    captures_dir = base_cfg.captures_dir or (data_dir / "captures")
+    discovered_local_agents = (
+        discover_local_hermes_profiles(cfg.hermes_bin)
+        if cfg.discover_local_profiles
         else ()
     )
 
@@ -1008,7 +1079,7 @@ def create_app(
         registry = build_default_registry(
             current_cfg(),
             skill_loader=skills.load,
-            discovered_remote_agents=discovered_remote_agents,
+            discovered_local_agents=discovered_local_agents,
         )
         result: list[dict[str, Any]] = []
         for adapter in registry.values():
@@ -1133,7 +1204,7 @@ def create_app(
                 build_default_registry(
                     scoped,
                     skill_loader=skills.load,
-                    discovered_remote_agents=discovered_remote_agents,
+                    discovered_local_agents=discovered_local_agents,
                 ),
                 notify,
                 eff.max_job_history,
@@ -1170,7 +1241,7 @@ def create_app(
                 build_default_registry(
                     scoped,
                     skill_loader=skills.load,
-                    discovered_remote_agents=discovered_remote_agents,
+                    discovered_local_agents=discovered_local_agents,
                 )
             )
             pool_jobs.set_max_history(eff.max_job_history)
@@ -1250,9 +1321,144 @@ def create_app(
     app.state.browser_hub = browser_hub
     app.state.memory = memory
     app.state.voice_previews = voice_previews
+    app.state.captures_dir = captures_dir
     app.state.updater = bridge_updater
     app.state.get_manager = manager
     app.state.get_room_manager = room_manager
+
+    @app.post("/api/v1/media/upload")
+    @app.post("/api/v1/glasses/captures")
+    async def api_upload_media(
+        request: Request,
+        filename: str | None = Query(default=None),
+        id: str | None = Query(default=None),
+        capture_id: str | None = Query(default=None),
+        sha256: str | None = Query(default=None),
+        caption: str | None = Query(default=None),
+    ) -> JSONResponse:
+        device = await verify_bridge_auth(request, current_cfg())
+        raw_body = await request.body()
+        if not raw_body:
+            raise HTTPException(status_code=400, detail="Media upload body must not be empty.")
+        if len(raw_body) > _MAX_MEDIA_UPLOAD_BYTES:
+            raise HTTPException(
+                status_code=413,
+                detail=f"Media upload exceeds maximum size of {_MAX_MEDIA_UPLOAD_BYTES} bytes.",
+            )
+
+        raw_id = (
+            id
+            or capture_id
+            or request.headers.get("x-pax-capture-id")
+            or f"cap_{uuid.uuid4().hex[:12]}"
+        )
+        media_id = _validate_media_id(raw_id)
+
+        raw_filename = filename or request.headers.get("x-pax-filename")
+        if raw_filename:
+            safe_filename = _validate_media_filename(raw_filename)
+        else:
+            content_type = (request.headers.get("content-type") or "").split(";", 1)[0].strip().lower()
+            ext = _CONTENT_TYPE_EXT.get(content_type, ".jpg")
+            safe_filename = _validate_media_filename(f"{media_id}{ext}")
+
+        actual_sha256 = hashlib.sha256(raw_body).hexdigest()
+        raw_expected_sha = (sha256 or request.headers.get("x-pax-sha256") or "").strip()
+        if raw_expected_sha:
+            if not _SHA256_HEX_RE.match(raw_expected_sha):
+                raise HTTPException(
+                    status_code=400,
+                    detail="Expected sha256 must be a 64-character hexadecimal string.",
+                )
+            if not hmac.compare_digest(actual_sha256, raw_expected_sha.lower()):
+                raise HTTPException(
+                    status_code=400,
+                    detail="SHA-256 checksum mismatch between uploaded bytes and expected digest.",
+                )
+
+        raw_caption = caption if caption is not None else request.headers.get("x-pax-caption")
+        cleaned_caption = raw_caption.strip() if isinstance(raw_caption, str) and raw_caption.strip() else None
+
+        captures_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        os.chmod(captures_dir, 0o700)
+        resolved_root = captures_dir.resolve()
+        target_path = (captures_dir / safe_filename).resolve()
+        if target_path.parent != resolved_root:
+            raise HTTPException(status_code=400, detail="Invalid filename path.")
+
+        caption_filename: str | None = None
+        caption_target: Path | None = None
+        if cleaned_caption is not None:
+            stem = Path(safe_filename).stem
+            caption_filename = _validate_media_filename(f"{stem}.txt")
+            caption_target = (captures_dir / caption_filename).resolve()
+            if caption_target.parent != resolved_root or caption_target == target_path:
+                raise HTTPException(status_code=400, detail="Invalid caption filename path.")
+
+        tmp_img = captures_dir / f".{safe_filename}.{uuid.uuid4().hex}.tmp"
+        tmp_cap = (
+            captures_dir / f".{caption_filename}.{uuid.uuid4().hex}.tmp"
+            if caption_filename
+            else None
+        )
+        replaced_img = False
+        try:
+            fd_img = os.open(tmp_img, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd_img, "wb") as fh:
+                fh.write(raw_body)
+                fh.flush()
+                os.fsync(fh.fileno())
+
+            if tmp_cap is not None and cleaned_caption is not None:
+                fd_cap = os.open(tmp_cap, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(fd_cap, "wb") as fh:
+                    fh.write(cleaned_caption.encode("utf-8"))
+                    fh.flush()
+                    os.fsync(fh.fileno())
+
+            os.replace(tmp_img, target_path)
+            os.chmod(target_path, 0o600)
+            replaced_img = True
+
+            if tmp_cap is not None and caption_target is not None:
+                os.replace(tmp_cap, caption_target)
+                os.chmod(caption_target, 0o600)
+        except Exception:
+            for leftover in (tmp_img, tmp_cap):
+                if leftover is not None:
+                    try:
+                        leftover.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if replaced_img and caption_target is not None and not caption_target.exists():
+                try:
+                    target_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        stored_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        _audit_event(
+            "media_upload",
+            {
+                "caller": _format_caller_identity(device, transport="rest"),
+                "media_id": media_id,
+                "filename": safe_filename,
+                "size_bytes": len(raw_body),
+            },
+        )
+        resp_body: dict[str, Any] = {
+            "id": media_id,
+            "filename": safe_filename,
+            "sha256": actual_sha256,
+            "size_bytes": len(raw_body),
+            "stored_at": stored_at,
+            "bridge_id": identity.bridge_id,
+            "bridge_name": bridge_display_name,
+        }
+        if caption_filename is not None:
+            resp_body["caption_filename"] = caption_filename
+        return JSONResponse(resp_body, status_code=201)
 
     @app.get("/api/v1/voices")
     async def list_voices(request: Request) -> JSONResponse:
@@ -2127,7 +2333,14 @@ async def _handle_rpc_request(
     if warm_sessions is None:
         warm_sessions = {}
     if method == "initialize":
-        instructions = _load_fleet_instructions()
+        agents_list = jobs.list_agents()
+        base_instructions = _load_fleet_instructions()
+        scope_header = _build_bridge_scope_header(
+            bridge_id=bridge_id,
+            bridge_name=bridge_name,
+            agents=agents_list,
+        )
+        instructions = f"{scope_header}\n\n{base_instructions}" if base_instructions else scope_header
         if "open_url" not in instructions:
             instructions += (
                 "\n\n## Actionable Links & Cross-Agent URL Handoff\n"
@@ -2155,11 +2368,14 @@ async def _handle_rpc_request(
             if brief := memory.briefing(namespace, max_chars=1600, max_entry_chars=240):
                 instructions += "\n\n" + brief
         logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
-        server_info = dict(SERVER_INFO)
+        server_info: dict[str, Any] = dict(SERVER_INFO)
         if bridge_id:
             server_info["bridge_id"] = bridge_id
         if bridge_name:
             server_info["bridge_name"] = bridge_name
+        server_info["agents"] = [
+            a["name"] for a in agents_list if a.get("available") and not a.get("gateway_only")
+        ]
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
@@ -2568,7 +2784,7 @@ def _execute_config_tool(
             if updates is not None and not isinstance(updates, dict):
                 return {"error": "'updates' must be an object."}, True
             confirmed = bool(arguments.get("confirmed", False))
-            result = config_store.manage_remote_agent(
+            result = config_store.manage_local_agent(
                 action,
                 name=str(name) if name is not None else None,
                 updates=updates,

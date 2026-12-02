@@ -6,7 +6,6 @@ import json
 import logging
 import os
 import re
-import shlex
 import shutil
 import signal
 import subprocess
@@ -16,10 +15,10 @@ from dataclasses import dataclass
 
 from .config import (
     BridgeConfig,
-    RemoteAgentSpec,
-    SAFE_REMOTE_IDENTIFIER_RE,
-    merge_remote_agent_specs,
-    validate_remote_identifier,
+    LocalAgentSpec,
+    SAFE_AGENT_IDENTIFIER_RE,
+    merge_local_agent_specs,
+    validate_agent_identifier,
 )
 
 logger = logging.getLogger(__name__)
@@ -48,7 +47,6 @@ _TOOL_PROGRESS_LABELS: dict[str, str] = {
 
 _SAFE_SKILL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,120}$")
 _SAFE_CONVO_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,80}$")
-_SAFE_REMOTE_DIR_RE = re.compile(r"^[A-Za-z0-9._/~-]{1,200}$")
 
 
 def _sanitize_skills(skills: list[str] | None) -> list[str]:
@@ -465,17 +463,6 @@ async def list_local_agy_conversations(
     return rows
 
 
-def _format_remote_dir_arg(raw: str | None) -> str | None:
-    val = (raw or "").strip()
-    if not val or not _SAFE_REMOTE_DIR_RE.match(val):
-        return None
-    if val == "~":
-        return '"$HOME"'
-    if val.startswith("~/"):
-        return f'"$HOME"/{shlex.quote(val[2:])}'
-    return shlex.quote(val)
-
-
 @dataclass(frozen=True)
 class AgentInfo:
     name: str
@@ -580,7 +567,7 @@ async def _exec_hermes_stream(
     on_progress: ProgressCallback | None = None,
     error_prefix: str = "Hermes",
 ) -> str:
-    """Execute a Hermes CLI command (local or over SSH) with stream-json progress parsing."""
+    """Execute a local Hermes CLI command with stream-json progress parsing."""
     proc = await asyncio.create_subprocess_exec(
         *cmd,
         cwd=cwd if cwd and os.path.isdir(cwd) else None,
@@ -659,161 +646,60 @@ async def _exec_hermes_stream(
 
 
 class HermesAdapter(AgentAdapter):
-    """Runs Hermes Agent non-interactively with stream-json live step progress."""
+    """Runs local Hermes Agent non-interactively with stream-json live step progress."""
 
     def __init__(
         self,
         *,
         name: str,
-        description: str,
-        hermes_bin: str,
+        description: str | None = None,
+        hermes_bin: str = "hermes",
         profile: str | None = None,
+        aliases: tuple[str, ...] = (),
         session_prefix: str | None = None,
         rotate_daily: bool = True,
         workdir: str | None = None,
         run_budget_sec: int = 240,
-    ) -> None:
-        resolved = shutil.which(hermes_bin)
-        self._bin = resolved or hermes_bin
-        self._profile = profile
-        self._session_prefix = session_prefix
-        self._rotate_daily = rotate_daily
-        self._workdir = workdir
-        self._run_budget_sec = run_budget_sec
-        self._session_lock = asyncio.Lock() if session_prefix else None
-        self.info = AgentInfo(
-            name=name,
-            kind="hermes",
-            description=description,
-            available=resolved is not None,
-            profile=profile,
-        )
-
-    @property
-    def is_busy(self) -> bool:
-        return self._session_lock is not None and self._session_lock.locked()
-
-    def _effective_session_name(self) -> str | None:
-        if not self._session_prefix:
-            return None
-        if self._rotate_daily:
-            return f"{self._session_prefix}-{datetime.date.today().isoformat()}"
-        return self._session_prefix
-
-    async def run(
-        self,
-        prompt: str,
-        on_progress: ProgressCallback | None = None,
-        skills: list[str] | None = None,
-        workdir: str | None = None,
-        conversation_id: str | None = None,
-        on_conversation_id: ConversationIdCallback | None = None,
-    ) -> str:
-        if not self.info.available:
-            raise RuntimeError(f"Hermes binary not found: {self._bin}")
-
-        session_name = self._effective_session_name()
-        if session_name and on_conversation_id:
-            on_conversation_id(session_name)
-        safe_skills = _sanitize_skills(skills)
-        effective_workdir = _resolve_local_workdir(workdir, self._workdir)
-        cmd: list[str] = [self._bin]
-        if self._profile:
-            cmd.extend(["-p", self._profile])
-        cmd.extend(["chat", "-Q", "--query-file", "-", "--format", "stream-json"])
-        if effective_workdir:
-            cmd.extend(["--in", effective_workdir])
-        if session_name:
-            cmd.extend(["--continue", session_name, "--create-if-missing"])
-        else:
-            cmd.extend(["--source", "tool"])
-        if safe_skills:
-            cmd.extend(["-s", ",".join(safe_skills)])
-
-        voice_prompt = _VOICE_HERMES_PREAMBLE + prompt
-
-        async def _exec_stream() -> str:
-            logger.info("Running Hermes adapter %s (session=%s)", self.info.name, session_name or "oneshot")
-            if on_progress:
-                on_progress("starting Hermes")
-            return await _exec_hermes_stream(
-                cmd,
-                stdin_text=voice_prompt,
-                cwd=effective_workdir,
-                timeout_sec=self._run_budget_sec + 30,
-                on_progress=on_progress,
-                error_prefix="Hermes",
-            )
-
-        if self._session_lock is not None:
-            async with self._session_lock:
-                return await _exec_stream()
-        return await _exec_stream()
-
-
-class RemoteHermesAdapter(AgentAdapter):
-    """Direct SSH adapter for a remote Hermes host or named specialist profile."""
-
-    def __init__(
-        self,
-        *,
-        name: str,
-        ssh_host: str,
-        remote_hermes_bin: str = "~/.local/bin/hermes",
-        profile: str | None = None,
-        description: str | None = None,
-        aliases: tuple[str, ...] = (),
-        workdir: str | None = None,
-        session_prefix: str | None = None,
-        rotate_daily: bool = True,
+        timeout_sec: int | None = None,
         requires_approval: bool = False,
         gateway_only: bool = False,
-        stream_json: bool = True,
-        timeout_sec: int = 180,
     ) -> None:
-        clean_name = validate_remote_identifier(name, kind="agent name")
+        clean_name = validate_agent_identifier(name, kind="agent name")
         clean_profile = (
-            validate_remote_identifier(profile, kind="Hermes profile")
+            validate_agent_identifier(profile, kind="Hermes profile")
             if profile not in (None, "")
             else None
         )
         clean_session = (
-            validate_remote_identifier(session_prefix, kind="session prefix")
+            validate_agent_identifier(session_prefix, kind="session prefix")
             if session_prefix not in (None, "")
             else None
         )
         clean_aliases = tuple(
             dict.fromkeys(
-                validate_remote_identifier(a, kind="agent alias").lower()
+                validate_agent_identifier(a, kind="agent alias").lower()
                 for a in aliases
                 if str(a).strip() and str(a).strip().lower() != clean_name.lower()
             )
         )
 
-        ssh_bin = shutil.which("ssh")
-        self._ssh_bin = ssh_bin or "ssh"
-        self._ssh_host = ssh_host.strip()
-        self._remote_bin = remote_hermes_bin.strip() or "~/.local/bin/hermes"
+        resolved = shutil.which(hermes_bin)
+        self._bin = resolved or hermes_bin
         self._profile = clean_profile
-        self._workdir = (workdir or "").strip() or None
         self._session_prefix = clean_session
         self._rotate_daily = rotate_daily
-        self._stream_json = stream_json
-        self._timeout_sec = timeout_sec
+        self._workdir = (workdir or "").strip() or None
+        effective_budget = timeout_sec if timeout_sec is not None else run_budget_sec
+        self._run_budget_sec = effective_budget
+        self._timeout_sec = effective_budget
         self._session_lock = asyncio.Lock() if clean_session else None
 
         if description:
             desc = description.strip()
         elif clean_profile:
-            desc = (
-                f"Direct remote Hermes specialist profile '{clean_profile}' over SSH "
-                "(bypasses gateway hop)."
-            )
+            desc = f"Local Hermes specialist profile '{clean_profile}'."
         else:
-            desc = (
-                "Direct fast-path remote Hermes host over SSH (skips local Hermes hop "
-                "for faster remote workstation status and fleet checks)."
-            )
+            desc = "Local Hermes agent."
         if requires_approval and "approval" not in desc.lower():
             desc += " (manual approval mode)"
         if gateway_only and "gateway" not in desc.lower():
@@ -821,9 +707,9 @@ class RemoteHermesAdapter(AgentAdapter):
 
         self.info = AgentInfo(
             name=clean_name,
-            kind="remote_hermes",
+            kind="hermes",
             description=desc,
-            available=bool(ssh_bin and self._ssh_host and not gateway_only),
+            available=bool(resolved is not None and not gateway_only),
             aliases=clean_aliases,
             profile=clean_profile,
             requires_approval=requires_approval,
@@ -841,32 +727,28 @@ class RemoteHermesAdapter(AgentAdapter):
             return f"{self._session_prefix}-{datetime.date.today().isoformat()}"
         return self._session_prefix
 
-    def build_remote_cmd(
+    def build_local_cmd(
         self,
         *,
         skills: list[str] | None = None,
         workdir: str | None = None,
-    ) -> str:
-        parts: list[str] = [self._remote_bin]
-        if self._profile:
-            parts.extend(["-p", shlex.quote(self._profile)])
-        fmt = "stream-json" if self._stream_json else "text"
-        parts.extend(["chat", "-Q", "--query-file", "-", "--format", fmt])
-
-        dir_arg = _format_remote_dir_arg(workdir or self._workdir)
-        if dir_arg:
-            parts.extend(["--in", dir_arg])
-
+    ) -> tuple[list[str], str | None]:
         session_name = self._effective_session_name()
-        if session_name:
-            parts.extend(["--continue", shlex.quote(session_name), "--create-if-missing"])
-        else:
-            parts.extend(["--source", "tool"])
-
         safe_skills = _sanitize_skills(skills)
+        effective_workdir = _resolve_local_workdir(workdir, self._workdir)
+        cmd: list[str] = [self._bin]
+        if self._profile:
+            cmd.extend(["-p", self._profile])
+        cmd.extend(["chat", "-Q", "--query-file", "-", "--format", "stream-json"])
+        if effective_workdir:
+            cmd.extend(["--in", effective_workdir])
+        if session_name:
+            cmd.extend(["--continue", session_name, "--create-if-missing"])
+        else:
+            cmd.extend(["--source", "tool"])
         if safe_skills:
-            parts.extend(["-s", shlex.quote(",".join(safe_skills))])
-        return " ".join(parts)
+            cmd.extend(["-s", ",".join(safe_skills)])
+        return cmd, effective_workdir
 
     async def run(
         self,
@@ -882,55 +764,36 @@ class RemoteHermesAdapter(AgentAdapter):
                 f"Agent '{self.info.name}' is marked gateway_only; route through the gateway agent instead."
             )
         if not self.info.available:
-            raise RuntimeError(f"Remote SSH Hermes adapter '{self.info.name}' is not configured")
+            raise RuntimeError(f"Hermes binary not found: {self._bin}")
 
         session_name = self._effective_session_name()
         if session_name and on_conversation_id:
             on_conversation_id(session_name)
-
-        remote_cmd = self.build_remote_cmd(skills=skills, workdir=workdir)
-        cmd = [
-            self._ssh_bin,
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            self._ssh_host,
-            remote_cmd,
-        ]
+        cmd, effective_workdir = self.build_local_cmd(skills=skills, workdir=workdir)
         voice_prompt = _VOICE_HERMES_PREAMBLE + prompt
 
-        async def _exec_remote() -> str:
-            if on_progress:
-                on_progress(f"connecting to {self.info.name}")
+        async def _exec_stream() -> str:
             logger.info(
-                "Running RemoteHermesAdapter %s via SSH (profile=%s, session=%s)",
+                "Running local Hermes adapter %s (profile=%s, session=%s)",
                 self.info.name,
                 self._profile or "default",
-                self._effective_session_name() or "oneshot",
+                session_name or "oneshot",
             )
-            if self._stream_json:
-                return await _exec_hermes_stream(
-                    cmd,
-                    stdin_text=voice_prompt,
-                    timeout_sec=self._timeout_sec,
-                    on_progress=on_progress,
-                    error_prefix=f"Remote Hermes ({self.info.name})",
-                )
-            rc, stdout, stderr = await _run_subprocess(
+            if on_progress:
+                on_progress(f"starting {self.info.name}")
+            return await _exec_hermes_stream(
                 cmd,
                 stdin_text=voice_prompt,
-                timeout_sec=self._timeout_sec,
+                cwd=effective_workdir,
+                timeout_sec=self._run_budget_sec + 30,
+                on_progress=on_progress,
+                error_prefix=f"Hermes ({self.info.name})",
             )
-            if rc != 0:
-                detail = (stderr or stdout).strip()
-                raise RuntimeError(f"Remote Hermes ({self.info.name}) failed (rc={rc}): {detail[:300]}")
-            return stdout.strip()
 
         if self._session_lock is not None:
             async with self._session_lock:
-                return await _exec_remote()
-        return await _exec_remote()
+                return await _exec_stream()
+        return await _exec_stream()
 
 
 _SAFE_AGY_AGENT_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
@@ -944,7 +807,7 @@ def _sanitize_agy_agent(agent: str | None) -> str:
 
 
 class AgyCliAdapter(AgentAdapter):
-    """Runs Antigravity CLI (`agy -p`) non-interactively with stream-json progress and session capture."""
+    """Runs local Antigravity CLI (`agy -p`) non-interactively with stream-json progress and session capture."""
 
     def __init__(
         self,
@@ -957,8 +820,24 @@ class AgyCliAdapter(AgentAdapter):
         effort: str = "low",
         skip_permissions: bool = False,
         agent: str = "",
+        aliases: tuple[str, ...] = (),
+        requires_approval: bool = False,
         skill_loader: Callable[[str], dict] | None = None,
     ) -> None:
+        clean_name = validate_agent_identifier(name, kind="agent name")
+        default_aliases = ("antigravity", "aggy", "adji", "aji", "edgy") if clean_name.lower() == "agy" else ()
+        clean_aliases = tuple(
+            dict.fromkeys(
+                [
+                    *default_aliases,
+                    *(
+                        validate_agent_identifier(a, kind="agent alias").lower()
+                        for a in aliases
+                        if str(a).strip() and str(a).strip().lower() != clean_name.lower()
+                    ),
+                ]
+            )
+        )
         resolved = shutil.which(agy_bin)
         self._bin = resolved or agy_bin
         self._workdir = workdir
@@ -968,12 +847,16 @@ class AgyCliAdapter(AgentAdapter):
         self._agent = _sanitize_agy_agent(agent)
         self._skill_loader = skill_loader
         self._active_runs = 0
+        desc = description.strip() or "Local Antigravity coding and research agent (`agy` CLI)."
+        if requires_approval and "approval" not in desc.lower():
+            desc += " (manual approval mode)"
         self.info = AgentInfo(
-            name=name,
+            name=clean_name,
             kind="agy",
-            description=description,
+            description=desc,
             available=resolved is not None,
-            aliases=("antigravity", "aggy", "adji", "aji", "edgy") if name.lower() == "agy" else (),
+            aliases=clean_aliases,
+            requires_approval=requires_approval,
         )
 
     @property
@@ -1075,156 +958,6 @@ class AgyCliAdapter(AgentAdapter):
             self._active_runs = max(0, self._active_runs - 1)
 
 
-class RemoteAgyAdapter(AgentAdapter):
-    """Direct SSH adapter to run Antigravity CLI (`agy`) on a remote workstation without a Hermes hop."""
-
-    def __init__(
-        self,
-        *,
-        name: str = "agy_workstation",
-        ssh_host: str,
-        remote_agy_bin: str = "~/.local/bin/agy",
-        default_workdir: str = "",
-        timeout_sec: int = 300,
-        effort: str = "medium",
-        skip_permissions: bool = False,
-        agent: str = "",
-        skill_loader: Callable[[str], dict] | None = None,
-    ) -> None:
-        ssh_bin = shutil.which("ssh")
-        self._ssh_bin = ssh_bin or "ssh"
-        self._ssh_host = ssh_host
-        self._remote_bin = remote_agy_bin
-        self._default_workdir = default_workdir.strip()
-        self._timeout_sec = timeout_sec
-        self._effort = effort
-        self._skip_permissions = skip_permissions
-        self._agent = _sanitize_agy_agent(agent)
-        self._skill_loader = skill_loader
-        self._active_runs = 0
-        mode_note = (
-            "full autonomous coding, git/gh, and shell execution"
-            if skip_permissions
-            else "read-only codebase analysis"
-        )
-        self.info = AgentInfo(
-            name=name,
-            kind="remote_agy",
-            description=(
-                f"Direct remote Antigravity (`agy` CLI) over SSH ({mode_note}, "
-                "no Hermes middleman)."
-            ),
-            available=bool(ssh_bin and ssh_host and remote_agy_bin),
-        )
-
-    @property
-    def is_busy(self) -> bool:
-        return self._active_runs > 0
-
-    def resolve_workdir(self, workdir: str | None = None) -> str | None:
-        val = (workdir or self._default_workdir or "").strip()
-        return val or None
-
-    def _safe_cd_prefix(self, requested: str | None) -> str:
-        raw = (requested or self._default_workdir or "").strip()
-        if not raw or not _SAFE_REMOTE_DIR_RE.match(raw):
-            return ""
-        if raw == "~":
-            return 'cd "$HOME" && '
-        if raw.startswith("~/"):
-            target = f'"$HOME"/{shlex.quote(raw[2:])}'
-            return f'if [ -d {target} ]; then cd {target}; fi && '
-        quoted = shlex.quote(raw)
-        return f'if [ -d {quoted} ]; then cd {quoted}; fi && '
-
-    async def run(
-        self,
-        prompt: str,
-        on_progress: ProgressCallback | None = None,
-        skills: list[str] | None = None,
-        workdir: str | None = None,
-        conversation_id: str | None = None,
-        on_conversation_id: ConversationIdCallback | None = None,
-    ) -> str:
-        if not self.info.available:
-            raise RuntimeError("Remote SSH agy adapter is not configured")
-        if on_progress:
-            on_progress(f"connecting to {self.info.name}")
-
-        safe_conv_id = _sanitize_conversation_id(conversation_id)
-        skills_ctx = _format_skills_context(skills, self._skill_loader)
-        task_title = derive_task_title(prompt, max_chars=72)
-
-        context_parts = [f"[Task: {task_title}]"]
-        if self._skip_permissions:
-            context_parts.append(
-                "You are executing a live voice-dispatched task via Antigravity CLI on this workstation. "
-                "You have full tool, shell, git, gh, and file-edit permissions: actually carry out "
-                "the requested task (don't just describe a plan unless asked for a plan). "
-                "For any code change, ship end-to-end: run tests, commit, push, open a Pull Request "
-                "with a concise verification report, merge to main once clean/green, and verify live state — "
-                "never stop at an unpushed branch. "
-                "Complete all tool calls, subagents, and verification before emitting your final answer — "
-                "never end your turn early saying you are waiting for background work. "
-                "When finished, reply concisely in 2-5 plain spoken sentences (no markdown, code fences, "
-                "or raw paths) summarizing exactly what you did and any PR/merge/issue status."
-            )
-        else:
-            context_parts.append(
-                "You are answering a live voice request via headless CLI on this workstation. "
-                "Respond concisely in 2-4 plain spoken sentences (no markdown)."
-            )
-
-        if skills_ctx:
-            context_parts.append(f"Preloaded skills:\n{skills_ctx}")
-        context_parts.append(f"User request: {prompt}")
-        full_prompt = "\n\n".join(context_parts)
-
-        flags = [
-            "--output-format",
-            "stream-json",
-            "--print-timeout",
-            f"{self._timeout_sec}s",
-        ]
-        if not self._skip_permissions:
-            flags.append("--disable-slash-commands")
-        if self._effort:
-            flags.extend(["--effort", shlex.quote(self._effort)])
-        if self._agent:
-            flags.extend(["--agent", shlex.quote(self._agent)])
-        if self._skip_permissions:
-            flags.append("--dangerously-skip-permissions")
-        if safe_conv_id:
-            flags.extend(["--resume", shlex.quote(safe_conv_id)])
-
-        cd_prefix = self._safe_cd_prefix(workdir)
-        remote_script = (
-            f'{cd_prefix}PROMPT="$(cat)" && '
-            f'{self._remote_bin} {" ".join(flags)} -p="$PROMPT"'
-        )
-        cmd = [
-            self._ssh_bin,
-            "-o",
-            "BatchMode=yes",
-            "-o",
-            "ConnectTimeout=10",
-            self._ssh_host,
-            remote_script,
-        ]
-        logger.info("Running RemoteAgyAdapter %s via SSH (skip_permissions=%s)", self.info.name, self._skip_permissions)
-        self._active_runs += 1
-        try:
-            return await _exec_agy_stream(
-                cmd,
-                stdin_text=full_prompt,
-                timeout_sec=self._timeout_sec + 30,
-                on_progress=on_progress,
-                on_conversation_id=on_conversation_id,
-            )
-        finally:
-            self._active_runs = max(0, self._active_runs - 1)
-
-
 _PROFILE_LIST_IGNORED = frozenset({"default", "name", "profile", "profiles", "active", "none"})
 
 
@@ -1271,34 +1004,23 @@ def parse_hermes_profile_list(output: str) -> list[str]:
         lower = val.lower()
         if not val or lower in _PROFILE_LIST_IGNORED or lower in seen:
             continue
-        if SAFE_REMOTE_IDENTIFIER_RE.match(val):
+        if SAFE_AGENT_IDENTIFIER_RE.match(val):
             seen.add(lower)
             result.append(val)
     return result
 
 
-def discover_remote_hermes_profiles(
-    ssh_host: str,
-    remote_hermes_bin: str = "~/.local/bin/hermes",
+def discover_local_hermes_profiles(
+    hermes_bin: str = "hermes",
     *,
     timeout_sec: int = 8,
-) -> tuple[RemoteAgentSpec, ...]:
-    """Discover remote Hermes profiles via `hermes profile list` over SSH."""
-    ssh_bin = shutil.which("ssh")
-    host = (ssh_host or "").strip()
-    if not ssh_bin or not host:
+) -> tuple[LocalAgentSpec, ...]:
+    """Discover local Hermes profiles via `<hermes_bin> profile list` (zero SSH)."""
+    resolved = shutil.which(hermes_bin)
+    if not resolved:
         return ()
 
-    remote_bin = (remote_hermes_bin or "~/.local/bin/hermes").strip()
-    cmd = [
-        ssh_bin,
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=5",
-        host,
-        f"{remote_bin} profile list",
-    ]
+    cmd = [resolved, "profile", "list"]
     try:
         proc = subprocess.run(
             cmd,
@@ -1308,13 +1030,12 @@ def discover_remote_hermes_profiles(
             check=False,
         )
     except Exception as exc:
-        logger.warning("Remote Hermes profile discovery failed for %s: %s", host, exc)
+        logger.warning("Local Hermes profile discovery failed: %s", exc)
         return ()
 
     if proc.returncode != 0:
         logger.warning(
-            "Remote Hermes profile discovery on %s exited %d: %s",
-            host,
+            "Local Hermes profile discovery exited %d: %s",
             proc.returncode,
             (proc.stderr or proc.stdout).strip()[:200],
         )
@@ -1322,21 +1043,20 @@ def discover_remote_hermes_profiles(
 
     profiles = parse_hermes_profile_list(proc.stdout)
     specs = tuple(
-        RemoteAgentSpec(
+        LocalAgentSpec(
             name=prof,
+            kind="hermes",
             profile=prof,
-            ssh_host=host,
-            remote_bin=remote_bin,
         )
         for prof in profiles
     )
-    return merge_remote_agent_specs(specs)
+    return merge_local_agent_specs(specs)
 
 
 def build_default_registry(
     config: BridgeConfig,
     skill_loader: Callable[[str], dict] | None = None,
-    discovered_remote_agents: tuple[RemoteAgentSpec, ...] = (),
+    discovered_local_agents: tuple[LocalAgentSpec, ...] = (),
 ) -> dict[str, AgentAdapter]:
     adapters: dict[str, AgentAdapter] = {}
 
@@ -1385,44 +1105,6 @@ def build_default_registry(
         )
         adapters[hermes_doer.info.name] = hermes_doer
 
-    remote_specs = merge_remote_agent_specs(config.remote_agents, discovered_remote_agents)
-    configured_remote_names = {spec.name.lower() for spec in remote_specs}
-
-    if config.remote_ssh_host and config.remote_agent_name.lower() not in configured_remote_names:
-        remote_name = validate_remote_identifier(config.remote_agent_name, kind="remote agent name")
-        remote = RemoteHermesAdapter(
-            name=remote_name,
-            ssh_host=config.remote_ssh_host,
-            remote_hermes_bin=config.remote_hermes_bin,
-            timeout_sec=config.hermes_run_budget_sec,
-        )
-        adapters[remote.info.name] = remote
-
-    for spec in remote_specs:
-        ssh_host = spec.ssh_host or config.remote_ssh_host
-        if not ssh_host:
-            continue
-        remote_bin = spec.remote_bin or config.remote_hermes_bin
-        try:
-            specialist = RemoteHermesAdapter(
-                name=spec.name,
-                ssh_host=ssh_host,
-                remote_hermes_bin=remote_bin,
-                profile=spec.profile,
-                description=spec.description or None,
-                aliases=spec.aliases,
-                workdir=spec.workdir or None,
-                session_prefix=spec.session_prefix,
-                rotate_daily=spec.rotate_daily,
-                requires_approval=spec.requires_approval,
-                gateway_only=spec.gateway_only,
-                timeout_sec=spec.timeout_sec or config.hermes_run_budget_sec,
-            )
-        except ValueError as exc:
-            logger.warning("Skipping invalid remote agent spec %r: %s", spec.name, exc)
-            continue
-        adapters[specialist.info.name] = specialist
-
     if config.enable_agy:
         agy_desc = (
             "Local Antigravity coding agent (`agy` CLI) with full autonomous execution "
@@ -1443,19 +1125,65 @@ def build_default_registry(
         )
         adapters[agy.info.name] = agy
 
-    if config.remote_ssh_host and config.remote_agy_bin:
-        remote_agy_name = shlex.quote(config.remote_agy_name).strip("'")
-        remote_agy = RemoteAgyAdapter(
-            name=remote_agy_name,
-            ssh_host=config.remote_ssh_host,
-            remote_agy_bin=config.remote_agy_bin,
-            default_workdir=config.remote_agy_workdir,
-            timeout_sec=config.agy_timeout_sec,
-            effort=config.agy_effort,
-            skip_permissions=config.remote_agy_skip_permissions,
-            agent=config.remote_agy_agent,
-            skill_loader=skill_loader,
-        )
-        adapters[remote_agy.info.name] = remote_agy
+    explicit_local_names = {spec.name.lower() for spec in config.local_agents}
+    existing_names = {k.lower() for k in adapters}
+    existing_profiles = {
+        a.info.profile.lower() for a in adapters.values() if a.info.profile
+    }
+    local_specs = merge_local_agent_specs(config.local_agents, discovered_local_agents)
+
+    for spec in local_specs:
+        key = spec.name.lower()
+        if key in existing_names:
+            continue
+        if (
+            key not in explicit_local_names
+            and spec.profile
+            and spec.profile.lower() in existing_profiles
+        ):
+            continue
+        try:
+            if spec.kind == "agy":
+                skip_perms = (
+                    config.agy_skip_permissions
+                    if spec.skip_permissions is None
+                    else spec.skip_permissions
+                )
+                specialist_agy = AgyCliAdapter(
+                    name=spec.name,
+                    description=spec.description
+                    or (
+                        f"Local Antigravity specialist agent '{spec.name}' (`agy` CLI)."
+                    ),
+                    agy_bin=config.agy_bin,
+                    workdir=spec.workdir or config.workdir,
+                    timeout_sec=spec.timeout_sec or config.agy_timeout_sec,
+                    effort=spec.effort or config.agy_effort,
+                    skip_permissions=skip_perms,
+                    agent=spec.agy_agent or config.agy_agent,
+                    aliases=spec.aliases,
+                    requires_approval=spec.requires_approval,
+                    skill_loader=skill_loader,
+                )
+                adapters[specialist_agy.info.name] = specialist_agy
+            else:
+                specialist_hermes = HermesAdapter(
+                    name=spec.name,
+                    description=spec.description or None,
+                    hermes_bin=config.hermes_bin,
+                    profile=spec.profile,
+                    aliases=spec.aliases,
+                    workdir=spec.workdir or config.workdir,
+                    session_prefix=spec.session_prefix,
+                    rotate_daily=spec.rotate_daily,
+                    requires_approval=spec.requires_approval,
+                    gateway_only=spec.gateway_only,
+                    run_budget_sec=spec.timeout_sec or config.hermes_run_budget_sec,
+                )
+                adapters[specialist_hermes.info.name] = specialist_hermes
+            existing_names.add(key)
+        except ValueError as exc:
+            logger.warning("Skipping invalid local agent spec %r: %s", spec.name, exc)
+            continue
 
     return adapters
