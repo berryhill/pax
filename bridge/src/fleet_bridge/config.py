@@ -287,9 +287,10 @@ class BridgeConfig:
     extra_env_paths: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
-    def from_env(cls) -> "BridgeConfig":
+    def from_env(cls, *, load_dotenv: bool = True) -> "BridgeConfig":
         # Load local .env if present (without overriding existing env vars)
-        _load_dotenv_if_present()
+        if load_dotenv:
+            _load_dotenv_if_present()
 
         termux = is_termux()
         default_workdir = str(Path(__file__).resolve().parents[3])
