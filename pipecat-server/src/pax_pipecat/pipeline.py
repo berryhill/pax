@@ -1,4 +1,4 @@
-"""Pipecat 1.17.0 PipelineWorker factory for Lane 2 reference sessions."""
+"""Pipecat 1.17.0 PipelineWorker factory for Lane 2 capability-aware sessions."""
 
 from __future__ import annotations
 
@@ -14,17 +14,22 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMContextAggregatorPair,
     LLMUserAggregatorParams,
 )
-from pipecat.services.google.gemini_live.llm import (
-    ContextWindowCompressionParams,
-    GeminiLiveLLMService,
-    GeminiModalities,
-)
+from pipecat.services.google.gemini_live.llm import GeminiLiveLLMService
 from pipecat.transports.base_transport import TransportParams, VideoInSourceParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from pax_pipecat.config import ServerConfig
 from pax_pipecat.observability import SessionMetricsCollector
+from pax_pipecat.providers import (
+    CapabilityValidationResult,
+    GeminiLiveProvider,
+    Lane2SessionController,
+    PrimaryS2SProvider,
+    ProviderCapabilities,
+    SessionProviderSpec,
+    validate_session_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -41,41 +46,45 @@ class SessionBundle:
     worker: PipelineWorker
     metrics: SessionMetricsCollector
     observers: tuple[Any, ...]
+    controller: Lane2SessionController
+    capabilities: ProviderCapabilities
+    validation: CapabilityValidationResult
 
 
 def build_gemini_live_service(config: ServerConfig) -> GeminiLiveLLMService:
-    """Construct GeminiLiveLLMService using non-deprecated Pipecat 1.17.0 Settings."""
-    if not config.gemini_api_key:
-        raise ValueError("GEMINI_API_KEY is required to start a Gemini Live Lane 2 session")
+    """Construct GeminiLiveLLMService via GeminiLiveProvider (non-deprecated Settings)."""
+    return GeminiLiveProvider(config).build_llm_service(SessionProviderSpec())
 
-    settings = GeminiLiveLLMService.Settings(
-        model=config.gemini_model,
-        voice=config.gemini_voice,
-        language=config.gemini_language,
-        modalities=GeminiModalities.AUDIO,
-        system_instruction=config.system_instruction,
-        context_window_compression=ContextWindowCompressionParams(
-            enabled=config.enable_context_compression,
-        ),
+
+def build_transport_params(
+    config: ServerConfig,
+    *,
+    capabilities: ProviderCapabilities | None = None,
+    validation: CapabilityValidationResult | None = None,
+) -> TransportParams:
+    """Build SmallWebRTCTransport params honoring provider audio/video capabilities."""
+    audio_in_rate = capabilities.input_sample_rate if capabilities else config.audio_in_sample_rate
+    audio_out_rate = capabilities.output_sample_rate if capabilities else config.audio_out_sample_rate
+
+    if validation is not None:
+        video_enabled = validation.effective_video_enabled
+        camera_fps = validation.effective_camera_fps
+    else:
+        video_enabled = True
+        camera_fps = config.camera_fps
+
+    video_sources = (
+        {"camera": VideoInSourceParams(framerate=max(1, camera_fps))}
+        if video_enabled
+        else {}
     )
-    return GeminiLiveLLMService(
-        api_key=config.gemini_api_key,
-        settings=settings,
-        inference_on_context_initialization=False,
-    )
-
-
-def build_transport_params(config: ServerConfig) -> TransportParams:
-    """Build SmallWebRTCTransport params with bidirectional audio and >=1 FPS camera video."""
     return TransportParams(
         audio_in_enabled=True,
         audio_out_enabled=True,
-        audio_in_sample_rate=config.audio_in_sample_rate,
-        audio_out_sample_rate=config.audio_out_sample_rate,
-        video_in_enabled=True,
-        video_in_sources={
-            "camera": VideoInSourceParams(framerate=config.camera_fps),
-        },
+        audio_in_sample_rate=audio_in_rate,
+        audio_out_sample_rate=audio_out_rate,
+        video_in_enabled=video_enabled,
+        video_in_sources=video_sources,
     )
 
 
@@ -84,16 +93,34 @@ def build_session_bundle(
     config: ServerConfig,
     session_id: str,
     *,
+    provider: PrimaryS2SProvider | None = None,
+    session_spec: SessionProviderSpec | None = None,
     llm_service: Any | None = None,
     enable_silero_vad: bool | None = None,
 ) -> SessionBundle:
-    """Assemble a canonical Pipecat 1.17.0 PipelineWorker for a WebRTC session."""
-    transport = SmallWebRTCTransport(
-        webrtc_connection=webrtc_connection,
-        params=build_transport_params(config),
+    """Assemble a canonical Pipecat 1.17.0 PipelineWorker for a capability-gated WebRTC session."""
+    active_provider = provider if provider is not None else GeminiLiveProvider(config)
+    spec = session_spec if session_spec is not None else SessionProviderSpec()
+    resolved_model = (spec.model or active_provider.default_model()).strip()
+    resolved_voice = (spec.voice or active_provider.default_voice()).strip()
+
+    capabilities = active_provider.capabilities(resolved_model)
+    validation = validate_session_request(
+        capabilities,
+        spec,
+        default_camera_fps=config.camera_fps,
     )
 
-    llm = llm_service if llm_service is not None else build_gemini_live_service(config)
+    transport = SmallWebRTCTransport(
+        webrtc_connection=webrtc_connection,
+        params=build_transport_params(
+            config,
+            capabilities=capabilities,
+            validation=validation,
+        ),
+    )
+
+    llm = llm_service if llm_service is not None else active_provider.build_llm_service(spec)
     use_vad = config.enable_silero_vad if enable_silero_vad is None else enable_silero_vad
     vad_analyzer = SileroVADAnalyzer() if use_vad else None
 
@@ -115,8 +142,8 @@ def build_session_bundle(
 
     metrics = SessionMetricsCollector(
         session_id=session_id,
-        provider="gemini_live",
-        model=config.gemini_model,
+        provider=active_provider.provider_id,
+        model=resolved_model,
         metrics_path=config.metrics_path,
     )
     latency_obs, service_obs, turn_obs = metrics.create_observers()
@@ -129,22 +156,38 @@ def build_session_bundle(
         enable_turn_tracking=True,
         additional_span_attributes={
             "pax.lane": "lane2-pipecat",
-            "pax.provider": "gemini_live",
-            "pax.model": config.gemini_model,
+            "pax.provider": active_provider.provider_id,
+            "pax.model": resolved_model,
         },
         processor_unusable_policy=ProcessorUnusablePolicy.END,
         params=PipelineParams(
-            audio_in_sample_rate=config.audio_in_sample_rate,
-            audio_out_sample_rate=config.audio_out_sample_rate,
+            audio_in_sample_rate=capabilities.input_sample_rate,
+            audio_out_sample_rate=capabilities.output_sample_rate,
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
         observers=[latency_obs, service_obs, turn_obs],
     )
 
+    controller = Lane2SessionController(
+        session_id=session_id,
+        provider=active_provider,
+        model=resolved_model,
+        voice=resolved_voice,
+        capabilities=capabilities,
+        validation=validation,
+        worker=worker,
+        metrics=metrics,
+    )
+
     @transport.event_handler("on_client_disconnected")
     async def _on_client_disconnected(_transport: Any, _client: Any) -> None:
-        logger.info("Lane 2 client disconnected (session=%s, pc_id=%s)", session_id, webrtc_connection.pc_id)
+        logger.info(
+            "Lane 2 client disconnected (session=%s, provider=%s, pc_id=%s)",
+            session_id,
+            active_provider.provider_id,
+            webrtc_connection.pc_id,
+        )
         metrics.mark_ended()
         await worker.cancel()
 
@@ -157,4 +200,7 @@ def build_session_bundle(
         worker=worker,
         metrics=metrics,
         observers=(latency_obs, service_obs, turn_obs),
+        controller=controller,
+        capabilities=capabilities,
+        validation=validation,
     )

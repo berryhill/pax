@@ -61,6 +61,7 @@ class ServerConfig(BaseModel):
 
     host: str = "0.0.0.0"
     port: int = Field(default=8766, ge=1, le=65535)
+    default_provider: str = "gemini_live"
     gemini_api_key: str = Field(default="", repr=False)
     gemini_model: str = "models/gemini-3.1-flash-live-preview"
     gemini_voice: str = "Kore"
@@ -112,6 +113,8 @@ class ServerConfig(BaseModel):
         return cls(
             host=os.environ.get("PAX_PIPECAT_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_env_int("PAX_PIPECAT_PORT", 8766),
+            default_provider=os.environ.get("PAX_PIPECAT_PROVIDER", "gemini_live").strip()
+            or "gemini_live",
             gemini_api_key=(
                 os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
             ).strip(),
@@ -142,7 +145,8 @@ class ServerConfig(BaseModel):
     def safe_summary(self) -> dict[str, Any]:
         """Return non-secret configuration metadata safe for /health responses."""
         return {
-            "provider": "gemini_live",
+            "provider": self.default_provider,
+            "default_provider": self.default_provider,
             "model": self.gemini_model,
             "voice": self.gemini_voice,
             "language": self.gemini_language,

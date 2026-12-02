@@ -1,4 +1,4 @@
-"""FastAPI + SmallWebRTCRequestHandler server for Pax Lane 2 PoC."""
+"""FastAPI + SmallWebRTCRequestHandler server for Pax Lane 2."""
 
 from __future__ import annotations
 
@@ -32,6 +32,18 @@ from pax_pipecat.observability import (
     configure_tracing,
 )
 from pax_pipecat.pipeline import SessionBundle, build_session_bundle
+from pax_pipecat.providers import (
+    Lane2SessionController,
+    PrimaryS2SProvider,
+    ProviderLifecycleError,
+    ProviderNotConfiguredError,
+    ProviderNotFoundError,
+    ProviderRegistry,
+    SessionProviderSpec,
+    UnsupportedCapabilityError,
+    build_default_registry,
+    validate_session_request,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -47,48 +59,81 @@ class PatchOfferPayload(BaseModel):
     candidates: list[PatchCandidatePayload] = Field(default_factory=list)
 
 
+class ContextInjectionPayload(BaseModel):
+    text: str = Field(min_length=1, max_length=16000)
+    role: str = Field(default="developer")
+    run_llm: bool = True
+    provenance: dict[str, Any] | None = None
+
+
 class SessionRegistry:
-    """Bounded in-memory registry of active and recent Lane 2 PoC sessions."""
+    """Bounded in-memory registry of active and recent Lane 2 session controllers."""
 
     def __init__(self, max_history: int = 50) -> None:
         self._max_history = max_history
-        self._sessions: OrderedDict[str, SessionMetricsCollector] = OrderedDict()
+        self._controllers: OrderedDict[str, Lane2SessionController] = OrderedDict()
 
-    def register(self, collector: SessionMetricsCollector) -> None:
-        self._sessions[collector.session_id] = collector
+    def register(self, controller: Lane2SessionController) -> None:
+        self._controllers[controller.session_id] = controller
         self._trim()
 
+    def get(self, session_id: str) -> Lane2SessionController | None:
+        return self._controllers.get(session_id)
+
     def _trim(self) -> None:
-        while len(self._sessions) > self._max_history:
+        while len(self._controllers) > self._max_history:
             oldest_key = next(
-                (k for k, v in self._sessions.items() if v.ended_at is not None),
+                (k for k, v in self._controllers.items() if v.metrics.ended_at is not None),
                 None,
             )
             if oldest_key is None:
                 break
-            self._sessions.pop(oldest_key, None)
+            self._controllers.pop(oldest_key, None)
+
+    def controllers(self) -> list[Lane2SessionController]:
+        return list(self._controllers.values())
 
     def collectors(self) -> list[SessionMetricsCollector]:
-        return list(self._sessions.values())
+        return [ctrl.metrics for ctrl in self._controllers.values()]
 
     def active_count(self) -> int:
-        return sum(1 for c in self._sessions.values() if c.ended_at is None)
+        return sum(1 for ctrl in self._controllers.values() if ctrl.metrics.ended_at is None)
 
     def total_count(self) -> int:
-        return len(self._sessions)
+        return len(self._controllers)
+
+
+def _extract_session_spec(payload: dict[str, Any]) -> SessionProviderSpec:
+    """Extract optional session-start provider selection from WebRTC offer payload."""
+    source = payload.get("request_data") or payload.get("requestData") or {}
+    if not isinstance(source, dict):
+        source = {}
+    return SessionProviderSpec(
+        provider_id=source.get("provider_id") or source.get("provider"),
+        model=source.get("model"),
+        voice=source.get("voice"),
+        language=source.get("language"),
+        system_instruction=source.get("system_instruction"),
+        enable_video=source.get("enable_video"),
+        camera_fps=source.get("camera_fps"),
+        enable_tools=source.get("enable_tools"),
+        reference_voice_path=source.get("reference_voice_path"),
+    )
 
 
 def create_app(
     config: ServerConfig | None = None,
     *,
+    provider_registry: ProviderRegistry | None = None,
     webrtc_handler: SmallWebRTCRequestHandler | None = None,
-    session_factory: Callable[[SmallWebRTCConnection, ServerConfig, str], SessionBundle] = build_session_bundle,
+    session_factory: Callable[..., SessionBundle] = build_session_bundle,
 ) -> FastAPI:
-    """Create the FastAPI application hosting Lane 2 WebRTC signaling & health APIs."""
+    """Create the FastAPI application hosting Lane 2 WebRTC signaling & provider APIs."""
     cfg = config if config is not None else ServerConfig.from_env()
     os.environ.setdefault("PIPECAT_SCTP_MAX_CHUNK_SIZE", str(cfg.sctp_max_chunk_size))
 
     tracing_active = configure_tracing(cfg.enable_tracing)
+    providers = provider_registry if provider_registry is not None else build_default_registry(cfg)
     registry = SessionRegistry(max_history=cfg.max_session_history)
     handler = (
         webrtc_handler
@@ -110,10 +155,10 @@ def create_app(
         _app.state.runner = runner
         runner_task = asyncio.create_task(runner.run(auto_end=False), name="pax-pipecat-worker-runner")
         logger.info(
-            "Started Pax Lane 2 Pipecat PoC server (pipecat=%s, model=%s, camera_fps=%d)",
+            "Started Pax Lane 2 Pipecat server (pipecat=%s, default_provider=%s, providers=%s)",
             pipecat.__version__,
-            cfg.gemini_model,
-            cfg.camera_fps,
+            providers.default_provider_id,
+            providers.provider_ids(),
         )
         try:
             yield
@@ -137,23 +182,10 @@ def create_app(
                     pass
 
     app = FastAPI(
-        title="Pax Lane 2 — Pipecat Media & Session Server (PoC)",
+        title="Pax Lane 2 — Pipecat Media & Session Server",
         version=SERVER_VERSION,
         lifespan=lifespan,
     )
-
-    async def _on_webrtc_connection(webrtc_connection: SmallWebRTCConnection) -> None:
-        session_id = uuid.uuid4().hex[:12]
-        bundle = session_factory(webrtc_connection, cfg, session_id)
-        registry.register(bundle.metrics)
-
-        @webrtc_connection.event_handler("closed")
-        async def _on_closed(_conn: SmallWebRTCConnection) -> None:
-            bundle.metrics.mark_ended()
-
-        if runner is None:
-            raise RuntimeError("WorkerRunner is not started")
-        await runner.add_workers(bundle.worker)
 
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -167,7 +199,15 @@ def create_app(
             "tracing_active": tracing_active,
             "active_sessions": registry.active_count(),
             "total_sessions": registry.total_count(),
+            "providers": providers.list_providers(),
             **cfg.safe_summary(),
+        }
+
+    @app.get("/api/v1/providers")
+    async def list_providers() -> dict[str, Any]:
+        return {
+            "default_provider": providers.default_provider_id,
+            "providers": providers.list_providers(),
         }
 
     @app.get("/api/v1/sessions")
@@ -175,8 +215,38 @@ def create_app(
         return {
             "active_sessions": registry.active_count(),
             "total_sessions": registry.total_count(),
-            "sessions": [c.summary() for c in registry.collectors()],
+            "sessions": [ctrl.summary() for ctrl in registry.controllers()],
         }
+
+    @app.post("/api/v1/sessions/{session_id}/context")
+    async def inject_session_context(
+        session_id: str,
+        payload: ContextInjectionPayload,
+    ) -> dict[str, Any]:
+        controller = registry.get(session_id)
+        if controller is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        try:
+            return await controller.inject_context(
+                payload.text,
+                role=payload.role,
+                run_llm=payload.run_llm,
+                provenance=payload.provenance,
+            )
+        except UnsupportedCapabilityError as exc:
+            raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
+        except ProviderLifecycleError as exc:
+            raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
+
+    @app.post("/api/v1/sessions/{session_id}/interrupt")
+    async def interrupt_session_speech(session_id: str) -> dict[str, Any]:
+        controller = registry.get(session_id)
+        if controller is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        try:
+            return await controller.interrupt_speech()
+        except ProviderLifecycleError as exc:
+            raise HTTPException(status_code=409, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
 
     @app.get("/api/v1/metrics/summary")
     async def metrics_summary() -> dict[str, Any]:
@@ -184,23 +254,77 @@ def create_app(
 
     @app.post("/api/offer")
     async def offer(payload: dict[str, Any]) -> dict[str, Any]:
-        if not cfg.gemini_api_key:
+        try:
+            spec = _extract_session_spec(payload)
+            selected_provider: PrimaryS2SProvider = providers.resolve(spec.provider_id)
+        except ProviderNotFoundError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code, "message": str(exc), **exc.details},
+            ) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid provider options: {exc}") from exc
+
+        if not selected_provider.is_configured():
             raise HTTPException(
                 status_code=503,
-                detail="GEMINI_API_KEY is not configured on pax-pipecat-server",
+                detail=f"Provider '{selected_provider.provider_id}' is not configured on pax-pipecat-server (check GEMINI_API_KEY / provider credentials)",
             )
+
+        target_model = (spec.model or selected_provider.default_model()).strip()
+        try:
+            validate_session_request(
+                selected_provider.capabilities(target_model),
+                spec,
+                default_camera_fps=cfg.camera_fps,
+            )
+        except UnsupportedCapabilityError as exc:
+            raise HTTPException(
+                status_code=400,
+                detail={"code": exc.code, "message": str(exc), **exc.details},
+            ) from exc
+
         try:
             request = SmallWebRTCRequest.from_dict(payload)
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid WebRTC offer payload: {exc}") from exc
 
-        answer = await handler.handle_web_request(
-            request=request,
-            webrtc_connection_callback=_on_webrtc_connection,
-        )
+        session_id = uuid.uuid4().hex[:12]
+
+        async def _on_webrtc_connection(webrtc_connection: SmallWebRTCConnection) -> None:
+            bundle = session_factory(
+                webrtc_connection,
+                cfg,
+                session_id,
+                provider=selected_provider,
+                session_spec=spec,
+            )
+            registry.register(bundle.controller)
+
+            @webrtc_connection.event_handler("closed")
+            async def _on_closed(_conn: SmallWebRTCConnection) -> None:
+                bundle.metrics.mark_ended()
+
+            if runner is None:
+                raise RuntimeError("WorkerRunner is not started")
+            await runner.add_workers(bundle.worker)
+
+        try:
+            answer = await handler.handle_web_request(
+                request=request,
+                webrtc_connection_callback=_on_webrtc_connection,
+            )
+        except ProviderNotConfiguredError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
         if answer is None:
             raise HTTPException(status_code=500, detail="WebRTC handler returned no SDP answer")
-        return answer
+        return {
+            **answer,
+            "session_id": session_id,
+            "provider_id": selected_provider.provider_id,
+            "model": target_model,
+        }
 
     @app.patch("/api/offer")
     async def patch_offer(payload: PatchOfferPayload) -> dict[str, str]:
@@ -232,6 +356,7 @@ def create_app(
             logger.info("pipecat-ai-prebuilt not installed; skipping /client mount.")
 
     app.state.config = cfg
+    app.state.providers = providers
     app.state.registry = registry
     app.state.runner = runner
     app.state.webrtc_handler = handler
