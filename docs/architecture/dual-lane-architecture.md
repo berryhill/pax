@@ -16,11 +16,21 @@ Pax supports **two independent, concurrently maintained conversational lanes** r
 2. **Lane 2 — Pipecat Multi-Model (Experimental Architecture Lane, Feature-Flagged):**
    - Linux server-mediated **Pipecat (`pipecat-ai >= 1.17.0`)** media and session plane with WebRTC mobile transport, **dual native S2S provider integration (`MiniCPM-o 4.5` AND `Realtime-Venus Omni`, plus cloud `Gemini Live`)** selectable via an **explicit pre-session manual model selector**, **asynchronous specialist delegation**, **recoverable session state**, and clean seams for future **Laya intelligent orchestration (Lane 2 only)** and **unified Pax voice identity**.
 
+### Core Architectural Boundary: Conversational Interface, Not a Competing Agent Framework (`[IMMEDIATE]`)
+
+> **Pax is a real-time multimodal conversational interface to our existing intelligence and agent infrastructure.** It is **not** intended to become another OpenClaw, Hermes, or general-purpose autonomous agent framework.
+
+- **Android Remains a Thin Client:** Never introduce an autonomous agent runtime, local agent execution framework, planning engine, or redundant orchestration infrastructure on the phone.
+- **Lane 2 Focus:** Low-latency full-duplex audio/visual interaction, native S2S integration, manual pre-session model selection, interruption handling and conversational continuity, asynchronous delegation to existing backend intelligence and agent infrastructure, and natural integration of background results into the active conversation.
+- **10 ms Control-Plane Latency Scope:** The proposed **`10 ms` control-plane latency objective** applies strictly to **Pax's internal real-time event propagation and conversational orchestration**, not Hermes task execution or deep specialist reasoning.
+- **Narrow Future Laya Scope (Lane 2 Only):** Future **Laya** responsibilities within Pax remain focused on **lightweight model selection and intelligent delegation** — never duplicating autonomous planning/execution already provided by **Hermes** and **`agy`**, never controlling Lane 1 vs. Lane 2 selection, and never becoming a Lane 1 dependency.
+- **Reuse, Never Duplicate:** Reuse existing `pax-fleet-bridge`, Hermes, `agy`, Chrome Browser Hub, and MCP tooling; do not build a competing agent framework.
+
 ### Core Architectural Constraints (`[IMMEDIATE]`)
 - **Dual Native S2S Evaluation Target:** Explicitly integrate **both** `MiniCPM-o 4.5` and `Realtime-Venus Omni` independently behind shared WS4 provider interfaces so both can be benchmarked under comparable conditions (neither is chosen over the other yet, and neither must be co-loaded with the other).
 - **Manual Pre-Session Primary Model Selection:** Expose an explicit primary S2S model selector in Android Lane 2 experimental settings (populated from `GET /api/v1/providers`). Exactly **one** primary S2S model is active per session and exclusively owns user-facing audio generation; changing model requires starting a new session. Automatic primary switching and mid-session switching are explicitly deferred.
 - **Native Voice Initially (Unified Voice Identity = Long-Term R&D):** Do **not** assume `MiniCPM-o 4.5` and `Realtime-Venus Omni` produce identical voices by default. Initially each model uses its own native voice (consistent within its active session) with **no mandatory external TTS, voice conversion, or speech fine-tuning**.
-- **Future Laya Seam (Lane 2 Only):** Keep provider resolution, specialist delegation, and structured performance/routing telemetry behind a deterministic `RoutingPolicy` seam so **Laya** can later plug in for intelligent Lane 2 routing and fine-tuning — **never** controlling Lane 1 vs. Lane 2 selection or becoming a Lane 1 dependency.
+- **Future Laya Seam (Lane 2 Only):** Keep provider resolution, specialist delegation, and structured performance/routing telemetry behind a deterministic `RoutingPolicy` seam so **Laya** can later plug in for **lightweight model selection and intelligent delegation** (never duplicating Hermes/`agy` planning/execution, never controlling Lane 1 vs. Lane 2 selection, and never becoming a Lane 1 dependency).
 - **Linux / macOS Server Hosting Only:** Termux-on-Android bridge hosting is officially deprecated ([#78](https://github.com/berryhill/pax/issues/78)).
 - **Android Thin Client for Lane 2:** Android handles mic/camera capture, playback, hardware AEC, Bluetooth routing, Meta Ray-Ban glasses stills, UI, discovery/auth, and session controls without needing knowledge of backend GPU layout or specialist topology.
 
