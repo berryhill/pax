@@ -1,0 +1,352 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import {
+  McpSseClient,
+  deriveBridgeHttpUrl,
+  parseSseEventBlock,
+  sanitizeMcpToolsForGemini,
+  sanitizeSchemaNode,
+  syncContextTurns,
+} from '../extension/sidepanel/lib/mcp-client.js';
+
+test('deriveBridgeHttpUrl converts ws/wss URLs, strips /ws/extension, and honors override', () => {
+  assert.equal(
+    deriveBridgeHttpUrl('ws://127.0.0.1:8765/ws/extension'),
+    'http://127.0.0.1:8765'
+  );
+  assert.equal(
+    deriveBridgeHttpUrl('wss://bridge.example.test:8443/sub/ws/extension/'),
+    'https://bridge.example.test:8443/sub'
+  );
+  assert.equal(
+    deriveBridgeHttpUrl('ws://127.0.0.1:8765/ws/extension', 'https://override.example.test/api/'),
+    'https://override.example.test/api'
+  );
+  assert.equal(deriveBridgeHttpUrl(''), '');
+  assert.equal(deriveBridgeHttpUrl('ftp://invalid.example.test'), '');
+});
+
+test('parseSseEventBlock parses endpoint, multi-line data, and ignores heartbeats', () => {
+  assert.equal(parseSseEventBlock(': heartbeat'), null);
+  assert.equal(parseSseEventBlock(''), null);
+
+  assert.deepEqual(
+    parseSseEventBlock('event: endpoint\ndata: /mcp_server/messages?session_id=abc123'),
+    {
+      event: 'endpoint',
+      data: '/mcp_server/messages?session_id=abc123',
+    }
+  );
+
+  assert.deepEqual(
+    parseSseEventBlock('event: message\r\ndata: {"a":1}\r\ndata: {"b":2}'),
+    {
+      event: 'message',
+      data: '{"a":1}\n{"b":2}',
+    }
+  );
+});
+
+test('sanitizeMcpToolsForGemini strips unsupported keys, resolves $ref/anyOf, and fixes empty objects', () => {
+  const mcpTools = [
+    {
+      name: 'complex_tool',
+      description: 'Tests schema sanitization',
+      inputSchema: {
+        $schema: 'https://json-schema.org/draft/2020-12/schema',
+        type: 'object',
+        title: 'ComplexArgs',
+        additionalProperties: false,
+        $defs: {
+          Target: {
+            type: 'object',
+            title: 'TargetObj',
+            additionalProperties: false,
+            properties: {
+              id: { type: 'integer', default: 1, minimum: 0, maximum: 99 },
+            },
+            required: ['id', 'nonexistent_key'],
+          },
+          CycleA: { $ref: '#/$defs/CycleB' },
+          CycleB: { $ref: '#/$defs/CycleA' },
+        },
+        properties: {
+          target: { $ref: '#/$defs/Target', description: 'Resolved target' },
+          nullableTag: {
+            description: 'Optional tag',
+            anyOf: [{ type: 'null' }, { type: 'string', enum: ['fast', 'deep'] }],
+          },
+          bareArray: { type: 'array', minItems: 1 },
+          freeFormParams: {
+            type: 'object',
+            description: 'Arbitrary params',
+            properties: {},
+            additionalProperties: true,
+          },
+          cyclicField: { $ref: '#/$defs/CycleA', description: 'Guard cycle' },
+        },
+        required: ['target', 'ghost_required'],
+      },
+    },
+    {
+      name: 'zero_arg_tool',
+      description: '',
+      inputSchema: {
+        type: 'object',
+        properties: {},
+      },
+    },
+  ];
+
+  const geminiTools = sanitizeMcpToolsForGemini(mcpTools);
+  assert.equal(geminiTools.length, 1);
+  const decls = geminiTools[0].functionDeclarations;
+  assert.equal(decls.length, 2);
+
+  const complex = decls[0];
+  assert.equal(complex.name, 'complex_tool');
+  assert.equal(complex.parameters.type, 'object');
+  assert.deepEqual(complex.parameters.required, ['target']);
+  assert.equal(complex.parameters.$schema, undefined);
+  assert.equal(complex.parameters.additionalProperties, undefined);
+  assert.equal(complex.parameters.title, undefined);
+
+  // Resolved $ref with outer description and cleaned nested required/default/title
+  assert.deepEqual(complex.parameters.properties.target, {
+    type: 'object',
+    description: 'Resolved target',
+    properties: {
+      id: { type: 'integer', minimum: 0, maximum: 99 },
+    },
+    required: ['id'],
+  });
+
+  // Collapsed anyOf picking first non-null branch
+  assert.deepEqual(complex.parameters.properties.nullableTag, {
+    type: 'string',
+    description: 'Optional tag',
+    enum: ['fast', 'deep'],
+  });
+
+  // Array without items defaults to string items
+  assert.deepEqual(complex.parameters.properties.bareArray, {
+    type: 'array',
+    items: { type: 'string' },
+  });
+
+  // Empty object omits empty properties: {}
+  assert.deepEqual(complex.parameters.properties.freeFormParams, {
+    type: 'object',
+    description: 'Arbitrary params',
+  });
+  assert.equal('properties' in complex.parameters.properties.freeFormParams, false);
+
+  // Cyclic $ref safely falls back to string without stack overflow
+  assert.deepEqual(complex.parameters.properties.cyclicField, {
+    type: 'string',
+    description: 'Guard cycle',
+  });
+
+  // Zero-arg tool omits empty parameters block and fills default description
+  const zeroArg = decls[1];
+  assert.equal(zeroArg.name, 'zero_arg_tool');
+  assert.equal(zeroArg.description, 'No description provided');
+  assert.equal(zeroArg.parameters, undefined);
+
+  // Array nullable type normalization
+  assert.deepEqual(sanitizeSchemaNode({ type: ['null', 'boolean'], default: false }), {
+    type: 'boolean',
+  });
+});
+
+test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update, and turn sync', async () => {
+  const expectedToken = 'test-bridge-secret';
+  const receivedAuthHeaders = [];
+  const receivedRpcMethods = [];
+  let receivedTurnsBody = null;
+  let sseRes = null;
+
+  const server = http.createServer((req, res) => {
+    receivedAuthHeaders.push(req.headers.authorization || '');
+    if (req.headers.authorization !== `Bearer ${expectedToken}`) {
+      res.writeHead(401, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ detail: 'Unauthorized' }));
+      return;
+    }
+
+    const url = new URL(req.url, 'http://127.0.0.1');
+
+    if (req.method === 'GET' && url.pathname === '/mcp_server/sse') {
+      sseRes = res;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('event: endpoint\ndata: /mcp_server/messages?session_id=sess-42\n\n');
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/mcp_server/messages') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const msg = JSON.parse(body);
+        receivedRpcMethods.push(msg.method);
+        res.writeHead(202);
+        res.end();
+
+        if (!sseRes || msg.id === undefined) return;
+
+        let reply;
+        if (msg.method === 'initialize') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: '2024-11-05',
+              serverInfo: { name: 'pax-fleet-bridge', bridge_name: 'test-bridge' },
+              instructions: 'Use browser_inspect for active tab inspection.',
+            },
+          };
+        } else if (msg.method === 'tools/list') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [
+                {
+                  name: 'browser_status',
+                  description: 'Check connected browsers',
+                  inputSchema: {
+                    type: 'object',
+                    additionalProperties: false,
+                    properties: {
+                      include_tabs: { type: 'boolean', default: true },
+                    },
+                  },
+                },
+              ],
+            },
+          };
+        } else if (msg.method === 'tools/call') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              isError: false,
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ connected: 1, argsEcho: msg.params.arguments }),
+                },
+              ],
+            },
+          };
+        }
+
+        if (reply) {
+          sseRes.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && url.pathname === '/api/v1/context/turns') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        receivedTurnsBody = JSON.parse(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ stored: receivedTurnsBody.turns.length }));
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  const fleetUpdates = [];
+  const client = new McpSseClient({
+    httpUrl: baseUrl,
+    token: expectedToken,
+    autoReconnect: false,
+    onFleetUpdate: (u) => fleetUpdates.push(u),
+  });
+
+  try {
+    const ok = await client.connect();
+    assert.equal(ok, true);
+    assert.equal(client.isConnected, true);
+    assert.equal(client.instructions, 'Use browser_inspect for active tab inspection.');
+    assert.equal(client.tools.length, 1);
+    assert.equal(client.geminiTools[0].functionDeclarations[0].name, 'browser_status');
+    assert.deepEqual(receivedRpcMethods, ['initialize', 'notifications/initialized', 'tools/list']);
+
+    // Execute tools/call
+    const callRes = await client.callTool('browser_status', { include_tabs: true });
+    assert.equal(callRes.isError, false);
+    assert.deepEqual(callRes.response, { connected: 1, argsEcho: { include_tabs: true } });
+
+    // Server pushes spontaneous notifications/fleet_update
+    sseRes.write(
+      `event: message\ndata: ${JSON.stringify({
+        jsonrpc: '2.0',
+        method: 'notifications/fleet_update',
+        params: {
+          job_id: 'job-99',
+          handle: '#3',
+          agent: 'agy',
+          status: 'completed',
+          summary: 'PR merged cleanly.',
+        },
+      })}\n\n`
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(fleetUpdates.length, 1);
+    assert.equal(fleetUpdates[0].agent, 'agy');
+    assert.equal(fleetUpdates[0].handle, '#3');
+    assert.equal(fleetUpdates[0].summary, 'PR merged cleanly.');
+    assert.match(fleetUpdates[0].voiceText, /\[Fleet update \| agy #3 \(completed\)\]/);
+
+    // Sync turns to /api/v1/context/turns
+    const syncRes = await syncContextTurns({
+      httpUrl: baseUrl,
+      token: expectedToken,
+      sessionId: 'browser-sess-1',
+      turns: [
+        { id: 't1', role: 'user', text: 'Check the PR', ts: 1700000000000 },
+        { id: 't2', role: 'assistant', text: 'Checking now.', ts: 1700000001000 },
+      ],
+      enabled: true,
+    });
+    assert.equal(syncRes.ok, true);
+    assert.equal(syncRes.stored, 2);
+    assert.equal(receivedTurnsBody.session_id, 'browser-sess-1');
+    assert.equal(receivedTurnsBody.turns.length, 2);
+    assert.equal(receivedTurnsBody.turns[0].ts, 1700000000);
+
+    // Disabled sync skips cleanly without throwing
+    const skipped = await syncContextTurns({
+      httpUrl: baseUrl,
+      token: expectedToken,
+      turns: [{ role: 'user', text: 'Private' }],
+      enabled: false,
+    });
+    assert.equal(skipped.ok, false);
+    assert.equal(skipped.skipped, 'disabled');
+
+    // Every request carried Bearer auth
+    assert.ok(receivedAuthHeaders.every((h) => h === `Bearer ${expectedToken}`));
+  } finally {
+    client.close();
+    if (sseRes) sseRes.end();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});

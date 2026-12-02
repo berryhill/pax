@@ -44,6 +44,7 @@ export class BridgeClient {
 
     this.settings = {
       bridgeUrl: DEFAULT_BRIDGE_URL,
+      httpUrl: '',
       token: '',
       autoConnect: true,
       streamEvents: true,
@@ -145,6 +146,7 @@ export class BridgeClient {
 
       this.settings = {
         bridgeUrl: saved.bridgeUrl || defaults.bridgeUrl || DEFAULT_BRIDGE_URL,
+        httpUrl: saved.httpUrl !== undefined ? saved.httpUrl : defaults.httpUrl || '',
         token: saved.token !== undefined ? saved.token : defaults.token || '',
         autoConnect: saved.autoConnect !== undefined ? Boolean(saved.autoConnect) : defaults.autoConnect !== false,
         streamEvents: saved.streamEvents !== undefined ? Boolean(saved.streamEvents) : defaults.streamEvents !== false,
@@ -201,6 +203,7 @@ export class BridgeClient {
     this.settings = {
       ...this.settings,
       ...(patch.bridgeUrl !== undefined ? { bridgeUrl: String(patch.bridgeUrl).trim() } : {}),
+      ...(patch.httpUrl !== undefined ? { httpUrl: String(patch.httpUrl).trim() } : {}),
       ...(patch.token !== undefined ? { token: String(patch.token) } : {}),
       ...(patch.autoConnect !== undefined ? { autoConnect: Boolean(patch.autoConnect) } : {}),
       ...(patch.streamEvents !== undefined ? { streamEvents: Boolean(patch.streamEvents) } : {}),

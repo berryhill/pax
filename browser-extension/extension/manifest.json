@@ -1,9 +1,10 @@
 {
   "manifest_version": 3,
-  "name": "Pax Bridge Control (PoC)",
-  "version": "0.4.0",
-  "description": "Connects this browser to the Pax Bridge over WebSocket for full remote browser automation and inspection.",
+  "name": "Pax Bridge Control",
+  "version": "0.5.0",
+  "description": "Persistent Pax Side Panel with turn-based text chat, pure Gemini Live voice, and full Pax Fleet Bridge browser automation.",
   "permissions": [
+    "sidePanel",
     "tabs",
     "activeTab",
     "windows",
@@ -24,13 +25,23 @@
     "service_worker": "background.js",
     "type": "module"
   },
+  "side_panel": {
+    "default_path": "sidepanel/sidepanel.html"
+  },
   "action": {
-    "default_title": "Pax Bridge Control",
-    "default_popup": "popup/popup.html",
+    "default_title": "Pax Side Panel",
     "default_icon": {
       "16": "icons/icon16.png",
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
+    }
+  },
+  "commands": {
+    "_execute_action": {
+      "suggested_key": {
+        "default": "Alt+P"
+      },
+      "description": "Toggle the Pax Side Panel"
     }
   },
   "icons": {

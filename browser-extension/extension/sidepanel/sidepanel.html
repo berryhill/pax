@@ -1,0 +1,252 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pax Side Panel</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body>
+    <div class="app-shell">
+      <header class="topbar">
+        <div class="topbar-left">
+          <span id="headerOrb" class="header-orb orb-idle" title="Voice status"></span>
+          <div class="brand-wrap">
+            <h1>Pax</h1>
+            <div class="status-pills">
+              <span class="status-pill" id="mcpPill" title="Pax Bridge MCP SSE status">
+                <span id="mcpDot" class="dot dot-disconnected"></span>
+                <span>MCP</span>
+              </span>
+              <span class="status-pill" id="wsPill" title="Browser extension WebSocket status">
+                <span id="wsDot" class="dot dot-disconnected"></span>
+                <span>Ext</span>
+              </span>
+            </div>
+          </div>
+        </div>
+
+        <div class="topbar-right">
+          <nav class="tab-switcher" aria-label="Side panel sections">
+            <button id="tabChatBtn" class="tab-btn active" type="button">Chat</button>
+            <button id="tabSettingsBtn" class="tab-btn" type="button">Bridge</button>
+          </nav>
+          <button id="clearChatBtn" class="icon-btn" type="button" title="Clear conversation">
+            Clear
+          </button>
+        </div>
+      </header>
+
+      <!-- CHAT TAB -->
+      <main id="chatTab" class="tab-panel active">
+        <div id="chatBanner" class="banner hidden"></div>
+
+        <section id="timeline" class="timeline" aria-live="polite"></section>
+
+        <section id="voiceStrip" class="voice-strip hidden">
+          <div class="voice-strip-left">
+            <span id="voiceOrb" class="voice-orb"></span>
+            <div>
+              <div id="voiceStateLabel" class="voice-state-label">Listening...</div>
+              <div id="voiceModelLabel" class="voice-model-sub"></div>
+            </div>
+          </div>
+          <div class="voice-strip-actions">
+            <button id="muteVoiceBtn" class="btn btn-secondary btn-sm" type="button">Mute</button>
+            <button id="endVoiceBtn" class="btn btn-danger btn-sm" type="button">End</button>
+          </div>
+        </section>
+
+        <footer class="composer-wrap">
+          <div class="context-bar">
+            <button
+              id="includeTabBtn"
+              class="context-chip"
+              type="button"
+              aria-pressed="false"
+              title="Attach active tab metadata and compact page snapshot to prompts"
+            >
+              <span class="chip-dot"></span>
+              <span class="chip-prefix">Include active tab:</span>
+              <span id="activeTabLabel" class="chip-label">Detecting tab...</span>
+            </button>
+          </div>
+
+          <div class="composer">
+            <textarea
+              id="chatInput"
+              rows="1"
+              placeholder="Ask Pax anything..."
+              aria-label="Message Pax"
+            ></textarea>
+            <div class="composer-actions">
+              <button
+                id="voiceBtn"
+                class="btn-circle btn-voice"
+                type="button"
+                title="Start Gemini Live voice"
+                aria-label="Toggle Gemini Live voice"
+              >
+                Mic
+              </button>
+              <button
+                id="stopGenBtn"
+                class="btn-circle btn-danger hidden"
+                type="button"
+                title="Stop generation"
+                aria-label="Stop generation"
+              >
+                Stop
+              </button>
+              <button
+                id="sendBtn"
+                class="btn-circle btn-primary"
+                type="button"
+                title="Send message"
+                aria-label="Send message"
+              >
+                Send
+              </button>
+            </div>
+          </div>
+        </footer>
+      </main>
+
+      <!-- BRIDGE / SETTINGS TAB -->
+      <main id="settingsTab" class="tab-panel settings-panel">
+        <section class="card">
+          <div class="card-header">
+            <h2>Chat &amp; Voice (Gemini)</h2>
+            <span id="chatSettingsSaved" class="saved-hint hidden">Saved</span>
+          </div>
+
+          <div class="field">
+            <label for="geminiApiKey">Gemini API Key <span class="muted">(stored locally in Chrome)</span></label>
+            <input id="geminiApiKey" type="password" placeholder="AIza..." autocomplete="off" />
+          </div>
+
+          <div class="field">
+            <label for="textModel">Text Chat Model</label>
+            <input id="textModel" type="text" placeholder="gemini-2.5-flash" />
+          </div>
+
+          <div class="field-row">
+            <div class="field">
+              <label for="liveModelSelect">Live Audio Model</label>
+              <select id="liveModelSelect">
+                <option value="gemini-3.1-flash-live-preview">gemini-3.1-flash-live-preview</option>
+                <option value="gemini-2.5-flash-native-audio-preview-12-2025">
+                  gemini-2.5-flash-native-audio-preview-12-2025
+                </option>
+                <option value="custom">Custom...</option>
+              </select>
+            </div>
+
+            <div class="field">
+              <label for="voiceName">Voice</label>
+              <select id="voiceName">
+                <option value="Kore">Kore</option>
+                <option value="Aoede">Aoede</option>
+                <option value="Puck">Puck</option>
+                <option value="Charon">Charon</option>
+                <option value="Fenrir">Fenrir</option>
+                <option value="Zephyr">Zephyr</option>
+                <option value="Leda">Leda</option>
+                <option value="Orus">Orus</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="customLiveModelWrap" class="field hidden">
+            <label for="liveModelCustom">Custom Live Model ID</label>
+            <input id="liveModelCustom" type="text" placeholder="gemini-3.1-flash-live-preview" />
+          </div>
+
+          <div class="toggles">
+            <label class="checkbox">
+              <input id="memorySync" type="checkbox" checked />
+              <span>Sync turns to Pax shared memory (/api/v1/context/turns)</span>
+            </label>
+          </div>
+
+          <div class="actions">
+            <button id="saveChatSettingsBtn" class="btn btn-primary" type="button">
+              Save Chat &amp; Voice Settings
+            </button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div class="bridge-title-row">
+              <span id="bridgeStatusDot" class="dot dot-disconnected"></span>
+              <h2>Pax Bridge</h2>
+              <span id="clientId" class="sub">pax-ext-...</span>
+            </div>
+            <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
+          </div>
+
+          <div id="bridgeErrorBanner" class="error-banner hidden"></div>
+
+          <div class="field">
+            <label for="bridgeUrl">Bridge WebSocket URL</label>
+            <input id="bridgeUrl" type="text" placeholder="ws://127.0.0.1:8765/ws/extension" />
+          </div>
+
+          <div class="field">
+            <label for="bridgeHttpUrl">
+              Bridge HTTP URL Override <span class="muted">(optional)</span>
+            </label>
+            <input id="bridgeHttpUrl" type="text" placeholder="Auto-derived from WebSocket URL" />
+            <div id="derivedHttpPreview" class="field-hint"></div>
+          </div>
+
+          <div class="field">
+            <label for="token">Bearer Token <span class="muted">(FLEET_BEARER_TOKEN)</span></label>
+            <input id="token" type="password" placeholder="Paste FLEET_BEARER_TOKEN from bridge/.env" />
+          </div>
+
+          <div class="toggles">
+            <label class="checkbox">
+              <input id="autoConnect" type="checkbox" />
+              <span>Auto-connect</span>
+            </label>
+            <label class="checkbox">
+              <input id="streamEvents" type="checkbox" />
+              <span>Stream events</span>
+            </label>
+          </div>
+
+          <div class="actions">
+            <button id="saveBridgeBtn" class="btn btn-secondary" type="button">Save</button>
+            <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Connect</button>
+            <button id="reconnectBridgeBtn" class="btn btn-secondary" type="button">Reconnect</button>
+          </div>
+
+          <div class="mcp-status-row">
+            <div id="mcpStatusText" class="muted">MCP SSE: disconnected</div>
+            <button id="reconnectMcpBtn" class="btn-link" type="button">Reconnect MCP</button>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>CDP Debugger Sessions</h2>
+            <button id="detachAllBtn" class="btn-link hidden" type="button">Detach all</button>
+          </div>
+          <div id="attachedList" class="attached-list empty">No active debugger attachments</div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Activity Log</h2>
+            <span id="metaStats" class="muted"></span>
+          </div>
+          <div id="logList" class="log-list"></div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="sidepanel.js"></script>
+  </body>
+</html>

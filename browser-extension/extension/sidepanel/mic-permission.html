@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Pax Microphone Permission</title>
+    <link rel="stylesheet" href="sidepanel.css" />
+  </head>
+  <body class="mic-helper-body">
+    <main class="mic-helper-card">
+      <h1>Enable Microphone for Pax Voice</h1>
+      <p id="micStatus" class="mic-helper-status">
+        Requesting microphone access so Pax Side Panel can stream live voice to Gemini Live...
+      </p>
+      <div class="actions">
+        <button id="grantBtn" class="btn btn-primary" type="button">Grant Microphone Access</button>
+        <button id="closeBtn" class="btn btn-secondary" type="button">Close</button>
+      </div>
+    </main>
+    <script type="module" src="mic-permission.js"></script>
+  </body>
+</html>
