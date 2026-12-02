@@ -43,6 +43,18 @@ class TalkDockStateReducerTest {
     }
 
     @Test
+    fun reconnectingMapsToExecutingOrbAndShowsAttemptCounter() {
+        val model = TalkDockStateReducer.reduce(UiState.Reconnecting(attempt = 2, maxAttempts = 5, reason = "network"))
+        assertEquals(PaxOrbView.VisualState.EXECUTING, model.orbState)
+        assertEquals("RECONNECTING · 2/5", model.statusKicker)
+        assertEquals("END", model.primaryButtonLabel)
+        assertTrue(model.primaryButtonEnabled)
+        assertTrue(model.isCallActive)
+        assertFalse(model.showBargeIn)
+        assertFalse(model.showRetryButton)
+    }
+
+    @Test
     fun errorMapsToDormantOrbAndShowsRetry() {
         val model = TalkDockStateReducer.reduce(UiState.Error("network down"))
         assertEquals(PaxOrbView.VisualState.DORMANT, model.orbState)

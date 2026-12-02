@@ -18,7 +18,25 @@ import uk.co.mrsheep.halive.services.mcp.McpTool
  * Domain types (ToolCall, ToolResponse, TranscriptInfo) are defined in
  * [ConversationTypes.kt] and are provider-agnostic.
  */
+/**
+ * Connection lifecycle events emitted by a [ConversationService] during an active session.
+ */
+sealed class SessionConnectionState {
+    object Connected : SessionConnectionState()
+    data class Reconnecting(
+        val attempt: Int,
+        val maxAttempts: Int,
+        val reason: String = ""
+    ) : SessionConnectionState()
+    data class Failed(val reason: String) : SessionConnectionState()
+}
+
 interface ConversationService {
+
+    /**
+     * Optional listener for live connection/reconnection/failure state changes during an active session.
+     */
+    fun setConnectionStateListener(listener: ((SessionConnectionState) -> Unit)?) {}
 
     /**
      * Initialize the service with tools and configuration.

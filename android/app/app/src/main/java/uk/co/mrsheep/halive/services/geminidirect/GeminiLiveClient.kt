@@ -235,6 +235,18 @@ class GeminiLiveClient(
      */
     fun isConnected(): Boolean = isConnected
 
+    private fun emitCriticalMessage(message: ServerMessage) {
+        if (!messageFlow.tryEmit(message)) {
+            scope.launch {
+                try {
+                    messageFlow.emit(message)
+                } catch (e: Exception) {
+                    Log.w(TAG, "Failed to emit critical ${message.javaClass.simpleName}: ${e.message}")
+                }
+            }
+        }
+    }
+
     private fun notifyUnexpectedDisconnect(ws: WebSocket, code: Int, reason: String) {
         if (ws !== this.webSocket || intentionalClose) return
         synchronized(disconnectLock) {
@@ -243,7 +255,7 @@ class GeminiLiveClient(
         }
         isConnected = false
         Log.w(TAG, "WebSocket dropped unexpectedly (code=$code, reason=$reason) — signaling reconnect")
-        messageFlow.tryEmit(ServerMessage.Disconnected(code = code, reason = reason))
+        emitCriticalMessage(ServerMessage.Disconnected(code = code, reason = reason))
     }
 
     // --- WebSocketListener Implementation ---
@@ -287,9 +299,10 @@ class GeminiLiveClient(
                     }
                 }
             }
-            // Use tryEmit for non-suspending emission - no coroutine overhead
-            // This ensures message ordering and reduces latency
-            if (!messageFlow.tryEmit(message)) {
+            // Guarantee delivery of critical lifecycle control frames even if audio traffic fills the buffer
+            if (message is ServerMessage.GoAway || message is ServerMessage.SetupComplete) {
+                emitCriticalMessage(message)
+            } else if (!messageFlow.tryEmit(message)) {
                 Log.w(TAG, "Message flow buffer full, dropping message")
                 debugLog("Drop", "Message buffer full - DROPPED ${message.javaClass.simpleName} (audio may skip)", success = false)
             }
@@ -328,8 +341,10 @@ class GeminiLiveClient(
                     Log.v(TAG, "Received binary Content (${bytes.size} bytes)")
                 }
             }
-            // Use tryEmit for non-suspending emission - no coroutine overhead
-            if (!messageFlow.tryEmit(message)) {
+            // Guarantee delivery of critical lifecycle control frames even if audio traffic fills the buffer
+            if (message is ServerMessage.GoAway || message is ServerMessage.SetupComplete) {
+                emitCriticalMessage(message)
+            } else if (!messageFlow.tryEmit(message)) {
                 Log.w(TAG, "Message flow buffer full, dropping binary message")
                 debugLog("Drop", "Message buffer full - DROPPED binary ${message.javaClass.simpleName} (audio may skip)", success = false)
             }

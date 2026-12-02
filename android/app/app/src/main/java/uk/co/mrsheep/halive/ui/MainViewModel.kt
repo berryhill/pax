@@ -42,6 +42,7 @@ sealed class UiState {
     object ReadyToTalk : UiState()           // Everything initialized, ready to start chat
     object Initializing : UiState()          // Initializing Gemini model when starting chat
     object ChatActive : UiState()            // Chat session is active (listening or executing)
+    data class Reconnecting(val attempt: Int, val maxAttempts: Int, val reason: String = "") : UiState()
     data class ExecutingAction(val tool: String) : UiState()       // Executing a Home Assistant action
     data class Error(val message: String) : UiState()
 }
