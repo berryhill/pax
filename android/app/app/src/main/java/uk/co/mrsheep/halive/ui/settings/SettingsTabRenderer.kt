@@ -24,6 +24,7 @@ import com.meta.wearable.dat.core.types.PermissionStatus
 import com.meta.wearable.dat.core.types.RegistrationState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonElement
@@ -51,6 +52,8 @@ import uk.co.mrsheep.halive.core.WakeWordConfig
 import uk.co.mrsheep.halive.core.WakeWordRuntime
 import uk.co.mrsheep.halive.services.bridge.BridgeConfigFieldSchema
 import uk.co.mrsheep.halive.services.bridge.BridgeConfigSnapshot
+import uk.co.mrsheep.halive.services.bridge.BridgeHealthResult
+import uk.co.mrsheep.halive.services.bridge.BridgeUpdateStatus
 import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 import uk.co.mrsheep.halive.services.glasses.MetaWearablesSdkCameraBridge
 import uk.co.mrsheep.halive.ui.DebugLogsBottomSheet
@@ -633,11 +636,154 @@ class SettingsTabRenderer(
                 val testStatusText = TextView(context).apply {
                     textSize = 11f
                     visibility = android.view.View.GONE
-                    setPadding(0, 0, 0, 4)
+                    setPadding(0, 0, 0, 2)
                 }
                 itemBox.addView(testStatusText)
 
-                // Auto-probe live health for enabled machines
+                val versionStatusText = TextView(context).apply {
+                    textSize = 11f
+                    visibility = android.view.View.GONE
+                    setPadding(0, 0, 0, 2)
+                }
+                itemBox.addView(versionStatusText)
+
+                val updateBadgeText = TextView(context).apply {
+                    textSize = 11f
+                    visibility = android.view.View.GONE
+                    setPadding(0, 0, 0, 4)
+                }
+                itemBox.addView(updateBadgeText)
+
+                var latestHealth: BridgeHealthResult? = null
+                var latestUpdateStatus: BridgeUpdateStatus? = null
+
+                val updateBtn = MaterialButton(context).apply {
+                    text = "Update"
+                    isAllCaps = false
+                    textSize = 11f
+                    minWidth = 0
+                    visibility = android.view.View.GONE
+                    layoutParams = LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT,
+                        LinearLayout.LayoutParams.WRAP_CONTENT
+                    ).apply { marginEnd = (6 * context.resources.displayMetrics.density).toInt() }
+                }
+
+                fun formatVersionLine(h: BridgeHealthResult): String? {
+                    val ver = h.serverVersion?.takeIf { it.isNotBlank() } ?: return null
+                    val sha = h.gitSha?.take(7)?.takeIf { it.isNotBlank() }
+                    val dirty = if (h.gitDirty) " (dirty)" else ""
+                    val chan = h.updateChannel?.takeIf { it.isNotBlank() }?.let { " · $it" } ?: ""
+                    val extSuffix = if (h.browserExtensions.isNotEmpty()) {
+                        val extVers = h.browserExtensions.joinToString(",") { "v${it.extensionVersion}" }
+                        " · Chrome $extVers"
+                    } else {
+                        ""
+                    }
+                    return buildString {
+                        append("v").append(ver)
+                        if (sha != null) append(" · ").append(sha)
+                        append(dirty).append(chan).append(extSuffix)
+                    }
+                }
+
+                fun applyUpdateStatusUi(st: BridgeUpdateStatus) {
+                    latestUpdateStatus = st
+                    val verSha = buildString {
+                        if (st.currentVersion.isNotBlank()) append("v").append(st.currentVersion)
+                        st.currentSha?.take(7)?.takeIf { it.isNotBlank() }?.let {
+                            if (isNotEmpty()) append(" · ")
+                            append(it)
+                        }
+                        if (st.gitDirty) append(" (dirty)")
+                        append(" · ").append(st.updateChannel)
+                    }
+                    if (verSha.isNotBlank()) {
+                        versionStatusText.visibility = android.view.View.VISIBLE
+                        versionStatusText.text = verSha
+                    }
+                    when {
+                        st.updateAvailable -> {
+                            updateBadgeText.visibility = android.view.View.VISIBLE
+                            val behindLabel = if (st.commitsBehind > 0) {
+                                " · ${st.commitsBehind} commit${if (st.commitsBehind == 1) "" else "s"} behind"
+                            } else {
+                                ""
+                            }
+                            val targetLabel = st.latestVersion.takeIf { it.isNotBlank() }?.let { " → v$it" } ?: ""
+                            updateBadgeText.text = "Update available$behindLabel$targetLabel"
+                            updateBtn.visibility = android.view.View.VISIBLE
+                            updateBtn.text = "Update"
+                        }
+                        st.extensionsStale -> {
+                            updateBadgeText.visibility = android.view.View.VISIBLE
+                            updateBadgeText.text = "Chrome extension stale (repo v${st.repoExtensionVersion ?: "?"}) — reload available"
+                            updateBtn.visibility = android.view.View.VISIBLE
+                            updateBtn.text = "Reload Ext"
+                        }
+                        else -> {
+                            updateBadgeText.visibility = android.view.View.VISIBLE
+                            updateBadgeText.text = st.summary.ifBlank { "Up to date" }
+                            updateBtn.visibility = android.view.View.GONE
+                        }
+                    }
+                }
+
+                fun runUpdateCheck(refresh: Boolean) {
+                    updateBadgeText.visibility = android.view.View.VISIBLE
+                    updateBadgeText.text = if (refresh) "Checking for updates..." else "Checking update status..."
+                    scope.launch {
+                        val client = app.createBridgeClient(bridge)
+                        client.getBridgeUpdateStatus(refresh = refresh).onSuccess { st ->
+                            applyUpdateStatusUi(st)
+                        }.onFailure { err ->
+                            if (refresh) {
+                                updateBadgeText.visibility = android.view.View.VISIBLE
+                                updateBadgeText.text = "Update check failed: ${err.message}"
+                            } else {
+                                updateBadgeText.visibility = android.view.View.GONE
+                            }
+                        }
+                    }
+                }
+
+                fun bindHealth(h: BridgeHealthResult, liveSuffix: String = "") {
+                    latestHealth = h
+                    testStatusText.visibility = android.view.View.VISIBLE
+                    testStatusText.text = "Online (${h.latencyMs}ms)$liveSuffix · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
+                    formatVersionLine(h)?.let { line ->
+                        versionStatusText.visibility = android.view.View.VISIBLE
+                        versionStatusText.text = line
+                    }
+                }
+
+                updateBtn.setOnClickListener {
+                    val status = latestUpdateStatus
+                    if (status == null) {
+                        runUpdateCheck(refresh = true)
+                        return@setOnClickListener
+                    }
+                    showBridgeUpdateConfirmDialog(
+                        bridge = bridge,
+                        app = app,
+                        status = status,
+                        previousSha = latestHealth?.gitSha ?: status.currentSha,
+                        onProgress = { msg ->
+                            updateBadgeText.visibility = android.view.View.VISIBLE
+                            updateBadgeText.text = msg
+                        },
+                        onCompleted = { newHealth ->
+                            if (newHealth != null) {
+                                bindHealth(newHealth)
+                                runUpdateCheck(refresh = true)
+                            } else {
+                                render(container)
+                            }
+                        }
+                    )
+                }
+
+                // Auto-probe live health & cached update status for enabled machines
                 if (bridge.enabled) {
                     testStatusText.visibility = android.view.View.VISIBLE
                     testStatusText.text = if (isConnectedLive) "Connected (live MCP) · probing /health..." else "Checking /health..."
@@ -645,7 +791,10 @@ class SettingsTabRenderer(
                         val client = app.createBridgeClient(bridge)
                         client.testHealth().onSuccess { h ->
                             val liveSuffix = if (isConnectedLive) " · MCP live" else ""
-                            testStatusText.text = "Online (${h.latencyMs}ms)$liveSuffix · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
+                            bindHealth(h, liveSuffix)
+                            if (h.ok) {
+                                runUpdateCheck(refresh = false)
+                            }
                         }.onFailure { err ->
                             testStatusText.text = "Offline: ${err.message}"
                         }
@@ -659,7 +808,7 @@ class SettingsTabRenderer(
                     scope.launch {
                         val client = app.createBridgeClient(bridge)
                         client.testHealth().onSuccess { h ->
-                            testStatusText.text = "Online (${h.latencyMs}ms) · jobs=${h.activeJobs} · skills=${h.skillsIndexed}"
+                            bindHealth(h)
                         }.onFailure { err ->
                             testStatusText.text = "Offline: ${err.message}"
                         }
@@ -673,12 +822,204 @@ class SettingsTabRenderer(
                 }.apply { isEnabled = !locked })
 
                 itemBox.addView(actionRow)
+
+                val updateRow = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    setPadding(0, 2, 0, 0)
+                }
+                updateRow.addView(smallBtn("Check Updates") {
+                    runUpdateCheck(refresh = true)
+                })
+                updateRow.addView(updateBtn)
+                itemBox.addView(updateRow)
+
                 col.addView(itemBox)
             }
         }
 
         machinesCard.addView(col)
         container.addView(machinesCard)
+    }
+
+    private fun showBridgeUpdateConfirmDialog(
+        bridge: FleetConfig.PairedBridge,
+        app: HAGeminiApp,
+        status: BridgeUpdateStatus,
+        previousSha: String?,
+        onProgress: (String) -> Unit,
+        onCompleted: (BridgeHealthResult?) -> Unit
+    ) {
+        val label = bridge.name.ifBlank { bridge.bridgeId }
+        val hardBlockers = status.blockingReasons.filter {
+            it in setOf("not_a_git_repo", "git_dirty", "non_main_branch")
+        }
+        val activeWarning = status.activeJobs > 0 || status.activeRooms > 0
+
+        val layout = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(40, 20, 40, 12)
+        }
+
+        val currentLabel = buildString {
+            append("v").append(status.currentVersion.ifBlank { "?" })
+            status.currentSha?.take(7)?.let { append(" (").append(it).append(")") }
+        }
+        val targetLabel = buildString {
+            append("v").append(status.latestVersion.ifBlank { status.currentVersion.ifBlank { "?" } })
+            status.latestSha?.take(7)?.let { append(" (").append(it).append(")") }
+            status.targetRef?.let { append(" · ").append(it) }
+        }
+
+        val details = buildString {
+            append("Current: ").append(currentLabel).append("\n")
+            append("Target: ").append(targetLabel).append("\n")
+            append("Channel: ").append(status.updateChannel)
+            if (status.commitsBehind > 0) {
+                append(" (").append(status.commitsBehind).append(" behind)")
+            }
+            if (status.recentCommits.isNotEmpty()) {
+                append("\n\nRecent changes:\n")
+                status.recentCommits.take(4).forEach { append("• ").append(it).append("\n") }
+            }
+            if (hardBlockers.isNotEmpty()) {
+                append("\nBlocked: ").append(hardBlockers.joinToString(", "))
+                append("\nResolve local repo state on ").append(label).append(" before updating.")
+            } else if (activeWarning) {
+                append("\nWarning: ")
+                append("${status.activeJobs} active job(s), ${status.activeRooms} active room(s).")
+                append(" Restarting interrupts in-flight tasks.")
+            }
+        }
+
+        layout.addView(TextView(context).apply {
+            text = details.trim()
+            textSize = 12f
+            setPadding(0, 0, 0, 10)
+        })
+
+        val reloadExtSwitch = SwitchMaterial(context).apply {
+            val extCount = status.browserExtensions.size
+            text = if (extCount > 0) {
+                "Reload connected Chrome extension ($extCount connected)"
+            } else {
+                "Reload connected Chrome extension"
+            }
+            isChecked = true
+        }
+        layout.addView(reloadExtSwitch)
+
+        val forceSwitch = SwitchMaterial(context).apply {
+            text = "Force update despite active jobs/rooms"
+            isChecked = false
+            visibility = if (activeWarning && hardBlockers.isEmpty()) View.VISIBLE else View.GONE
+        }
+        layout.addView(forceSwitch)
+
+        val dialogBuilder = AlertDialog.Builder(context)
+            .setTitle("Update $label?")
+            .setView(layout)
+            .setNegativeButton("Cancel", null)
+
+        if (hardBlockers.isEmpty()) {
+            dialogBuilder.setPositiveButton("Update & Restart") { _, _ ->
+                if (activeWarning && !forceSwitch.isChecked) {
+                    Toast.makeText(
+                        context,
+                        "Enable 'Force update' or wait for active jobs/rooms to finish.",
+                        Toast.LENGTH_LONG
+                    ).show()
+                    return@setPositiveButton
+                }
+                onProgress("Applying update on $label...")
+                scope.launch {
+                    val client = app.createBridgeClient(bridge)
+                    client.applyBridgeUpdate(
+                        force = forceSwitch.isChecked,
+                        reloadExtensions = reloadExtSwitch.isChecked,
+                        confirmed = true
+                    ).onSuccess { res ->
+                        when {
+                            res.restarting -> {
+                                onProgress("Restarting $label (polling /health)...")
+                                val updatedHealth = pollBridgeUntilOnline(
+                                    client = client,
+                                    previousSha = previousSha ?: res.fromSha,
+                                    expectedSha = res.toSha
+                                )
+                                if (updatedHealth != null) {
+                                    val newVer = updatedHealth.serverVersion ?: res.toVersion ?: "?"
+                                    val newSha = updatedHealth.gitSha?.take(7) ?: res.toSha ?: ""
+                                    onProgress("Updated to v$newVer${if (newSha.isNotBlank()) " · $newSha" else ""}")
+                                    Toast.makeText(context, "$label updated to v$newVer", Toast.LENGTH_LONG).show()
+                                    onCompleted(updatedHealth)
+                                } else {
+                                    onProgress("Restart triggered; waiting for $label to return online.")
+                                    Toast.makeText(
+                                        context,
+                                        "$label is restarting — tap Test in a moment.",
+                                        Toast.LENGTH_LONG
+                                    ).show()
+                                }
+                            }
+                            res.rolledBack -> {
+                                val errMsg = res.error ?: "Smoke test failed; rolled back automatically."
+                                onProgress("Rolled back: $errMsg")
+                                Toast.makeText(context, "$label update rolled back: $errMsg", Toast.LENGTH_LONG).show()
+                            }
+                            res.status == "up_to_date" -> {
+                                val reloadedNote = if (res.extensionsReloadedCount > 0) {
+                                    " (reloaded ${res.extensionsReloadedCount} Chrome ext)"
+                                } else {
+                                    ""
+                                }
+                                onProgress("Up to date$reloadedNote")
+                                Toast.makeText(context, "$label is already up to date$reloadedNote", Toast.LENGTH_SHORT).show()
+                                onCompleted(null)
+                            }
+                            else -> {
+                                val errMsg = res.error ?: res.message ?: "Update status: ${res.status}"
+                                onProgress(errMsg)
+                                Toast.makeText(context, "$label: $errMsg", Toast.LENGTH_LONG).show()
+                            }
+                        }
+                    }.onFailure { err ->
+                        onProgress("Update failed: ${err.message}")
+                        Toast.makeText(context, "Update failed: ${err.message}", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+        }
+
+        dialogBuilder.show()
+    }
+
+    private suspend fun pollBridgeUntilOnline(
+        client: FleetBridgeClient,
+        previousSha: String?,
+        expectedSha: String?,
+        maxAttempts: Int = 25,
+        intervalMs: Long = 1200L
+    ): BridgeHealthResult? {
+        delay(1200L)
+        var lastOnline: BridgeHealthResult? = null
+        repeat(maxAttempts) {
+            val health = client.testHealth().getOrNull()
+            if (health != null && health.ok) {
+                lastOnline = health
+                val sha = health.gitSha?.take(7)
+                if (expectedSha != null && sha != null && sha.equals(expectedSha.take(7), ignoreCase = true)) {
+                    return health
+                }
+                if (previousSha != null && sha != null && !sha.equals(previousSha.take(7), ignoreCase = true)) {
+                    return health
+                }
+                if (it >= 3) {
+                    return health
+                }
+            }
+            delay(intervalMs)
+        }
+        return lastOnline
     }
 
     private fun renderBridgeRuntimeConfigCard(
@@ -800,6 +1141,7 @@ class SettingsTabRenderer(
             "agy_timeout_sec",
             "hermes_run_budget_sec",
             "agy_effort",
+            "update_channel",
             "enable_agy",
             "enable_doer",
             "memory_chars",

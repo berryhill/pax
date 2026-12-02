@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pax Bridge Control (PoC)",
-  "version": "0.1.0",
+  "version": "0.4.0",
   "description": "Connects this browser to the Pax Bridge over WebSocket for full remote browser automation and inspection.",
   "permissions": [
     "tabs",

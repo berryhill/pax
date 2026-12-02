@@ -1,6 +1,6 @@
 [project]
 name = "pax-fleet-bridge"
-version = "0.1.0"
+version = "0.4.0"
 description = "Lightweight MCP SSE bridge for Pax (Gemini Live Android voice agent) connecting on-device tools, Hermes, and agy"
 requires-python = ">=3.11"
 dependencies = [

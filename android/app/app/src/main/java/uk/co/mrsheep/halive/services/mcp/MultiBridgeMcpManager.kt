@@ -12,6 +12,7 @@ import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -205,7 +206,7 @@ class MultiBridgeMcpManager(
         sb.append("You are connected directly to multiple machines at once: ")
         sb.append(connected.joinToString(", ") { "${it.displayName()} (bridge_id=${it.bridge.bridgeId})" })
         sb.append(".\n")
-        sb.append("- Tools like `list_agents`, `list_sessions`, `check_status`, `browser_status`, and `manage_skills(list|search)` automatically fan out across all connected bridges.\n")
+        sb.append("- Tools like `list_agents`, `list_sessions`, `check_status`, `browser_status`, `check_bridge_updates`, and `manage_skills(list|search)` automatically fan out across all connected bridges.\n")
         sb.append("- When dispatching a task or targeting an agent/browser on a specific machine (or if the same agent name exists on multiple machines), pass the optional `bridge` parameter (machine name or bridge_id).\n\n")
         for (slot in connected) {
             val inst = slot.endpoint.serverInstructions?.trim().orEmpty()
@@ -267,6 +268,14 @@ class MultiBridgeMcpManager(
             arguments
         }
 
+        // Intercept multi-bridge update fan-out / bridge="all" routing before single-slot resolution
+        if (name == "check_bridge_updates" && (explicitBridgeQuery == null || explicitBridgeQuery.equals("all", ignoreCase = true))) {
+            return fanOutCheckBridgeUpdates(connected, forwardedArgs)
+        }
+        if (name == "update_bridge" && explicitBridgeQuery.equals("all", ignoreCase = true)) {
+            return updateAllOutdatedBridges(connected, forwardedArgs)
+        }
+
         // If an explicit bridge target was requested, resolve it first
         if (explicitBridgeQuery != null) {
             val targetSlot = resolveSlotByQuery(connected, explicitBridgeQuery)
@@ -299,6 +308,8 @@ class MultiBridgeMcpManager(
             }
             "browser_status" -> fanOutBrowserStatus(connected, forwardedArgs)
             "browser_inspect", "browser_command" -> routeBrowserTool(connected, name, forwardedArgs)
+            "check_bridge_updates" -> fanOutCheckBridgeUpdates(connected, forwardedArgs)
+            "update_bridge" -> routeUpdateBridge(connected, forwardedArgs)
             else -> routeGenericTool(connected, name, forwardedArgs)
         }
     }
@@ -563,6 +574,195 @@ class MultiBridgeMcpManager(
             }
         }
         executeOnSlot(connected.first(), "manage_skills", args)
+    }
+
+    // ==================== Bridge Update Fan-Out & Routing ====================
+
+    private suspend fun fanOutCheckBridgeUpdates(
+        connected: List<BridgeSlot>,
+        args: Map<String, JsonElement>
+    ): ToolCallResult = coroutineScope {
+        val perBridge = connected.map { slot ->
+            async { slot to runCatching { slot.endpoint.callTool("check_bridge_updates", args) } }
+        }.awaitAll()
+
+        val bridgesArr = mutableListOf<JsonObject>()
+        val errors = mutableListOf<String>()
+        var outdatedCount = 0
+
+        for ((slot, res) in perBridge) {
+            val toolRes = res.getOrNull()
+            if (toolRes == null || toolRes.isError == true) {
+                val msg = res.exceptionOrNull()?.message ?: extractText(toolRes)
+                errors.add("${slot.displayName()}: $msg")
+                bridgesArr.add(
+                    buildJsonObject {
+                        put("bridge_id", slot.bridge.bridgeId)
+                        put("bridge_name", slot.displayName())
+                        put("error", msg)
+                    }
+                )
+                continue
+            }
+            val parsed = parseFirstJsonObject(toolRes)
+            if (parsed != null) {
+                if ((parsed["update_available"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    outdatedCount += 1
+                }
+                bridgesArr.add(attachBridgeAttribution(parsed, slot))
+            } else {
+                bridgesArr.add(
+                    buildJsonObject {
+                        put("bridge_id", slot.bridge.bridgeId)
+                        put("bridge_name", slot.displayName())
+                        put("text", extractText(toolRes))
+                    }
+                )
+            }
+        }
+
+        val payload = buildJsonObject {
+            put("bridge_count", connected.size)
+            put("outdated_count", outdatedCount)
+            put("any_update_available", outdatedCount > 0)
+            put("bridges", JsonArray(bridgesArr))
+            if (errors.isNotEmpty()) {
+                put("bridge_errors", buildJsonArray { errors.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        okResult(payload.toString())
+    }
+
+    private suspend fun routeUpdateBridge(
+        connected: List<BridgeSlot>,
+        args: Map<String, JsonElement>
+    ): ToolCallResult {
+        if (connected.size == 1) {
+            return executeOnSlot(connected.first(), "update_bridge", args)
+        }
+        val names = connected.joinToString(", ") { it.displayName() }
+        return errResult(
+            "Multiple bridges are connected ($names). Specify the 'bridge' parameter with a machine name, " +
+                "bridge_id, or 'all' to update all outdated bridges sequentially."
+        )
+    }
+
+    private suspend fun updateAllOutdatedBridges(
+        connected: List<BridgeSlot>,
+        args: Map<String, JsonElement>
+    ): ToolCallResult = coroutineScope {
+        val explicitTarget = args.str("target")
+        val confirmed = (args["confirmed"] as? JsonPrimitive)?.booleanOrNull == true
+
+        // Check update status in parallel so only outdated bridges are updated sequentially
+        val checkArgs = mapOf("refresh" to JsonPrimitive(true))
+        val checks = connected.map { slot ->
+            async { slot to runCatching { slot.endpoint.callTool("check_bridge_updates", checkArgs) } }
+        }.awaitAll()
+
+        val outdatedSlots = mutableListOf<Pair<BridgeSlot, JsonObject?>>()
+        val skippedUpToDate = mutableListOf<JsonObject>()
+        val checkErrors = mutableListOf<String>()
+
+        for ((slot, res) in checks) {
+            val tr = res.getOrNull()
+            if (tr == null || tr.isError == true) {
+                checkErrors.add("${slot.displayName()}: ${res.exceptionOrNull()?.message ?: extractText(tr)}")
+                continue
+            }
+            val parsed = parseFirstJsonObject(tr)
+            val needsUpdate = explicitTarget != null ||
+                (parsed?.get("update_available") as? JsonPrimitive)?.booleanOrNull == true ||
+                (parsed?.get("extensions_stale") as? JsonPrimitive)?.booleanOrNull == true
+            if (needsUpdate) {
+                outdatedSlots.add(slot to parsed)
+            } else {
+                skippedUpToDate.add(
+                    buildJsonObject {
+                        put("bridge_id", slot.bridge.bridgeId)
+                        put("bridge_name", slot.displayName())
+                        put("status", "up_to_date")
+                        parsed?.str("current_version")?.let { put("current_version", it) }
+                        parsed?.str("current_sha")?.let { put("current_sha", it) }
+                    }
+                )
+            }
+        }
+
+        if (outdatedSlots.isEmpty()) {
+            val payload = buildJsonObject {
+                put("bridge_count", connected.size)
+                put("updated_count", 0)
+                put("status", "up_to_date")
+                put("skipped", JsonArray(skippedUpToDate))
+                if (checkErrors.isNotEmpty()) {
+                    put("bridge_errors", buildJsonArray { checkErrors.forEach { add(JsonPrimitive(it)) } })
+                }
+            }
+            return@coroutineScope okResult(payload.toString())
+        }
+
+        if (!confirmed) {
+            val pending = outdatedSlots.map { (slot, parsed) ->
+                buildJsonObject {
+                    put("bridge_id", slot.bridge.bridgeId)
+                    put("bridge_name", slot.displayName())
+                    parsed?.str("current_version")?.let { put("current_version", it) }
+                    parsed?.str("latest_version")?.let { put("latest_version", it) }
+                    parsed?.str("current_sha")?.let { put("current_sha", it) }
+                    parsed?.str("latest_sha")?.let { put("latest_sha", it) }
+                    parsed?.get("blocking_reasons")?.let { put("blocking_reasons", it) }
+                }
+            }
+            val payload = buildJsonObject {
+                put("applied", false)
+                put("confirmation_required", true)
+                put("target_bridges", JsonArray(pending))
+                put("skipped", JsonArray(skippedUpToDate))
+                put(
+                    "message",
+                    "Updating ${outdatedSlots.size} bridge(s) (${outdatedSlots.joinToString(", ") { it.first.displayName() }}) " +
+                        "requires explicit confirmation (confirmed=true)."
+                )
+            }
+            return@coroutineScope okResult(payload.toString())
+        }
+
+        // Apply sequentially across outdated bridges so we never drop all bridges simultaneously
+        val results = mutableListOf<JsonObject>()
+        var updatedCount = 0
+        for ((slot, _) in outdatedSlots) {
+            val res = executeOnSlot(slot, "update_bridge", args)
+            val parsed = parseFirstJsonObject(res)
+            if (parsed != null) {
+                if ((parsed["applied"] as? JsonPrimitive)?.booleanOrNull == true) {
+                    updatedCount += 1
+                }
+                results.add(
+                    if (parsed.containsKey("bridge_id")) parsed else attachBridgeAttribution(parsed, slot)
+                )
+            } else {
+                results.add(
+                    buildJsonObject {
+                        put("bridge_id", slot.bridge.bridgeId)
+                        put("bridge_name", slot.displayName())
+                        put("is_error", res.isError == true)
+                        put("text", extractText(res))
+                    }
+                )
+            }
+        }
+
+        val payload = buildJsonObject {
+            put("bridge_count", connected.size)
+            put("updated_count", updatedCount)
+            put("results", JsonArray(results))
+            put("skipped", JsonArray(skippedUpToDate))
+            if (checkErrors.isNotEmpty()) {
+                put("bridge_errors", buildJsonArray { checkErrors.forEach { add(JsonPrimitive(it)) } })
+            }
+        }
+        okResult(payload.toString())
     }
 
     // ==================== Browser Extension Fan-Out & Routing ====================
@@ -1077,7 +1277,9 @@ class MultiBridgeMcpManager(
             "get_bridge_config",
             "update_bridge_config",
             "reset_bridge_config",
-            "manage_fleet_agents"
+            "manage_fleet_agents",
+            "check_bridge_updates",
+            "update_bridge"
         )
     }
 }

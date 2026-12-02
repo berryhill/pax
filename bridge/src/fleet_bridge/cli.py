@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import asyncio
 import datetime
 import json
 import logging
@@ -19,6 +20,8 @@ from .pairing import (
     resolve_bridge_url,
 )
 from .protocol import DEFAULT_PAIRING_TTL_SECONDS, ProtocolError
+from .runtime_config import RuntimeConfigStore
+from .updater import BridgeUpdater, UpdateValidationError
 
 
 def _resolve_data_dir(config: BridgeConfig) -> Path:
@@ -165,6 +168,84 @@ def _cmd_devices_revoke(config: BridgeConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_update(config: BridgeConfig, args: argparse.Namespace) -> int:
+    data_dir = _resolve_data_dir(config)
+    config_store = RuntimeConfigStore(config, data_dir)
+    effective_channel = args.channel or config_store.effective_config.update_channel
+    updater = BridgeUpdater(
+        get_channel=lambda: effective_channel,
+        termux_mode=config.termux_mode,
+    )
+
+    try:
+        if args.check:
+            result = asyncio.run(updater.check_updates(refresh=True, channel=args.channel))
+            if args.json:
+                print(json.dumps(result, indent=2))
+                return 0
+            sha = result.get("current_sha") or "unknown"
+            print(
+                f"Pax Bridge v{result.get('current_version')} ({sha}) "
+                f"[channel={result.get('update_channel')}, branch={result.get('git_branch') or '-'}, "
+                f"install={result.get('install_mode')}, supervisor={result.get('supervisor')}]"
+            )
+            if result.get("update_available"):
+                print(
+                    f"Update available: v{result.get('latest_version')} "
+                    f"({result.get('latest_sha')}) · {result.get('commits_behind')} commit(s) behind "
+                    f"{result.get('target_ref')}"
+                )
+            else:
+                print(result.get("summary") or "Up to date.")
+            if result.get("recent_commits"):
+                print("Recent commits:")
+                for commit in result["recent_commits"]:
+                    print(f"  - {commit}")
+            if result.get("blocking_reasons"):
+                print(f"Pre-flight blockers: {', '.join(result['blocking_reasons'])}")
+            if result.get("fetch_warning"):
+                print(f"Warning: {result['fetch_warning']}", file=sys.stderr)
+            return 0
+
+        result = asyncio.run(
+            updater.apply_update(
+                target=args.target,
+                force=args.force,
+                reload_extensions=not args.no_reload_extensions,
+                confirmed=True,
+                channel=args.channel,
+                schedule_restart=False,
+            )
+        )
+    except UpdateValidationError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 2
+
+    if args.json:
+        print(json.dumps(result, indent=2))
+        return 0 if result.get("status") in ("updated", "up_to_date") else 1
+
+    status = result.get("status")
+    if status == "up_to_date":
+        print(
+            f"Already up to date: v{result.get('to_version')} ({result.get('to_sha')}) "
+            f"on {result.get('target_ref')}."
+        )
+        return 0
+    if status == "updated":
+        print(
+            f"Updated Pax Bridge: v{result.get('from_version')} ({result.get('from_sha')}) -> "
+            f"v{result.get('to_version')} ({result.get('to_sha')})."
+        )
+        if result.get("deps_synced"):
+            print(f"Dependencies synced: {', '.join(result['deps_synced'])}")
+        print("Restart your bridge service (e.g. 'systemctl --user restart pax-fleet-bridge.service') to apply.")
+        return 0
+
+    print(f"Update failed ({status}): {result.get('error') or 'unknown error'}", file=sys.stderr)
+    return 1
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pax-bridge",
@@ -235,6 +316,42 @@ def build_parser() -> argparse.ArgumentParser:
     revoke_parser = devices_sub.add_parser("revoke", help="Revoke a paired device immediately.")
     revoke_parser.add_argument("device_id", help="Paired device ID to revoke.")
 
+    update_parser = subparsers.add_parser(
+        "update",
+        help="Check for or apply Pax Bridge updates safely with smoke test and rollback protection.",
+    )
+    update_parser.add_argument(
+        "--check",
+        action="store_true",
+        help="Check for available updates without modifying the working tree.",
+    )
+    update_parser.add_argument(
+        "--channel",
+        choices=("main", "stable"),
+        default=None,
+        help="Override configured update channel ('main' or 'stable').",
+    )
+    update_parser.add_argument(
+        "--target",
+        default=None,
+        help="Explicit target ref ('main', 'origin/main', or a release tag like 'v0.4.1').",
+    )
+    update_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Proceed even if active jobs/rooms are present (never bypasses a dirty working tree).",
+    )
+    update_parser.add_argument(
+        "--no-reload-extensions",
+        action="store_true",
+        help="Skip browser extension hot-reload signal.",
+    )
+    update_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output update check/apply result as JSON.",
+    )
+
     return parser
 
 
@@ -257,6 +374,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         else:
             parser.error(f"Unknown devices subcommand: {args.devices_command}")
             code = 2
+    elif args.command == "update":
+        code = _cmd_update(config, args)
     else:
         parser.error(f"Unknown command: {args.command}")
         code = 2

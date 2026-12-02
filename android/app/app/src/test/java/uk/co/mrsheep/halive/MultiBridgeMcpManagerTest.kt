@@ -439,6 +439,127 @@ class MultiBridgeMcpManagerTest {
         assertEquals(0, epLinux.receivedCalls.count { it.first == "get_bridge_config" })
     }
 
+    @Test
+    fun checkBridgeUpdatesFansOutAndUpdateBridgeRoutesSpecificOrAllOutdatedSequentially() = runBlocking {
+        val b1 = bridge("brg_mac", "Studio Mac", "https://mac.example")
+        val b2 = bridge("brg_linux", "Linux Box", "https://linux.example")
+        val b3 = bridge("brg_pi", "Pi Box", "https://pi.example")
+
+        val updateTools = defaultTools() + listOf(
+            McpTool("check_bridge_updates", "Check updates", McpInputSchema("object", emptyMap())),
+            McpTool(
+                "update_bridge",
+                "Apply update",
+                McpInputSchema("object", mapOf("confirmed" to McpProperty("boolean", "Confirmed")))
+            )
+        )
+
+        val updateOrder = mutableListOf<String>()
+
+        val epMac = FakeEndpoint("brg_mac", "Studio Mac", "sess_mac", tools = updateTools) { name, _ ->
+            when (name) {
+                "check_bridge_updates" -> ok(
+                    """{"current_version":"0.4.0","latest_version":"0.4.0","update_available":false,"commits_behind":0}"""
+                )
+                "update_bridge" -> {
+                    updateOrder.add("mac")
+                    ok("""{"applied":false,"status":"up_to_date"}""")
+                }
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val epLinux = FakeEndpoint("brg_linux", "Linux Box", "sess_linux", tools = updateTools) { name, _ ->
+            when (name) {
+                "check_bridge_updates" -> ok(
+                    """{"current_version":"0.4.0","latest_version":"0.4.1","update_available":true,"commits_behind":2}"""
+                )
+                "update_bridge" -> {
+                    updateOrder.add("linux")
+                    ok("""{"applied":true,"status":"restarting","from_version":"0.4.0","to_version":"0.4.1"}""")
+                }
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val epPi = FakeEndpoint("brg_pi", "Pi Box", "sess_pi", tools = updateTools) { name, _ ->
+            when (name) {
+                "check_bridge_updates" -> ok(
+                    """{"current_version":"0.3.9","latest_version":"0.4.1","update_available":true,"commits_behind":5}"""
+                )
+                "update_bridge" -> {
+                    updateOrder.add("pi")
+                    ok("""{"applied":true,"status":"restarting","from_version":"0.3.9","to_version":"0.4.1"}""")
+                }
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager {
+            when (it.bridgeId) {
+                "brg_mac" -> epMac
+                "brg_linux" -> epLinux
+                else -> epPi
+            }
+        }
+        manager.connectAll(listOf(b1, b2, b3))
+
+        // 1. Both update tools get optional `bridge` parameter injected
+        val tools = manager.getTools()
+        assertTrue(tools.first { it.name == "check_bridge_updates" }.inputSchema.properties?.containsKey("bridge") == true)
+        assertTrue(tools.first { it.name == "update_bridge" }.inputSchema.properties?.containsKey("bridge") == true)
+
+        // 2. check_bridge_updates fans out across all 3 bridges with attribution
+        val chkRes = manager.callTool("check_bridge_updates", mapOf("refresh" to JsonPrimitive(true)))
+        assertFalse(chkRes.isError == true)
+        val chkJson = json.parseToJsonElement(chkRes.content.first().text!!).jsonObject
+        assertEquals("3", chkJson["bridge_count"]?.jsonPrimitive?.content)
+        assertEquals("2", chkJson["outdated_count"]?.jsonPrimitive?.content)
+        assertEquals("true", chkJson["any_update_available"]?.jsonPrimitive?.content)
+        val bridgesArr = chkJson["bridges"]!!.jsonArray
+        assertEquals(3, bridgesArr.size)
+        assertTrue(bridgesArr.any { it.jsonObject["bridge_id"]?.jsonPrimitive?.content == "brg_linux" && it.jsonObject["bridge_name"]?.jsonPrimitive?.content == "Linux Box" })
+
+        // 3. update_bridge without `bridge` requires disambiguation when multiple bridges are connected
+        val ambig = manager.callTool("update_bridge", mapOf("confirmed" to JsonPrimitive(true)))
+        assertTrue(ambig.isError == true)
+        assertTrue(ambig.content.first().text!!.contains("Specify the 'bridge' parameter"))
+
+        // 4. update_bridge targeting a specific bridge forwards only to that bridge and strips `bridge`
+        val singleRes = manager.callTool(
+            "update_bridge",
+            mapOf("bridge" to JsonPrimitive("Linux Box"), "confirmed" to JsonPrimitive(true))
+        )
+        assertFalse(singleRes.isError == true)
+        assertEquals(listOf("linux"), updateOrder)
+        val linuxCall = epLinux.receivedCalls.last { it.first == "update_bridge" }
+        assertFalse(linuxCall.second.containsKey("bridge"))
+
+        // 5. update_bridge with bridge="all" and confirmed=false gates confirmation without updating
+        updateOrder.clear()
+        val gateAll = manager.callTool(
+            "update_bridge",
+            mapOf("bridge" to JsonPrimitive("all"), "confirmed" to JsonPrimitive(false))
+        )
+        assertFalse(gateAll.isError == true)
+        val gateJson = json.parseToJsonElement(gateAll.content.first().text!!).jsonObject
+        assertEquals("true", gateJson["confirmation_required"]?.jsonPrimitive?.content)
+        assertEquals(2, gateJson["target_bridges"]!!.jsonArray.size)
+        assertEquals(1, gateJson["skipped"]!!.jsonArray.size)
+        assertTrue(updateOrder.isEmpty())
+
+        // 6. update_bridge with bridge="all" and confirmed=true updates only outdated bridges sequentially
+        val applyAll = manager.callTool(
+            "update_bridge",
+            mapOf("bridge" to JsonPrimitive("all"), "confirmed" to JsonPrimitive(true))
+        )
+        assertFalse(applyAll.isError == true)
+        val applyJson = json.parseToJsonElement(applyAll.content.first().text!!).jsonObject
+        assertEquals("2", applyJson["updated_count"]?.jsonPrimitive?.content)
+        assertEquals(2, applyJson["results"]!!.jsonArray.size)
+        assertEquals(1, applyJson["skipped"]!!.jsonArray.size)
+        assertEquals(setOf("linux", "pi"), updateOrder.toSet())
+        assertEquals(0, epMac.receivedCalls.count { it.first == "update_bridge" })
+    }
+
     companion object {
         private fun ok(text: String) = ToolCallResult(
             isError = false,

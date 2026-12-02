@@ -15,6 +15,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import JSONResponse, StreamingResponse
 
+from . import REPO_ROOT, get_bridge_version
 from .adapters import (
     build_default_registry,
     discover_remote_hermes_profiles,
@@ -43,6 +44,7 @@ from .runtime_config import (
     build_update_bridge_config_properties,
 )
 from .skills import SkillRegistry
+from .updater import BridgeUpdater, UpdateValidationError
 from .voices import (
     DEFAULT_VOICE,
     VoiceNotFoundError,
@@ -54,7 +56,7 @@ from .voices import (
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
-SERVER_INFO = {"name": "pax-fleet-bridge", "version": "0.3.1"}
+SERVER_INFO = {"name": "pax-fleet-bridge", "version": get_bridge_version()}
 BRIDGE_ROOT = Path(__file__).resolve().parents[2]
 FLEET_CONTEXT_PATH = BRIDGE_ROOT / "fleet_context.md"
 AUDIT_LOG_PATH = BRIDGE_ROOT / "logs" / "events.jsonl"
@@ -455,6 +457,60 @@ TOOL_DEFINITIONS: list[dict[str, Any]] = [
             "required": ["action"],
         },
     },
+    {
+        "name": "check_bridge_updates",
+        "description": (
+            "Check whether this Pax bridge has updates available on its configured update channel "
+            "('main' or 'stable'), report current vs latest version/SHA, commits behind, pre-flight "
+            "readiness blockers (dirty tree, non-main branch, active jobs/rooms), and whether any "
+            "connected Chrome browser extension is stale."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "refresh": {
+                    "type": "boolean",
+                    "description": "Set true to bypass the short update-check cache and fetch immediately from origin.",
+                },
+                "channel": {
+                    "type": "string",
+                    "enum": ["main", "stable"],
+                    "description": "Optional channel override ('main' for origin/main, 'stable' for v*.*.* tags).",
+                },
+            },
+        },
+    },
+    {
+        "name": "update_bridge",
+        "description": (
+            "Tier-2 privileged action: safely update this Pax bridge from configured origin "
+            "(origin/main or a validated v*.*.* release tag), sync dependencies if lockfiles changed, "
+            "run a pre-restart import smoke test with automatic rollback on failure, optionally reload "
+            "connected unpacked Chrome extensions, and restart the bridge service cleanly. "
+            "ALWAYS get explicit verbal confirmation from the user before passing confirmed=true."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "Optional target ref: 'main', 'origin/main', or a release tag like 'v0.4.1'. Omit for channel default.",
+                },
+                "force": {
+                    "type": "boolean",
+                    "description": "Set true to proceed even if background jobs or rooms are currently active (never bypasses dirty tree).",
+                },
+                "reload_extensions": {
+                    "type": "boolean",
+                    "description": "Whether to hot-reload connected unpacked Chrome extensions after updating (default true).",
+                },
+                "confirmed": {
+                    "type": "boolean",
+                    "description": "Must be true after explicit verbal confirmation from the user; otherwise returns confirmation_required=true.",
+                },
+            },
+        },
+    },
 ]
 
 
@@ -751,6 +807,15 @@ def _audit_event(event_type: str, data: dict[str, Any]) -> None:
             "changes",
             "reset_keys",
             "confirmed",
+            "from_version",
+            "to_version",
+            "from_sha",
+            "to_sha",
+            "target_ref",
+            "rolled_back",
+            "blocking_reasons",
+            "extensions_reloaded",
+            "force",
         ):
             if k in data and data[k] is not None:
                 safe_fields[k] = data[k]
@@ -874,7 +939,11 @@ def _format_caller_identity(
     return transport
 
 
-def create_app(config: BridgeConfig | None = None) -> FastAPI:
+def create_app(
+    config: BridgeConfig | None = None,
+    *,
+    updater: BridgeUpdater | None = None,
+) -> FastAPI:
     base_cfg = config or BridgeConfig.from_env()
     namespace = base_cfg.context_namespace
     raw_env_data_dir = os.getenv("FLEET_DATA_DIR", "").strip()
@@ -909,6 +978,18 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
         api_key=cfg.gemini_api_key,
         model=cfg.voice_preview_model,
         default_text=cfg.voice_preview_text,
+    )
+    bridge_updater = updater or BridgeUpdater(
+        repo_root=REPO_ROOT,
+        bridge_root=BRIDGE_ROOT,
+        get_channel=lambda: current_cfg().update_channel,
+        get_active_jobs=lambda: sum(pool.active_job_count() for pool, _, _ in pools.values()),
+        get_active_rooms=lambda: sum(
+            sum(1 for r in pool_rooms.list_rooms() if r.get("status") != "ended")
+            for _, _, pool_rooms in pools.values()
+        ),
+        browser_hub=browser_hub,
+        termux_mode=base_cfg.termux_mode,
     )
     discovered_remote_agents = (
         discover_remote_hermes_profiles(cfg.remote_ssh_host, cfg.remote_hermes_bin)
@@ -1162,6 +1243,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     app.state.browser_hub = browser_hub
     app.state.memory = memory
     app.state.voice_previews = voice_previews
+    app.state.updater = bridge_updater
     app.state.get_manager = manager
     app.state.get_room_manager = room_manager
 
@@ -1298,6 +1380,84 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             },
         )
         return JSONResponse(result)
+
+    @app.get("/api/v1/update/status")
+    async def get_update_status(
+        request: Request,
+        refresh: bool = Query(default=False, description="Bypass short TTL cache and fetch from origin"),
+        channel: str | None = Query(default=None, description="Optional channel override ('main' or 'stable')"),
+    ) -> JSONResponse:
+        await verify_bridge_auth(request, current_cfg())
+        try:
+            payload = await bridge_updater.check_updates(refresh=refresh, channel=channel)
+        except UpdateValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        return JSONResponse(payload)
+
+    @app.post("/api/v1/update/apply")
+    async def post_update_apply(request: Request) -> JSONResponse:
+        device = await verify_bridge_auth(request, current_cfg())
+        raw_body = await request.body()
+        body: dict[str, Any] = {}
+        if raw_body.strip():
+            try:
+                parsed = json.loads(raw_body.decode("utf-8"))
+            except Exception as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+            if not isinstance(parsed, dict):
+                raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+            body = parsed
+
+        target = body.get("target")
+        if target is not None and not isinstance(target, str):
+            raise HTTPException(status_code=422, detail="'target' must be a string")
+        force = bool(body.get("force", False))
+        reload_extensions = bool(body.get("reload_extensions", True))
+        confirmed = bool(body.get("confirmed", False))
+        channel = body.get("channel")
+        if channel is not None and not isinstance(channel, str):
+            raise HTTPException(status_code=422, detail="'channel' must be a string")
+
+        try:
+            result = await bridge_updater.apply_update(
+                target=target,
+                force=force,
+                reload_extensions=reload_extensions,
+                confirmed=confirmed,
+                channel=channel,
+            )
+        except UpdateValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        _audit_event(
+            "bridge_update",
+            {
+                "caller": _format_caller_identity(device, transport="rest"),
+                "action": "apply",
+                "status": result.get("status"),
+                "confirmed": confirmed,
+                "force": force,
+                "from_version": result.get("from_version") or result.get("current_version"),
+                "to_version": result.get("to_version"),
+                "from_sha": result.get("from_sha") or result.get("current_sha"),
+                "to_sha": result.get("to_sha"),
+                "target_ref": result.get("target_ref"),
+                "rolled_back": result.get("rolled_back"),
+                "blocking_reasons": result.get("blocking_reasons"),
+                "extensions_reloaded": len(result.get("extensions_reloaded") or []),
+            },
+        )
+
+        status = result.get("status")
+        if status == "restarting":
+            status_code = 202
+        elif status in ("confirmation_required", "up_to_date", "updated"):
+            status_code = 200
+        elif status == "blocked":
+            status_code = 409
+        else:
+            status_code = 500
+        return JSONResponse(result, status_code=status_code)
 
     @app.get("/api/v1/memory/settings")
     async def settings(request: Request):
@@ -1789,10 +1949,19 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
     @app.get("/health")
     async def health() -> JSONResponse:
         paired_count = len(device_registry.list_devices(include_revoked=False))
+        meta = bridge_updater.get_health_metadata()
+        server_meta = {"name": SERVER_INFO["name"], "version": meta["version"]}
         return JSONResponse(
             {
                 "status": "ok",
-                "server": SERVER_INFO,
+                "server": server_meta,
+                "git_sha": meta["git_sha"],
+                "git_branch": meta["git_branch"],
+                "git_dirty": meta["git_dirty"],
+                "update_channel": meta["update_channel"],
+                "install_mode": meta["install_mode"],
+                "supervisor": meta["supervisor"],
+                "browser_extensions": meta["browser_extensions"],
                 "bridge_id": identity.bridge_id,
                 "bridge_name": bridge_display_name,
                 "paired_devices": paired_count,
@@ -1915,6 +2084,7 @@ def create_app(config: BridgeConfig | None = None) -> FastAPI:
             bridge_name=bridge_display_name,
             config_store=config_store,
             on_config_change=_apply_live_config,
+            updater=bridge_updater,
             caller=_format_caller_identity(device, transport="mcp", session_id=session_id),
         )
         await queue.put(response_payload)
@@ -1944,6 +2114,7 @@ async def _handle_rpc_request(
     bridge_name: str = "",
     config_store: RuntimeConfigStore | None = None,
     on_config_change: Any | None = None,
+    updater: BridgeUpdater | None = None,
     caller: str = "",
 ) -> dict[str, Any]:
     if warm_sessions is None:
@@ -2133,6 +2304,14 @@ async def _handle_rpc_request(
             )
         elif tool_name in ("browser_status", "browser_inspect", "browser_command"):
             result_obj, is_error = await _execute_browser_tool(tool_name, arguments, browser_hub)
+        elif tool_name in ("check_bridge_updates", "update_bridge"):
+            result_obj, is_error = await _execute_update_tool(
+                tool_name,
+                arguments,
+                updater=updater,
+                caller=caller or f"mcp:{session_id[:8]}",
+                session_id=session_id,
+            )
         elif tool_name in (
             "get_bridge_config",
             "update_bridge_config",
@@ -2254,6 +2433,62 @@ async def _handle_rpc_request(
             "message": f"Method not found: {method}",
         },
     }
+
+
+async def _execute_update_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    *,
+    updater: BridgeUpdater | None,
+    caller: str,
+    session_id: str,
+) -> tuple[dict[str, Any], bool]:
+    if updater is None:
+        return {"error": "Bridge updater is unavailable"}, True
+    try:
+        if tool_name == "check_bridge_updates":
+            refresh = bool(arguments.get("refresh", False))
+            raw_channel = arguments.get("channel")
+            channel = str(raw_channel).strip() if raw_channel is not None else None
+            return await updater.check_updates(refresh=refresh, channel=channel), False
+
+        if tool_name == "update_bridge":
+            raw_target = arguments.get("target")
+            target = str(raw_target).strip() if raw_target is not None else None
+            force = bool(arguments.get("force", False))
+            reload_extensions = bool(arguments.get("reload_extensions", True))
+            confirmed = bool(arguments.get("confirmed", False))
+            result = await updater.apply_update(
+                target=target,
+                force=force,
+                reload_extensions=reload_extensions,
+                confirmed=confirmed,
+            )
+            _audit_event(
+                "bridge_update",
+                {
+                    "session_id": session_id,
+                    "caller": caller,
+                    "action": "apply",
+                    "status": result.get("status"),
+                    "confirmed": confirmed,
+                    "force": force,
+                    "from_version": result.get("from_version") or result.get("current_version"),
+                    "to_version": result.get("to_version"),
+                    "from_sha": result.get("from_sha") or result.get("current_sha"),
+                    "to_sha": result.get("to_sha"),
+                    "target_ref": result.get("target_ref"),
+                    "rolled_back": result.get("rolled_back"),
+                    "blocking_reasons": result.get("blocking_reasons"),
+                    "extensions_reloaded": len(result.get("extensions_reloaded") or []),
+                },
+            )
+            is_err = result.get("status") in ("blocked", "rolled_back", "error")
+            return result, is_err
+
+        return {"error": f"Unknown update tool: {tool_name}"}, True
+    except UpdateValidationError as exc:
+        return {"error": str(exc)}, True
 
 
 def _execute_config_tool(

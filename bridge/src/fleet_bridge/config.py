@@ -284,6 +284,7 @@ class BridgeConfig:
     gemini_api_key: str = ""
     voice_preview_model: str = "gemini-2.5-flash-preview-tts"
     voice_preview_text: str = ""
+    update_channel: str = "main"
     extra_env_paths: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -370,6 +371,8 @@ class BridgeConfig:
         ).lower() in ("1", "true", "yes")
 
         bearer_token = os.environ.get("FLEET_BEARER_TOKEN", "").strip()
+        raw_update_channel = os.environ.get("FLEET_UPDATE_CHANNEL", "main").strip().lower()
+        update_channel = raw_update_channel if raw_update_channel in ("main", "stable") else "main"
         raw_allow_legacy = os.environ.get("FLEET_ALLOW_LEGACY_BEARER", "").strip().lower()
         if raw_allow_legacy:
             allow_legacy_bearer = raw_allow_legacy in ("1", "true", "yes")
@@ -452,6 +455,7 @@ class BridgeConfig:
             ).strip()
             or "gemini-2.5-flash-preview-tts",
             voice_preview_text=os.environ.get("FLEET_VOICE_PREVIEW_TEXT", "").strip(),
+            update_channel=update_channel,
         )
 
 

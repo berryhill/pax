@@ -1,0 +1,155 @@
+name: Release Pax
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: 'Create/update GitHub Release for current VERSION (requires matching git tag or creates one)'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  validate-and-test:
+    name: Validate versions and run all test suites
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate version parity and tag match
+        id: version
+        run: |
+          bash scripts/release.sh --check
+          VERSION="$(tr -d '[:space:]' < VERSION)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            TAG_NAME="${GITHUB_REF_NAME}"
+            if [ "${TAG_NAME}" != "v${VERSION}" ]; then
+              echo "ERROR: Git tag '${TAG_NAME}' does not match VERSION 'v${VERSION}'." >&2
+              exit 1
+            fi
+            echo "tag=${TAG_NAME}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=v${VERSION}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Setup uv and run bridge pytest
+        uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.12'
+      - name: Run bridge tests
+        working-directory: bridge
+        run: |
+          uv sync --dev
+          uv run pytest tests
+
+      - name: Setup Node.js and run browser extension tests
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Run browser extension tests
+        working-directory: browser-extension
+        run: npm test
+
+      - name: Setup JDK 17 for Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+      - name: Run Android unit tests
+        working-directory: android/app
+        run: ./gradlew :app:testNowakeDebugUnitTest
+
+  build-and-release:
+    name: Package extension zip, build APK, and publish GitHub Release
+    needs: validate-and-test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17 for Android
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Package browser extension zip
+        env:
+          VERSION: ${{ needs.validate-and-test.outputs.version }}
+        run: |
+          mkdir -p dist
+          (cd browser-extension/extension && zip -r "${GITHUB_WORKSPACE}/dist/pax-browser-extension-v${VERSION}.zip" .)
+
+      - name: Build Android nowake APK (release when signed, debug fallback)
+        working-directory: android/app
+        env:
+          VERSION: ${{ needs.validate-and-test.outputs.version }}
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
+            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
+            printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
+            export KEYSTORE_PATH="${KEYSTORE_FILE}"
+            ./gradlew :app:assembleNowakeRelease
+            cp app/build/outputs/apk/nowake/release/app-nowake-release.apk \
+              "${GITHUB_WORKSPACE}/dist/pax-android-nowake-v${VERSION}.apk"
+            rm -f "${KEYSTORE_FILE}"
+          else
+            echo "Signing secrets not configured; building installable nowake debug APK fallback."
+            ./gradlew :app:assembleNowakeDebug
+            cp app/build/outputs/apk/nowake/debug/app-nowake-debug.apk \
+              "${GITHUB_WORKSPACE}/dist/pax-android-nowake-v${VERSION}.apk"
+          fi
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum pax-* > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: pax-release-v${{ needs.validate-and-test.outputs.version }}
+          path: dist/*
+
+      - name: Publish GitHub Release
+        if: github.ref_type == 'tag' || inputs.publish_release == true
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate-and-test.outputs.tag }}
+          VERSION: ${{ needs.validate-and-test.outputs.version }}
+        run: |
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/pax-browser-extension-v${VERSION}.zip" \
+              "dist/pax-android-nowake-v${VERSION}.apk" \
+              "dist/SHA256SUMS.txt" \
+              --clobber
+          else
+            gh release create "${TAG}" \
+              "dist/pax-browser-extension-v${VERSION}.zip" \
+              "dist/pax-android-nowake-v${VERSION}.apk" \
+              "dist/SHA256SUMS.txt" \
+              --title "Pax ${TAG}" \
+              --generate-notes
+          fi
