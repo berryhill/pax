@@ -22,7 +22,6 @@ Pax supports **two independent, concurrently maintained conversational lanes** r
 
 - **Android Remains a Thin Client:** Never introduce an autonomous agent runtime, local agent execution framework, planning engine, or redundant orchestration infrastructure on the phone.
 - **Lane 2 Focus:** Low-latency full-duplex audio/visual interaction, native S2S integration, manual pre-session model selection, interruption handling and conversational continuity, asynchronous delegation to existing backend intelligence and agent infrastructure, and natural integration of background results into the active conversation.
-- **10 ms Control-Plane Latency Scope:** The proposed **`10 ms` control-plane latency objective** applies strictly to **Pax's internal real-time event propagation and conversational orchestration**, not Hermes task execution or deep specialist reasoning.
 - **Narrow Future Laya Scope (Lane 2 Only):** Future **Laya** responsibilities within Pax remain focused on **lightweight model selection and intelligent delegation** — never duplicating autonomous planning/execution already provided by **Hermes** and **`agy`**, never controlling Lane 1 vs. Lane 2 selection, and never becoming a Lane 1 dependency.
 - **Reuse, Never Duplicate:** Reuse existing `pax-fleet-bridge`, Hermes, `agy`, Chrome Browser Hub, and MCP tooling; do not build a competing agent framework.
 
