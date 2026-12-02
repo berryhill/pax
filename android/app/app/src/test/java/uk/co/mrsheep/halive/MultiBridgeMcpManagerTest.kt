@@ -93,7 +93,7 @@ class MultiBridgeMcpManagerTest {
         prefs.edit()
             .putString(FleetConfig.KEY_BASE_URL, "https://legacy-host.example.ts.net:8765")
             .putString(FleetConfig.KEY_BEARER_TOKEN, "legacy-secret-tok")
-            .putString(FleetConfig.KEY_LOCAL_URL, FleetConfig.LOCAL_TERMUX_URL)
+            .putString(FleetConfig.KEY_LOCAL_URL, FleetConfig.LOCAL_LOOPBACK_URL)
             .apply()
         FleetConfig.setPrefsForTesting(prefs)
 
@@ -101,7 +101,46 @@ class MultiBridgeMcpManagerTest {
         assertEquals(2, migrated.size)
         assertTrue(migrated.all { it.enabled })
         assertTrue(migrated.any { it.url == "https://legacy-host.example.ts.net:8765" && it.bearerToken == "legacy-secret-tok" })
-        assertTrue(migrated.any { it.bridgeId == FleetConfig.LOCAL_TERMUX_BRIDGE_ID && it.url == FleetConfig.LOCAL_TERMUX_URL })
+        val localMigrated = migrated.firstOrNull { it.url == FleetConfig.LOCAL_LOOPBACK_URL }
+        assertNotNull(localMigrated)
+        assertEquals(FleetConfig.LEGACY_LOCAL_BRIDGE_ID, localMigrated!!.bridgeId)
+        assertEquals("Local Bridge", localMigrated.name)
+    }
+
+    @Test
+    fun legacyPersistedTermuxJsonDeserializesAndManualLoopbackUsesGenericName() {
+        val ctx = mock(Context::class.java)
+        val prefs = InMemorySharedPreferences()
+        val legacyJson = """
+            [
+              {
+                "bridgeId": "local_termux",
+                "name": "Local Termux",
+                "url": "http://127.0.0.1:8765",
+                "bridgePubkey": "",
+                "pairedAt": 1700000000,
+                "enabled": true,
+                "legacyUnknownPreset": "termux"
+              }
+            ]
+        """.trimIndent()
+        prefs.edit()
+            .putBoolean("fleet_multi_bridge_migrated_v1", true)
+            .putString("fleet_paired_bridges_json", legacyJson)
+            .apply()
+        FleetConfig.setPrefsForTesting(prefs)
+
+        val loaded = FleetConfig.getPairedBridges(ctx)
+        assertEquals(1, loaded.size)
+        assertEquals("local_termux", loaded.first().bridgeId)
+        assertEquals("http://127.0.0.1:8765", loaded.first().url)
+
+        // Fresh manual loopback entry uses generic Local Bridge naming instead of Local Termux
+        FleetConfig.clearConfig(ctx)
+        val added = FleetConfig.addManualBridge(ctx, "", FleetConfig.LOCAL_LOOPBACK_URL, null)
+        assertEquals(FleetConfig.LOCAL_LOOPBACK_BRIDGE_ID, added.bridgeId)
+        assertEquals("Local Bridge", added.name)
+        assertEquals(FleetConfig.LOCAL_LOOPBACK_URL, added.url)
     }
 
     @Test

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from typing import Any
@@ -9,7 +10,11 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
-from fleet_bridge.config import BridgeConfig
+from fleet_bridge.config import (
+    TERMUX_DEPRECATION_WARNING,
+    TERMUX_PREFIX,
+    BridgeConfig,
+)
 from fleet_bridge.mcp_proxy import (
     McpProxyError,
     McpProxyManager,
@@ -193,21 +198,99 @@ def test_normalize_voice_text_strips_html_and_caps_length():
     assert out.endswith("[truncated for voice]")
 
 
-def test_termux_config_defaults_loopback_and_disables_agy(monkeypatch):
+def test_termux_config_defaults_loopback_and_emits_deprecation_warning(monkeypatch, caplog):
     monkeypatch.setattr("fleet_bridge.config._load_dotenv_if_present", lambda: None)
     monkeypatch.setenv("TERMUX_VERSION", "0.118.1")
+    monkeypatch.delenv("PREFIX", raising=False)
     monkeypatch.delenv("FLEET_BRIDGE_HOST", raising=False)
     monkeypatch.delenv("FLEET_ENABLE_AGY", raising=False)
     monkeypatch.setenv("AGY_BIN", "/nonexistent/agy")
 
-    cfg = BridgeConfig.from_env()
+    with caplog.at_level(logging.WARNING, logger="fleet_bridge.config"):
+        cfg = BridgeConfig.from_env()
     assert cfg.termux_mode is True
     assert cfg.host == "127.0.0.1"
     assert cfg.enable_agy is False
+    assert any(TERMUX_DEPRECATION_WARNING in rec.message for rec in caplog.records)
 
 
 @pytest.mark.asyncio
-async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path, monkeypatch):
+async def test_termux_prefix_and_server_startup_emit_deprecation_warning(
+    tmp_path: Path, monkeypatch, caplog
+):
+    import httpx
+
+    monkeypatch.setattr("fleet_bridge.config._load_dotenv_if_present", lambda: None)
+    monkeypatch.delenv("TERMUX_VERSION", raising=False)
+    monkeypatch.setenv("PREFIX", TERMUX_PREFIX)
+
+    with caplog.at_level(logging.WARNING, logger="fleet_bridge.config"):
+        cfg_prefix = BridgeConfig.from_env()
+    assert cfg_prefix.termux_mode is True
+    assert any("deprecated" in rec.message.lower() for rec in caplog.records)
+
+    # Clear Termux env vars and verify server lifespan warns when termux_mode=True
+    monkeypatch.delenv("PREFIX", raising=False)
+    caplog.clear()
+    termux_cfg = BridgeConfig(
+        host="127.0.0.1",
+        port=8765,
+        bearer_token="",
+        workdir=str(tmp_path),
+        hermes_bin="/nonexistent/hermes",
+        agy_bin="/nonexistent/agy",
+        enable_doer=False,
+        enable_agy=False,
+        termux_mode=True,
+        skill_dirs=(("voice", BRIDGE_ROOT / "skills"),),
+        mcp_servers_file=tmp_path / "no-mcp.json",
+        data_dir=tmp_path / "termux-data",
+    )
+    termux_app = create_app(termux_cfg)
+    with caplog.at_level(logging.WARNING, logger="fleet_bridge.server"):
+        async with termux_app.router.lifespan_context(termux_app):
+            transport = httpx.ASGITransport(app=termux_app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8765"
+            ) as client:
+                health = await client.get("/health")
+                assert health.status_code == 200
+                assert health.json()["termux_mode"] is True
+    assert any(TERMUX_DEPRECATION_WARNING in rec.message for rec in caplog.records)
+
+    # Standard Linux/macOS loopback emits NO Termux deprecation warning and works without bearer token
+    caplog.clear()
+    loopback_cfg = BridgeConfig(
+        host="127.0.0.1",
+        port=8765,
+        bearer_token="",
+        workdir=str(tmp_path),
+        hermes_bin="/nonexistent/hermes",
+        agy_bin="/nonexistent/agy",
+        enable_doer=False,
+        enable_agy=False,
+        termux_mode=False,
+        skill_dirs=(("voice", BRIDGE_ROOT / "skills"),),
+        mcp_servers_file=tmp_path / "no-mcp.json",
+        data_dir=tmp_path / "loopback-data",
+    )
+    loopback_app = create_app(loopback_cfg)
+    with caplog.at_level(logging.WARNING):
+        async with loopback_app.router.lifespan_context(loopback_app):
+            transport = httpx.ASGITransport(app=loopback_app)
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://127.0.0.1:8765"
+            ) as client:
+                health = await client.get("/health")
+                assert health.status_code == 200
+                assert health.json()["termux_mode"] is False
+                settings_resp = await client.get("/api/v1/memory/settings")
+                assert settings_resp.status_code == 200
+    assert not any("termux" in rec.message.lower() for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_standalone_loopback_app_starts_without_hermes_or_agy(tmp_path: Path, monkeypatch):
     import httpx
 
     script = _write_mock_server(tmp_path)
@@ -228,7 +311,7 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
         encoding="utf-8",
     )
 
-    monkeypatch.setenv("FLEET_BEARER_TOKEN", "test-termux-token")
+    monkeypatch.setenv("FLEET_BEARER_TOKEN", "test-loopback-token")
     monkeypatch.delenv("FLEET_BEARER_USER_ID", raising=False)
     monkeypatch.delenv("FLEET_DEV_SINGLE_USER_ID", raising=False)
     monkeypatch.delenv("FLEET_USER_TOKEN_HASHES", raising=False)
@@ -236,13 +319,13 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
     cfg = BridgeConfig(
         host="127.0.0.1",
         port=8765,
-        bearer_token="test-termux-token",
+        bearer_token="test-loopback-token",
         workdir=str(tmp_path),
         hermes_bin="/nonexistent/hermes",
         agy_bin="/nonexistent/agy",
         enable_doer=False,
         enable_agy=False,
-        termux_mode=True,
+        termux_mode=False,
         skill_dirs=(("voice", BRIDGE_ROOT / "skills"),),
         mcp_servers_file=mcp_cfg_path,
         data_dir=tmp_path / "data",
@@ -252,12 +335,12 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
     transport = httpx.ASGITransport(app=app)
     async with app.router.lifespan_context(app):
         async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8765") as client:
-            # 1. Health reports ok, ddg-search ok, skills indexed >= 5, termux_mode True
+            # 1. Health reports ok, ddg-search ok, skills indexed >= 5, termux_mode False
             health = await client.get("/health")
             assert health.status_code == 200
             body = health.json()
             assert body["status"] == "ok"
-            assert body["termux_mode"] is True
+            assert body["termux_mode"] is False
             assert body["skills_indexed"] >= 5
             assert body["mcp_servers"]["ddg-search"]["status"] == "ok"
 
@@ -266,7 +349,7 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
             assert unauth.status_code == 401
 
             # 3. Authenticated request works
-            auth_headers = {"Authorization": "Bearer test-termux-token"}
+            auth_headers = {"Authorization": "Bearer test-loopback-token"}
             authed = await client.get("/api/v1/memory/settings", headers=auth_headers)
             assert authed.status_code == 200
 
@@ -295,7 +378,7 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
             search_resp = await _handle_rpc_request(
                 2,
                 "tools/call",
-                {"name": "web_search", "arguments": {"query": "voicerr termux"}},
+                {"name": "web_search", "arguments": {"query": "pax loopback"}},
                 scoped_jobs,
                 app.state.skills,
                 app.state.mcp_proxy,
@@ -308,7 +391,7 @@ async def test_standalone_termux_app_starts_without_hermes_or_agy(tmp_path: Path
             )
             assert search_resp["result"]["isError"] is False
             search_payload = json.loads(search_resp["result"]["content"][0]["text"])
-            assert "Results for voicerr termux" in search_payload["results"]
+            assert "Results for pax loopback" in search_payload["results"]
 
             ssrf_resp = await _handle_rpc_request(
                 3,

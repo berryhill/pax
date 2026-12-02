@@ -32,7 +32,7 @@ import uk.co.mrsheep.halive.services.bridge.FleetBridgeClient
 
 /**
  * Live Skills Inspector & Manager Bottom Sheet (#17).
- * Lists bundled, Termux-local, and bridge SKILL.md catalog entries with locality badges,
+ * Lists bundled, on-device, and bridge SKILL.md catalog entries with locality badges,
  * dependency health, per-profile activation states (Default / Pinned / Disabled / On-Demand),
  * quick pinning toggles, and full SKILL.md detail inspection.
  */

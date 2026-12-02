@@ -11,6 +11,12 @@ from pathlib import Path
 logger = logging.getLogger(__name__)
 
 TERMUX_PREFIX = "/data/data/com.termux/files/usr"
+TERMUX_DEPRECATION_WARNING = (
+    "DEPRECATION WARNING: Termux-on-Android bridge hosting is deprecated and no longer "
+    "actively maintained. Migrate to a per-workstation / server pax-fleet-bridge paired "
+    "over Ed25519 QR onboarding; standard Linux/macOS loopback (127.0.0.1:8765) remains "
+    "supported for local development and tests."
+)
 SAFE_REMOTE_IDENTIFIER_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
 
@@ -20,6 +26,14 @@ def is_termux() -> bool:
         return True
     prefix = os.environ.get("PREFIX", "")
     return prefix == TERMUX_PREFIX or prefix.startswith(TERMUX_PREFIX + "/")
+
+
+def warn_if_termux_deprecated(termux_mode: bool | None = None) -> bool:
+    """Emit a deprecation warning when Termux-on-Android hosting is detected."""
+    detected = is_termux() if termux_mode is None else (bool(termux_mode) or is_termux())
+    if detected:
+        logger.warning("%s", TERMUX_DEPRECATION_WARNING)
+    return detected
 
 
 def validate_remote_identifier(value: str, *, kind: str = "identifier") -> str:
@@ -294,6 +308,8 @@ class BridgeConfig:
             _load_dotenv_if_present()
 
         termux = is_termux()
+        if termux:
+            warn_if_termux_deprecated(True)
         default_workdir = str(Path(__file__).resolve().parents[3])
         bridge_root = Path(__file__).resolve().parents[2]
         hermes_profiles_dir = Path.home() / ".hermes" / "profiles" / "doer"

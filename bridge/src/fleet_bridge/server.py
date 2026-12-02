@@ -23,7 +23,12 @@ from .adapters import (
 )
 from .auth import BridgeAuthVerifier, is_loopback_host
 from .browser_hub import BrowserHub, BrowserHubError
-from .config import BridgeConfig, resolve_default_data_dir
+from .config import (
+    BridgeConfig,
+    TERMUX_DEPRECATION_WARNING,
+    is_termux,
+    resolve_default_data_dir,
+)
 from .device_registry import DeviceRegistry, PairedDevice
 from .identity import load_or_create_bridge_identity
 from .jobs import JobManager, WorkdirConflictError
@@ -614,11 +619,11 @@ REDDIT_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "query": {
                     "type": "string",
-                    "description": "Search keywords (e.g. 'Pixel 9 battery life' or 'Termux wake lock').",
+                    "description": "Search keywords (e.g. 'Pixel 9 battery life' or 'Tailscale split DNS').",
                 },
                 "subreddit": {
                     "type": "string",
-                    "description": "Optional subreddit name without r/ (e.g. 'LocalLLaMA', 'termux', 'android').",
+                    "description": "Optional subreddit name without r/ (e.g. 'LocalLLaMA', 'selfhosted', 'android').",
                 },
                 "sort": {
                     "type": "string",
@@ -900,7 +905,7 @@ async def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> PairedDevic
       (FLEET_ALLOW_LEGACY_BEARER=1 with FLEET_BEARER_TOKEN set), allows matching
       `Authorization: Bearer <token>` with a deprecation warning.
     - When FLEET_BEARER_TOKEN is unset and both bridge bind host and client peer are
-      loopback (local Termux / dev mode), allows loopback requests without headers.
+      loopback (local loopback dev/test mode), allows loopback requests without headers.
     """
     verifier: BridgeAuthVerifier | None = getattr(request.app.state, "auth_verifier", None)
     if verifier is not None:
@@ -1192,6 +1197,8 @@ def create_app(
                 device_registry.prune_expired_tokens()
 
         cleaner = asyncio.create_task(sweep())
+        if cfg.termux_mode or is_termux():
+            logger.warning("%s", TERMUX_DEPRECATION_WARNING)
         agents_meta = _agent_metadata()
         logger.info(
             "Fleet MCP bridge v%s ready (bridge_id=%s, context=%s, skills=%d, mcp=%s, agents=%s)",

@@ -1,8 +1,14 @@
-# Running Pax on Termux (Android Default)
+# Running Pax on Termux (DEPRECATED)
 
-Pax runs **Termux-first** directly on your Android device at `http://127.0.0.1:8765`, so on-device web research (`ddg-mcp-search@1.1.0`), portable skills (`manage_skills`), and voice memory keep working even when your laptop is asleep or Tailscale is disconnected.
+> **DEPRECATED:** Termux-on-Android bridge hosting (`127.0.0.1:8765` on-phone hosting) is **deprecated** and no longer actively maintained or recommended.
+>
+> Pax now standardizes on **per-workstation / server `pax-fleet-bridge` instances** paired directly over **Ed25519 QR onboarding** with **simultaneous multi-bridge connectivity** over Tailscale/LAN. Follow the primary Quick Start in the [root README](../README.md) instead.
+>
+> Standard Linux/macOS loopback (`127.0.0.1:8765`) remains supported for local development and automated tests. The legacy scripts in this directory are kept only for reference and existing migrations and may drift behind current bridge dependencies (such as `cryptography` for Ed25519 QR pairing).
 
-## Quick Install (Inside Termux)
+## Legacy Quick Install (Inside Termux — Unsupported)
+
+Historically, Pax could run on-device at `http://127.0.0.1:8765` inside Termux:
 
 ```bash
 pkg install -y git

@@ -56,11 +56,12 @@ def test_templates_and_bundled_skills_identify_as_pax() -> None:
         assert "You are Pax" in text
         assert "You are Voicerr" not in text
 
+    deprecated_ctx = (BRIDGE_ROOT / "fleet_context.termux.md").read_text(encoding="utf-8")
+    assert "DEPRECATED" in deprecated_ctx
+
     registry = SkillRegistry([("voice", BRIDGE_ROOT / "skills")])
-    termux_skill = registry.load("termux-host")
-    assert termux_skill["found"] is True
-    assert "pax-bridge" in termux_skill["instructions"]
-    assert "voicerr-bridge" not in termux_skill["instructions"]
+    assert registry.load("termux-host")["found"] is False
+    assert registry.load("device-ops-termux")["found"] is False
 
     ddg_skill = registry.load("web-search-ddg")
     assert ddg_skill["found"] is True

@@ -51,8 +51,8 @@ class FleetBridgeClientTest {
             sharedHttpClient = httpClient,
             baseUrlProvider = { "http://127.0.0.1:8765" },
             bearerTokenProvider = { null },
-            bridgeId = "local_termux",
-            bridgeName = "Local Termux"
+            bridgeId = "brg_workstation",
+            bridgeName = "Workstation"
         )
     }
 
@@ -86,7 +86,7 @@ class FleetBridgeClientTest {
         assertEquals(60.0, snap.schema["agy_timeout_sec"]!!.min!!, 0.01)
         assertEquals(listOf("low", "medium", "high"), snap.schema["agy_effort"]!!.choices)
         assertTrue(snap.schema["agy_skip_permissions"]!!.requiresConfirmation)
-        assertEquals("local_termux", snap.bridgeId)
+        assertEquals("brg_workstation", snap.bridgeId)
     }
 
     @Test

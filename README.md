@@ -3,11 +3,11 @@
 *(Formerly Voicerr.)* Fork of [`mrsheepuk/ha-live`](https://github.com/mrsheepuk/ha-live) (MIT) paired with a lightweight Python FastAPI **Fleet MCP SSE Bridge** so you can talk with **Pax** on Android over native Gemini Live speech-to-speech with on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
 
 ## Layout
-- `bridge/` — Pure-Python-compatible FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite including `browser-control`), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, WebSocket browser control hub (`/ws/extension`, `/ws/controller`, `/api/v1/browser/*`, and `browser_status`/`browser_inspect`/`browser_command` MCP tools), live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
+- `bridge/` — FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite including `browser-control`), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, WebSocket browser control hub (`/ws/extension`, `/ws/controller`, `/api/v1/browser/*`, and `browser_status`/`browser_inspect`/`browser_command` MCP tools), live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
 - `browser-extension/` — Zero-build Chrome MV3 extension + CLI/SDK (`browser-extension/extension/` loaded unpacked in Chrome) that connects over WebSocket to `pax-fleet-bridge` for full hybrid browser automation (tabs, windows, DOM scripting, screenshots, and `chrome.debugger` CDP). See [browser-extension/README.md](browser-extension/README.md).
-- `termux/` — Idempotent Termux-on-Android bootstrap (`install.sh`), health diagnostics (`doctor.sh`), Hermes MCP setup (`configure-hermes-mcp.sh`), and background-survival guide (`termux/README.md`).
+- `termux/` — *(Deprecated)* Legacy Termux-on-Android bootstrap (`install.sh`), health diagnostics (`doctor.sh`), and migration notice (`termux/README.md`). Use per-workstation / server `pax-fleet-bridge` + QR onboarding instead.
 - `android/` — Forked `ha-live` Android client (`nowake` product flavor, displayed as **Pax**):
-  - Android KeyStore `EncryptedSharedPreferences` for Gemini API key + Fleet Bearer token (`allowBackup="false"`), with one-tap **Local Termux (`http://127.0.0.1:8765`)** and **Remote Host** endpoint profiles.
+  - Android KeyStore `EncryptedSharedPreferences` for Gemini API key + per-device Ed25519 keys (`allowBackup="false"`), with QR onboarding, simultaneous multi-bridge pairing, and optional custom/local loopback endpoints.
   - On-device vectorized SQLite phone transcript recall (`search_phone_transcripts`, `list_phone_conversations`, `get_phone_transcript`).
   - Non-blocking async MCP tool execution + plain-text MCP response fallback.
   - Turn-aware `sendTextWhenIdle()` queue for SSE push-back so updates never cut off active speech.
@@ -16,19 +16,8 @@
 
 ## Quick Start
 
-### Option A: Termux On-Device Default (Recommended)
-Run the Pax bridge directly on your Android phone at `http://127.0.0.1:8765` with zero dependency on a laptop being awake:
-```bash
-# Inside Termux on Android
-pkg install -y git
-git clone https://github.com/berryhill/pax.git ~/pax
-bash ~/pax/termux/install.sh
-bash ~/pax/termux/doctor.sh
-```
-See [termux/README.md](termux/README.md) for Android background-survival settings (Unrestricted battery mode for Termux & Pax, `termux-wake-lock`, and Android 12+ Phantom Process Killer mitigation).
-
-### Option B: Per-Workstation Fleet MCP SSE Bridge (Linux / macOS)
-Run an independent Pax bridge on each workstation you want to control — every workstation maintains its own Ed25519 identity (`~/.local/share/pax/bridge_ed25519.key`, mode `0600`) and SQLite paired-device registry (`~/.local/share/pax/devices.sqlite3`, WAL mode) with zero shared static secrets:
+### 1. Run a Per-Workstation / Server Fleet MCP SSE Bridge (Linux / macOS)
+Run an independent `pax-fleet-bridge` instance on each workstation or server you want to control — every host maintains its own Ed25519 identity (`~/.local/share/pax/bridge_ed25519.key`, mode `0600`) and SQLite paired-device registry (`~/.local/share/pax/devices.sqlite3`, WAL mode) with zero shared static secrets:
 ```bash
 cd bridge
 cp fleet_context.example.md fleet_context.md   # optional: customize your agent roster/context
@@ -38,7 +27,9 @@ Check health: `curl http://127.0.0.1:8765/health` (exposes `bridge_id`, `paired_
 
 > **Upgrading from a legacy `voicerr` Linux systemd unit:** stop and disable the old unit first (`systemctl --user disable --now voicerr-fleet-bridge.service`) before enabling a renamed `pax-fleet-bridge.service` so port `8765` does not collide. Existing data in `~/.local/share/voicerr` is preserved automatically when `FLEET_DATA_DIR` is unset.
 
-### Option C: Hermes Dispatch Pump (`hermes-dispatch-pump`)
+> **Deprecated — Termux on Android:** Hosting `pax-fleet-bridge` inside Termux on Android is deprecated and no longer actively maintained. Migrate to per-workstation / server bridges paired directly over Ed25519 QR onboarding and simultaneous multi-bridge mode (below). Standard Linux/macOS loopback (`127.0.0.1:8765`) remains fully supported for local development and tests. See [termux/README.md](termux/README.md) for legacy details.
+
+#### Optional: Hermes Dispatch Pump (`hermes-dispatch-pump`)
 To run a configurable Hermes task dispatch pump directly from this repository (discovering Hermes profiles, invoking `dispatch.py` on a bounded cycle, and emitting allowlisted JSON-line summaries):
 ```bash
 cp bridge/hermes-dispatch-pump.example.yaml bridge/hermes-dispatch-pump.yaml
@@ -87,7 +78,7 @@ uv run pax-bridge devices revoke <device_id>  # rejected immediately on REST + M
    ```bash
    FLEET_ALLOW_LEGACY_BEARER=0
    ```
-   (Optionally remove `FLEET_BEARER_TOKEN` once no legacy clients such as older extensions rely on it.) Local Termux loopback (`127.0.0.1`) continues to work seamlessly when no static bearer token is set. See [docs/qr-onboarding-protocol.md](docs/qr-onboarding-protocol.md) for the full v1 cryptographic protocol and migration checklist.
+   (Optionally remove `FLEET_BEARER_TOKEN` once no legacy clients such as older extensions rely on it.) Standard local loopback (`127.0.0.1`) development continues to work seamlessly when no static bearer token is set. See [docs/qr-onboarding-protocol.md](docs/qr-onboarding-protocol.md) for the full v1 cryptographic protocol and migration checklist.
 
 ### 5. Optional: Connect Chrome Browser Control Extension
 Load `browser-extension/extension/` unpacked in `chrome://extensions`, open the **Pax Bridge Control** popup, set `ws://127.0.0.1:8765/ws/extension` (or your Tailscale host) + token, and click **Save** -> **Connect**. See [browser-extension/README.md](browser-extension/README.md) for CLI and protocol details.

@@ -142,7 +142,7 @@
                     android:id="@+id/bridgeModeLabel"
                     android:layout_width="wrap_content"
                     android:layout_height="wrap_content"
-                    android:text="Termux Local"
+                    android:text="No bridges"
                     android:textColor="@color/pax_text_primary"
                     android:textSize="11sp"
                     android:textStyle="bold" />

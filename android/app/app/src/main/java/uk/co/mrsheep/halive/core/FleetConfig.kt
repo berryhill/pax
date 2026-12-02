@@ -20,8 +20,13 @@ import java.util.UUID
  * are migrated automatically on first read so existing installs upgrade seamlessly.
  */
 object FleetConfig {
-    const val LOCAL_TERMUX_URL = "http://127.0.0.1:8765"
-    const val LOCAL_TERMUX_BRIDGE_ID = "local_termux"
+    const val LOCAL_LOOPBACK_URL = "http://127.0.0.1:8765"
+    const val LOCAL_LOOPBACK_BRIDGE_ID = "local_loopback"
+    internal const val LEGACY_LOCAL_BRIDGE_ID = "local_termux"
+    @Deprecated("Termux-on-Android bridge hosting is deprecated; use LOCAL_LOOPBACK_URL for local dev.", ReplaceWith("LOCAL_LOOPBACK_URL"))
+    const val LOCAL_TERMUX_URL = LOCAL_LOOPBACK_URL
+    @Deprecated("Termux-on-Android bridge hosting is deprecated; kept for legacy config compatibility.")
+    const val LOCAL_TERMUX_BRIDGE_ID = LEGACY_LOCAL_BRIDGE_ID
     val DEFAULT_RUNTIMES: List<String> = listOf("agy", "hermes")
 
     private const val PREFS_NAME = "fleet_mcp_secure_config"
@@ -100,7 +105,7 @@ object FleetConfig {
             if (!isValidUrl(cleanUrl)) return
             if (!knownUrls.add(cleanUrl)) return
             val id = forcedId ?: if (isLoopbackUrl(cleanUrl)) {
-                LOCAL_TERMUX_BRIDGE_ID
+                LOCAL_LOOPBACK_BRIDGE_ID
             } else {
                 "manual_${UUID.randomUUID().toString().replace("-", "").take(12)}"
             }
@@ -123,7 +128,7 @@ object FleetConfig {
         val legacyBaseUrl = prefs.getString(KEY_BASE_URL, null)
         val legacyBaseToken = prefs.getString(KEY_BEARER_TOKEN, null)
         if (!legacyBaseUrl.isNullOrBlank()) {
-            val name = if (isLoopbackUrl(legacyBaseUrl)) "Local Termux" else deriveNameFromUrl(legacyBaseUrl)
+            val name = deriveNameFromUrl(legacyBaseUrl)
             maybeMigrate(legacyBaseUrl, legacyBaseToken, name)
         }
 
@@ -136,7 +141,7 @@ object FleetConfig {
         val legacyLocalUrl = prefs.getString(KEY_LOCAL_URL, null)
         val legacyLocalToken = prefs.getString(KEY_LOCAL_TOKEN, null)
         if (!legacyLocalUrl.isNullOrBlank()) {
-            maybeMigrate(legacyLocalUrl, legacyLocalToken, "Local Termux", forcedId = LOCAL_TERMUX_BRIDGE_ID)
+            maybeMigrate(legacyLocalUrl, legacyLocalToken, "Local Bridge", forcedId = LEGACY_LOCAL_BRIDGE_ID)
         }
 
         val editor = prefs.edit()
@@ -259,13 +264,13 @@ object FleetConfig {
         val cleanUrl = baseUrl.trim().trimEnd('/')
         val existingByUrl = findBridgeByUrl(context, cleanUrl)
         val bridgeId = existingByUrl?.bridgeId ?: if (isLoopbackUrl(cleanUrl)) {
-            LOCAL_TERMUX_BRIDGE_ID
+            LOCAL_LOOPBACK_BRIDGE_ID
         } else {
             "manual_${UUID.randomUUID().toString().replace("-", "").take(12)}"
         }
         val cleanName = name.trim().ifBlank {
             existingByUrl?.name?.takeIf { it.isNotBlank() }
-                ?: if (isLoopbackUrl(cleanUrl)) "Local Termux" else deriveNameFromUrl(cleanUrl)
+                ?: deriveNameFromUrl(cleanUrl)
         }
         val bridge = PairedBridge(
             bridgeId = bridgeId,
@@ -369,7 +374,7 @@ object FleetConfig {
     fun saveConfig(context: Context, baseUrl: String, bearerToken: String?) {
         addManualBridge(
             context = context,
-            name = if (isLoopbackUrl(baseUrl)) "Local Termux" else deriveNameFromUrl(baseUrl),
+            name = deriveNameFromUrl(baseUrl),
             baseUrl = baseUrl,
             bearerToken = bearerToken
         )
@@ -443,7 +448,7 @@ object FleetConfig {
         return try {
             val host = URI(url.trim()).host?.takeIf { it.isNotBlank() }
             if (host == null) url.trim()
-            else if (host == "127.0.0.1" || host == "localhost" || host == "::1") "Local Termux"
+            else if (host == "127.0.0.1" || host == "localhost" || host == "::1") "Local Bridge"
             else host.substringBefore(".")
         } catch (_: Exception) {
             url.trim()

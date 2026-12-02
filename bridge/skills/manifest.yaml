@@ -9,8 +9,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: compact-startup
     platforms:
-      - termux
       - linux
+      - macos
   - name: phone-vision-inspector
     version: "1.0.0"
     path: phone-vision-inspector/SKILL.md
@@ -23,8 +23,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: local-web-design-viewer
     version: "1.0.0"
     path: local-web-design-viewer/SKILL.md
@@ -35,8 +35,8 @@ skills:
       - ddg-search
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: transcript-memory-analyst
     version: "1.0.0"
     path: transcript-memory-analyst/SKILL.md
@@ -52,8 +52,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: fleet-coordinator
     version: "1.0.0"
     path: fleet-coordinator/SKILL.md
@@ -66,22 +66,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
-  - name: device-ops-termux
-    version: "1.0.0"
-    path: device-ops-termux/SKILL.md
-    locality: local-bridge
-    default_active: false
-    required_local_tools:
-      - get_settings
-      - test_bridge_connection
-      - get_debug_logs
-    required_mcp: []
-    prompt_budget_tier: on-demand
-    platforms:
-      - termux
-      - linux
+      - macos
   - name: profile-architect
     version: "1.0.0"
     path: profile-architect/SKILL.md
@@ -98,8 +84,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: deep-research
     version: "1.0.0"
     path: deep-research/SKILL.md
@@ -110,8 +96,8 @@ skills:
       - ddg-search
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: grounded-citations
     version: "1.0.0"
     path: grounded-citations/SKILL.md
@@ -121,8 +107,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: web-search-ddg
     version: "1.1.0"
     path: web-search-ddg/SKILL.md
@@ -132,8 +118,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: compact-startup
     platforms:
-      - termux
       - linux
+      - macos
   - name: reddit-browse
     version: "1.0.0"
     path: reddit-browse/SKILL.md
@@ -143,19 +129,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: compact-startup
     platforms:
-      - termux
       - linux
-  - name: termux-host
-    version: "1.0.0"
-    path: termux-host/SKILL.md
-    locality: local-bridge
-    default_active: false
-    required_local_tools: []
-    required_mcp: []
-    prompt_budget_tier: on-demand
-    platforms:
-      - termux
-      - linux
+      - macos
   - name: fleet-triage
     version: "1.1.0"
     path: fleet-triage/SKILL.md
@@ -165,8 +140,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: transcript-recall
     version: "1.0.0"
     path: transcript-recall/SKILL.md
@@ -179,8 +154,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: spotify-control
     version: "1.1.0"
     path: spotify-control/SKILL.md
@@ -190,8 +165,8 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos
   - name: browser-control
     version: "1.0.0"
     path: browser-control/SKILL.md
@@ -201,5 +176,5 @@ skills:
     required_mcp: []
     prompt_budget_tier: on-demand
     platforms:
-      - termux
       - linux
+      - macos

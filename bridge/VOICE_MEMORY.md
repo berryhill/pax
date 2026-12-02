@@ -5,7 +5,7 @@ Pax is a personal single-operator bridge with **always-on, bridge-scoped convers
 ## Transport authentication
 
 - When `FLEET_BEARER_TOKEN` is set, every `/mcp_server/*`, `/api/v1/memory*`, and `/api/v1/context/turns` request must present `Authorization: Bearer <token>` (compared in constant time).
-- When `FLEET_BEARER_TOKEN` is unset, requests are permitted **only** when both `FLEET_BRIDGE_HOST` and the client peer address are loopback (`127.0.0.1`, `::1`, or `localhost`)—typical for local Termux or development mode. Non-loopback bindings (such as `0.0.0.0`) fail closed with HTTP `401` unless `FLEET_BEARER_TOKEN` is configured.
+- When `FLEET_BEARER_TOKEN` is unset, requests are permitted **only** when both `FLEET_BRIDGE_HOST` and the client peer address are loopback (`127.0.0.1`, `::1`, or `localhost`)—typical for standard local loopback development and automated tests. Non-loopback bindings (such as `0.0.0.0`) fail closed with HTTP `401` unless `FLEET_BEARER_TOKEN` is configured.
 - Legacy per-user environment variables (`FLEET_USER_TOKEN_HASHES`, `FLEET_BEARER_USER_ID`, `FLEET_DEV_SINGLE_USER_ID`) are deprecated and no longer required; existing `.env` files containing `FLEET_BEARER_USER_ID` are ignored cleanly without error.
 - Use an encrypted transport such as HTTPS or a private Tailscale link for remote access.
 

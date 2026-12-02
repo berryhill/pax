@@ -1,26 +1,24 @@
 ---
 name: fleet-triage
-description: Termux-first voice workflow for routing between on-device tools (web_search, web_fetch, manage_skills) and remote SSH fleet agents cleanly without overlapping dispatches.
+description: Voice workflow for routing between direct bridge tools (web_search, web_fetch, manage_skills) and dispatched workstation/remote fleet agents cleanly without overlapping dispatches.
 tags:
   - voice
   - fleet
   - triage
   - routing
-  - termux
 ---
 
-# Voice Fleet Triage (Termux-First)
+# Voice Fleet Triage
 
-Use this procedure to decide whether to handle a request directly on-device or dispatch to a remote fleet agent.
+Use this procedure to decide whether to handle a request directly via bridge-local tools or dispatch to a workstation or remote fleet agent.
 
 ## Rules
-1. **Default to on-device tools first:**
+1. **Default to direct bridge tools first:**
    - Web lookup, current events, documentation, or quick fact checks → `web_search` and `web_fetch` directly (no agent dispatch needed).
    - Workflow procedures or operational instructions → `manage_skills(action="search" | "load")`.
-   - Local Termux host questions → load `termux-host` skill before escalating.
-2. **Escalate over SSH only when needed:**
-   - Only dispatch to remote hosts (named remote specialist profiles, `remote_hermes`, `agy_workstation`, or laptop agents) when the user explicitly asks about remote repos, specialist agents, desktop-only tooling (`agy`), or workstation services.
-   - If a remote host is asleep or Tailscale is offline, report that cleanly and offer what can be done locally on-device.
+2. **Dispatch to fleet agents when needed:**
+   - Dispatch to local workstation agents (`agy`, `hermes`) or paired remote/specialist agents (`remote_hermes`, `agy_workstation`, or named remote specialist profiles) when the user asks about repositories, code edits, specialist agents, desktop tooling (`agy`), or workstation services.
+   - If a paired workstation or remote host is asleep or unreachable, report that cleanly and offer what can be done on connected bridges or on-device.
 3. **Pick ONE primary target per question** instead of shotgunning multiple parallel dispatches at once:
    - Local or remote codebase / Antigravity coding & GitHub tasks → `agy` or `agy_workstation`.
    - Direct 1:1 message to a named remote specialist profile (e.g., `alice` / `alice-ops`) → dispatch directly to that specialist agent (never bounce through `remote_hermes` / gateway).
