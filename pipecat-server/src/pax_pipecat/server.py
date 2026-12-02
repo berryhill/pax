@@ -33,6 +33,15 @@ from pax_pipecat.auth import (
     mint_coturn_ice_servers,
 )
 from pax_pipecat.config import ServerConfig
+from pax_pipecat.delegation import (
+    DelegationPriority,
+    DelegationQuotaError,
+    DelegationRequest,
+    DelegationStatus,
+    DelegationTaskRecord,
+    SpecialistDelegationCoordinator,
+    SpecialistNotFoundError,
+)
 from pax_pipecat.execution.plane import MultiBridgeExecutionPlane
 from pax_pipecat.observability import (
     SessionMetricsCollector,
@@ -82,6 +91,18 @@ class ImageInjectionPayload(BaseModel):
     mode: str = Field(default="still")
     source: str | None = None
     capture_id: str | None = None
+
+
+class DelegationCreatePayload(BaseModel):
+    specialist: str | None = Field(default=None, max_length=64)
+    prompt: str = Field(min_length=1, max_length=32000)
+    task_category: str = Field(default="general", max_length=64)
+    priority: DelegationPriority = DelegationPriority.NORMAL
+    timeout_sec: float | None = Field(default=None, ge=0.1, le=600.0)
+    max_retries: int | None = Field(default=None, ge=0, le=5)
+    image_base64: str | None = None
+    context_summary: str | None = Field(default=None, max_length=16000)
+    metadata: dict[str, Any] = Field(default_factory=dict)
 
 
 class SessionRegistry:
@@ -152,6 +173,7 @@ def create_app(
     *,
     provider_registry: ProviderRegistry | None = None,
     execution_plane: MultiBridgeExecutionPlane | None = None,
+    delegation_coordinator: SpecialistDelegationCoordinator | None = None,
     webrtc_handler: SmallWebRTCRequestHandler | None = None,
     session_factory: Callable[..., SessionBundle] = build_session_bundle,
 ) -> FastAPI:
@@ -216,6 +238,51 @@ def create_app(
         if execution_plane is not None
         else MultiBridgeExecutionPlane(cfg.bridges)
     )
+    delegations = (
+        delegation_coordinator
+        if delegation_coordinator is not None
+        else SpecialistDelegationCoordinator(
+            cfg.specialists,
+            execution_plane=bridges,
+            max_concurrent_tasks=cfg.max_concurrent_delegations,
+            max_tasks_per_session=cfg.max_delegations_per_session,
+            telemetry_path=cfg.routing_telemetry_path,
+        )
+    )
+
+    async def _forward_specialist_result(record: DelegationTaskRecord) -> None:
+        ctrl = registry.get(record.session_id)
+        if ctrl is None or not ctrl.active or not ctrl.capabilities.supports_context_injection:
+            return
+        if record.status == DelegationStatus.SUCCEEDED:
+            body = record.result_text or "(completed with empty output)"
+        else:
+            body = (
+                f"Specialist '{record.executed_specialist}' ended with "
+                f"status={record.status.value}: {record.error}"
+            )
+        try:
+            await ctrl.inject_context(
+                body,
+                role="developer",
+                run_llm=True,
+                provenance=record.provenance,
+            )
+        except Exception as exc:
+            logger.warning(
+                "Failed injecting specialist result '%s' into session '%s': %s",
+                record.task_id,
+                record.session_id,
+                exc,
+            )
+
+    async def _forward_specialist_frame(session_id: str, frame: Any) -> None:
+        ctrl = registry.get(session_id)
+        if ctrl is not None and ctrl.active:
+            await ctrl.worker.queue_frame(frame)
+
+    delegations.set_result_sink(_forward_specialist_result)
+    delegations.set_frame_sink(_forward_specialist_frame)
 
     async def _forward_bridge_push(text: str, provenance: dict[str, Any]) -> None:
         for ctrl in registry.controllers():
@@ -269,6 +336,10 @@ def create_app(
             for collector in registry.collectors():
                 collector.mark_ended()
             try:
+                await delegations.close()
+            except Exception as exc:
+                logger.warning("Error closing SpecialistDelegationCoordinator: %s", exc)
+            try:
                 await bridges.close()
             except Exception as exc:
                 logger.warning("Error closing MultiBridgeExecutionPlane: %s", exc)
@@ -308,12 +379,83 @@ def create_app(
             "total_sessions": registry.total_count(),
             "providers": providers.list_providers(),
             "execution_plane": bridges.status_summary(),
+            "delegation": delegations.status_summary(),
             **cfg.safe_summary(),
         }
 
     @app.get("/api/v1/bridges")
     async def list_bridges() -> dict[str, Any]:
         return bridges.status_summary()
+
+    @app.get("/api/v1/specialists")
+    async def list_specialists() -> dict[str, Any]:
+        return delegations.status_summary()
+
+    @app.get("/api/v1/routing/telemetry")
+    async def routing_telemetry(limit: int = 50) -> dict[str, Any]:
+        return {
+            "routing_policy": delegations.routing_policy.policy_name,
+            "records": delegations.recent_telemetry(limit=limit),
+        }
+
+    @app.post("/api/v1/sessions/{session_id}/delegations")
+    async def create_session_delegation(
+        session_id: str,
+        payload: DelegationCreatePayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        await _authenticate_request(request)
+        controller = registry.get(session_id)
+        if controller is None:
+            raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
+        try:
+            record = await delegations.submit(
+                DelegationRequest(
+                    session_id=controller.session_id,
+                    specialist=payload.specialist,
+                    prompt=payload.prompt,
+                    task_category=payload.task_category,
+                    priority=payload.priority,
+                    timeout_sec=payload.timeout_sec,
+                    max_retries=payload.max_retries,
+                    image_base64=payload.image_base64,
+                    context_summary=payload.context_summary,
+                    metadata=payload.metadata,
+                )
+            )
+        except SpecialistNotFoundError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except DelegationQuotaError as exc:
+            raise HTTPException(status_code=429, detail=str(exc)) from exc
+        return record.public_summary()
+
+    @app.get("/api/v1/sessions/{session_id}/delegations")
+    async def list_session_delegations(session_id: str, request: Request) -> dict[str, Any]:
+        await _authenticate_request(request)
+        controller = registry.get(session_id)
+        resolved_id = controller.session_id if controller is not None else session_id
+        records = delegations.list_session_tasks(resolved_id)
+        return {
+            "session_id": resolved_id,
+            "tasks": [r.public_summary() for r in records],
+        }
+
+    @app.get("/api/v1/delegations/{task_id}")
+    async def get_delegation(task_id: str, request: Request) -> dict[str, Any]:
+        await _authenticate_request(request)
+        record = delegations.get_task(task_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail=f"Delegation task '{task_id}' not found")
+        return record.public_summary()
+
+    @app.post("/api/v1/delegations/{task_id}/cancel")
+    async def cancel_delegation(task_id: str, request: Request) -> dict[str, Any]:
+        await _authenticate_request(request)
+        try:
+            record = await delegations.cancel_task(task_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return record.public_summary()
 
     @app.get("/api/v1/providers")
     async def list_providers() -> dict[str, Any]:
@@ -477,6 +619,7 @@ def create_app(
                 provider=selected_provider,
                 session_spec=spec,
                 execution_plane=bridges,
+                delegation_coordinator=delegations,
             )
             registry.register(bundle.controller, pc_id=getattr(webrtc_connection, "pc_id", None))
 
@@ -538,6 +681,7 @@ def create_app(
     app.state.config = cfg
     app.state.providers = providers
     app.state.execution_plane = bridges
+    app.state.delegations = delegations
     app.state.registry = registry
     app.state.runner = runner
     app.state.webrtc_handler = handler

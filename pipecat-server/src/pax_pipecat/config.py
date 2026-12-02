@@ -12,6 +12,7 @@ from pipecat.transports.smallwebrtc.connection import IceServer
 from pydantic import BaseModel, Field, field_validator
 
 from pax_pipecat.auth import load_allowed_devices
+from pax_pipecat.delegation.models import SpecialistEndpointConfig
 from pax_pipecat.execution.bridge_client import BridgeEndpointConfig
 
 DEFAULT_SYSTEM_INSTRUCTION = (
@@ -84,6 +85,10 @@ class ServerConfig(BaseModel):
     metrics_path: str | None = None
     max_session_history: int = Field(default=50, ge=1, le=1000)
     bridges: list[BridgeEndpointConfig] = Field(default_factory=list)
+    specialists: list[SpecialistEndpointConfig] = Field(default_factory=list)
+    max_concurrent_delegations: int = Field(default=8, ge=1, le=64)
+    max_delegations_per_session: int = Field(default=4, ge=1, le=32)
+    routing_telemetry_path: str | None = None
     require_auth: bool = False
     allowed_devices: dict[str, str] = Field(default_factory=dict, repr=False)
     signaling_token_secret: str = Field(default="", repr=False)
@@ -153,6 +158,76 @@ class ServerConfig(BaseModel):
         else:
             turn_urls = []
 
+        specialists: list[SpecialistEndpointConfig] = []
+        raw_specialists = os.environ.get("PAX_PIPECAT_SPECIALISTS_JSON", "").strip()
+        if raw_specialists:
+            parsed_specs = json.loads(raw_specialists)
+            if not isinstance(parsed_specs, list):
+                raise ValueError("PAX_PIPECAT_SPECIALISTS_JSON must be a JSON array")
+            specialists = [SpecialistEndpointConfig(**entry) for entry in parsed_specs]
+        else:
+            cloud_url = os.environ.get("PAX_PIPECAT_CLOUD_SPECIALIST_URL", "").strip()
+            if cloud_url:
+                specialists.append(
+                    SpecialistEndpointConfig(
+                        name=os.environ.get("PAX_PIPECAT_CLOUD_SPECIALIST_NAME", "cloud_reasoning").strip()
+                        or "cloud_reasoning",
+                        kind="cloud_openai",
+                        deployment_tier="cloud",
+                        base_url=cloud_url,
+                        model=os.environ.get("PAX_PIPECAT_CLOUD_SPECIALIST_MODEL", "gpt-4o-mini").strip(),
+                        api_key=os.environ.get("PAX_PIPECAT_CLOUD_SPECIALIST_API_KEY", "").strip(),
+                        description="Configurable cloud reasoning & multimodal specialist",
+                    )
+                )
+            gemini_key = (
+                os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
+            ).strip()
+            if _env_bool("PAX_PIPECAT_ENABLE_GEMINI_SPECIALIST", False) and gemini_key:
+                specialists.append(
+                    SpecialistEndpointConfig(
+                        name="gemini_specialist",
+                        kind="gemini",
+                        deployment_tier="cloud",
+                        model=os.environ.get("PAX_PIPECAT_GEMINI_SPECIALIST_MODEL", "gemini-2.5-flash").strip(),
+                        api_key=gemini_key,
+                        description="Cloud Gemini reasoning & vision specialist",
+                    )
+                )
+            gpu1_url = os.environ.get("PAX_PIPECAT_GPU1_SPECIALIST_URL", "").strip()
+            if gpu1_url:
+                specialists.append(
+                    SpecialistEndpointConfig(
+                        name=os.environ.get("PAX_PIPECAT_GPU1_SPECIALIST_NAME", "gpu1_specialist").strip()
+                        or "gpu1_specialist",
+                        kind=os.environ.get("PAX_PIPECAT_GPU1_SPECIALIST_KIND", "qwen3_8b").strip() or "qwen3_8b",
+                        deployment_tier="fast_voice_gpu1",
+                        base_url=gpu1_url,
+                        model=os.environ.get("PAX_PIPECAT_GPU1_SPECIALIST_MODEL", "Qwen/Qwen3-8B").strip(),
+                        fallback_specialist=specialists[0].name if specialists else None,
+                        description="Fast Voice Box GPU 1 silent reasoning/vision specialist",
+                    )
+                )
+            gb10_url = os.environ.get("PAX_PIPECAT_GB10_SPECIALIST_URL", "").strip()
+            if gb10_url:
+                specialists.append(
+                    SpecialistEndpointConfig(
+                        name=os.environ.get("PAX_PIPECAT_GB10_SPECIALIST_NAME", "gb10_specialist").strip()
+                        or "gb10_specialist",
+                        kind=os.environ.get("PAX_PIPECAT_GB10_SPECIALIST_KIND", "qwen3_omni").strip()
+                        or "qwen3_omni",
+                        deployment_tier="gb10_big_brain",
+                        base_url=gb10_url,
+                        model=os.environ.get(
+                            "PAX_PIPECAT_GB10_SPECIALIST_MODEL", "Qwen/Qwen3-Omni-30B-A3B-Instruct"
+                        ).strip(),
+                        fallback_specialist=specialists[0].name if specialists else None,
+                        description="Optional Vast.ai GB10 128 GB heavy async specialist",
+                    )
+                )
+
+        routing_telemetry_path = os.environ.get("PAX_PIPECAT_ROUTING_TELEMETRY_PATH", "").strip() or None
+
         allowed_devices = load_allowed_devices(
             inline_json=os.environ.get("PAX_PIPECAT_ALLOWED_DEVICES_JSON"),
             paired_devices_path=os.environ.get("PAX_PIPECAT_PAIRED_DEVICES_PATH"),
@@ -186,6 +261,10 @@ class ServerConfig(BaseModel):
             metrics_path=metrics_path,
             max_session_history=_env_int("PAX_PIPECAT_MAX_SESSION_HISTORY", 50),
             bridges=bridges,
+            specialists=specialists,
+            max_concurrent_delegations=_env_int("PAX_PIPECAT_MAX_CONCURRENT_DELEGATIONS", 8),
+            max_delegations_per_session=_env_int("PAX_PIPECAT_MAX_DELEGATIONS_PER_SESSION", 4),
+            routing_telemetry_path=routing_telemetry_path,
             require_auth=_env_bool("PAX_PIPECAT_REQUIRE_AUTH", False),
             allowed_devices=allowed_devices,
             signaling_token_secret=os.environ.get("PAX_PIPECAT_SIGNALING_SECRET", "").strip(),
@@ -217,6 +296,8 @@ class ServerConfig(BaseModel):
             "tracing_enabled": self.enable_tracing,
             "metrics_export_enabled": bool(self.metrics_path),
             "configured_bridges": [b.redacted() for b in self.bridges],
+            "configured_specialists": [s.redacted() for s in self.specialists],
+            "routing_telemetry_enabled": bool(self.routing_telemetry_path),
             "auth_required": self.require_auth,
             "allowed_devices_count": len(self.allowed_devices),
             "turn_ephemeral_enabled": bool(self.turn_urls and self.turn_secret),
