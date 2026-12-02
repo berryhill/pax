@@ -6,6 +6,7 @@ import logging
 from dataclasses import dataclass
 from typing import Any
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineParams, PipelineWorker, ProcessorUnusablePolicy
@@ -20,6 +21,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from pax_pipecat.config import ServerConfig
+from pax_pipecat.delegation.coordinator import SpecialistDelegationCoordinator
 from pax_pipecat.execution.plane import MultiBridgeExecutionPlane
 from pax_pipecat.observability import SessionMetricsCollector
 from pax_pipecat.providers import (
@@ -97,6 +99,7 @@ def build_session_bundle(
     provider: PrimaryS2SProvider | None = None,
     session_spec: SessionProviderSpec | None = None,
     execution_plane: MultiBridgeExecutionPlane | None = None,
+    delegation_coordinator: SpecialistDelegationCoordinator | None = None,
     llm_service: Any | None = None,
     enable_silero_vad: bool | None = None,
 ) -> SessionBundle:
@@ -113,10 +116,12 @@ def build_session_bundle(
         default_camera_fps=config.camera_fps,
     )
 
-    tools_schema = None
+    standard_tools: list[Any] = []
     effective_spec = spec
     if execution_plane is not None and validation.effective_tools_enabled:
-        tools_schema = execution_plane.build_tools_schema()
+        bridge_schema = execution_plane.build_tools_schema()
+        if bridge_schema is not None:
+            standard_tools.extend(bridge_schema.standard_tools)
         briefing = execution_plane.merged_instructions()
         if briefing:
             base_prompt = (
@@ -126,6 +131,11 @@ def build_session_bundle(
             )
             merged_prompt = f"<fleet_briefing>\n{briefing}\n</fleet_briefing>\n\n{base_prompt}"
             effective_spec = spec.model_copy(update={"system_instruction": merged_prompt})
+
+    if delegation_coordinator is not None and validation.effective_tools_enabled:
+        standard_tools.extend(delegation_coordinator.build_function_schemas())
+
+    tools_schema = ToolsSchema(standard_tools=standard_tools) if standard_tools else None
 
     transport = SmallWebRTCTransport(
         webrtc_connection=webrtc_connection,
@@ -137,8 +147,10 @@ def build_session_bundle(
     )
 
     llm = llm_service if llm_service is not None else active_provider.build_llm_service(effective_spec)
-    if execution_plane is not None and validation.effective_tools_enabled and tools_schema is not None:
+    if execution_plane is not None and validation.effective_tools_enabled:
         execution_plane.register_on_llm(llm)
+    if delegation_coordinator is not None and validation.effective_tools_enabled:
+        delegation_coordinator.register_on_llm(llm, session_id)
 
     use_vad = config.enable_silero_vad if enable_silero_vad is None else enable_silero_vad
     vad_analyzer = SileroVADAnalyzer() if use_vad else None

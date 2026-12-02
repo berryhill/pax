@@ -27,6 +27,8 @@ Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`
 - `GET /health` — Service health, Pipecat version, registered providers, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
 - `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`ProviderCapabilities`).
 - `GET /api/v1/bridges` — Connected `pax-fleet-bridge` execution plane status, tool count, and auth mode (redacted).
+- `GET /api/v1/specialists` & `GET /api/v1/routing/telemetry` — Configured asynchronous specialists (cloud APIs, existing Hermes/`agy` bridge agents, optional Fast Voice Box GPU 1 / GB10 nodes), `RoutingPolicy` status, and structured routing telemetry.
+- `POST/GET /api/v1/sessions/{session_id}/delegations` & `POST /api/v1/delegations/{task_id}/cancel` — Submit, inspect, and explicitly cancel asynchronous specialist tasks independently of user speech barge-in.
 - `GET/POST /api/v1/ice-config` — Returns STUN/TURN ICE servers (including optional ephemeral Coturn HMAC-SHA1 TURN credentials) and a short-lived signaling bearer token; authenticates Pax v1 Ed25519 `X-Pax-*` headers when enabled.
 - `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer (with optional `request_data` session-start provider/model/voice/FPS selection) and trickle ICE endpoints.
 - `GET /api/v1/sessions` — Active & recent session summaries with capabilities, latency, turns, and error telemetry.
