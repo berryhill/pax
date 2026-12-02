@@ -502,11 +502,15 @@ class MainActivity : AppCompatActivity() {
 
                 // Auto-start video when chat becomes active (if pre-selected)
                 launch {
-                    // Initialize based on current state to avoid re-triggering on activity recreation
-                    var wasActive = viewModel.uiState.value == UiState.ChatActive
+                    // Initialize based on current state to avoid re-triggering on activity recreation or reconnect
+                    var wasActive = viewModel.uiState.value == UiState.ChatActive ||
+                        viewModel.uiState.value is UiState.Reconnecting ||
+                        viewModel.uiState.value is UiState.ExecutingAction
                     viewModel.uiState.collect { state ->
-                        val isNowActive = state == UiState.ChatActive
-                        if (isNowActive && !wasActive && viewModel.videoStartEnabled.value) {
+                        val isNowActive = state == UiState.ChatActive ||
+                            state is UiState.Reconnecting ||
+                            state is UiState.ExecutingAction
+                        if (state == UiState.ChatActive && !wasActive && viewModel.videoStartEnabled.value) {
                             // Just transitioned to ChatActive with video enabled
                             autoStartPreSelectedVideo()
                         }
@@ -712,6 +716,15 @@ class MainActivity : AppCompatActivity() {
                 }
                 populateQuickMessageChips()
                 setupModelCameraCallback()
+            }
+            is UiState.Reconnecting -> {
+                audioVisualizer.setState(VisualizerState.EXECUTING)
+                statusText.text = "Reconnecting (${state.attempt}/${state.maxAttempts})..."
+                mainButton.setOnClickListener(chatButtonClickListener)
+                preVideoButton.visibility = View.GONE
+                quickMessageScrollView.visibility = View.GONE
+                clearButton.visibility = View.GONE
+                cameraToggleButton.visibility = View.GONE
             }
             is UiState.ExecutingAction -> {
                 audioVisualizer.setState(VisualizerState.EXECUTING)

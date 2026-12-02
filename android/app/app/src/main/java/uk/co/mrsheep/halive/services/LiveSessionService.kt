@@ -61,6 +61,7 @@ import uk.co.mrsheep.halive.services.control.LocalUiControlToolProvider
 import uk.co.mrsheep.halive.services.glasses.GlassesVoiceTrigger
 import uk.co.mrsheep.halive.services.conversation.ConversationService
 import uk.co.mrsheep.halive.services.conversation.ConversationServiceFactory
+import uk.co.mrsheep.halive.services.conversation.SessionConnectionState
 import uk.co.mrsheep.halive.services.pipecat.PipecatWebRtcConversationService
 import uk.co.mrsheep.halive.services.mcp.BridgeConnectionState
 import uk.co.mrsheep.halive.services.mcp.McpClientManager
@@ -585,6 +586,12 @@ class LiveSessionService : Service(), AppLogger {
                 val notificationManager = getSystemService(NotificationManager::class.java)
                 notificationManager.notify(NOTIFICATION_ID, createNotification(profile))
 
+                conversationService!!.setConnectionStateListener { state ->
+                    serviceScope.launch {
+                        handleSessionConnectionState(state)
+                    }
+                }
+
                 _isSessionActive.value = true
                 _connectionState.value = UiState.ChatActive
                 acquireSessionWakeLock()
@@ -665,10 +672,38 @@ class LiveSessionService : Service(), AppLogger {
         }
     }
 
+    private fun handleSessionConnectionState(state: SessionConnectionState) {
+        if (!_isSessionActive.value) return
+        when (state) {
+            is SessionConnectionState.Connected -> {
+                if (_connectionState.value is UiState.Reconnecting) {
+                    Log.i(TAG, "Voice session reconnected — restoring ChatActive state")
+                }
+                _connectionState.value = UiState.ChatActive
+            }
+            is SessionConnectionState.Reconnecting -> {
+                Log.w(TAG, "Voice session reconnecting (${state.attempt}/${state.maxAttempts}): ${state.reason}")
+                _connectionState.value = UiState.Reconnecting(
+                    attempt = state.attempt,
+                    maxAttempts = state.maxAttempts,
+                    reason = state.reason
+                )
+            }
+            is SessionConnectionState.Failed -> {
+                Log.e(TAG, "Voice session connection failed permanently: ${state.reason}")
+                stopSessionInternal(finalState = UiState.Error(state.reason))
+            }
+        }
+    }
+
     /**
      * Stops the current conversation session.
      */
     fun stopSession() {
+        stopSessionInternal(finalState = UiState.ReadyToTalk)
+    }
+
+    private fun stopSessionInternal(finalState: UiState) {
         BeepHelper.playEndBeep(this)
         releaseSessionWakeLock()
 
@@ -678,9 +713,10 @@ class LiveSessionService : Service(), AppLogger {
         }
 
         try {
+            conversationService?.setConnectionStateListener(null)
             conversationService?.stopSession()
         } catch (e: Exception) {
-            _connectionState.value = UiState.Error("Failed to stop session: ${e.message}")
+            Log.e(TAG, "Error stopping conversation service: ${e.message}")
         }
 
         // Flush any remaining finalized voice turn before tearing down MCP
@@ -711,7 +747,7 @@ class LiveSessionService : Service(), AppLogger {
         _modelWatchingCamera.value = null
 
         _isSessionActive.value = false
-        _connectionState.value = UiState.ReadyToTalk
+        _connectionState.value = finalState
 
         // Stop the foreground service
         stopForeground(STOP_FOREGROUND_REMOVE)

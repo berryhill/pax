@@ -23,6 +23,8 @@ import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.ConnectivityManager
+import android.net.Network
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
@@ -45,6 +47,7 @@ import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import uk.co.mrsheep.halive.services.audio.MicrophoneHelper
 import uk.co.mrsheep.halive.services.camera.VideoSource
+import uk.co.mrsheep.halive.services.conversation.SessionConnectionState
 import uk.co.mrsheep.halive.services.geminidirect.protocol.AudioTranscriptionConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.AutomaticActivityDetection
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ContextWindowCompressionConfig
@@ -103,7 +106,8 @@ class GeminiLiveSession(
     private val context: Context,
     sharedHttpClient: okhttp3.OkHttpClient,
     private val onAudioLevel: ((Float) -> Unit)? = null,
-    private val logger: AppLogger? = null
+    private val logger: AppLogger? = null,
+    private val onConnectionStateChanged: ((SessionConnectionState) -> Unit)? = null
 ) {
     companion object {
         private const val TAG = "GeminiLiveSession"
@@ -139,6 +143,38 @@ class GeminiLiveSession(
         // Default context window compression thresholds (runtime-configurable via LiveSessionConfig).
         internal const val COMPRESSION_TRIGGER_TOKENS = LiveSessionConfig.DEFAULT_TRIGGER_TOKENS
         internal const val COMPRESSION_TARGET_TOKENS = LiveSessionConfig.DEFAULT_TARGET_TOKENS
+
+        internal val RECONNECT_BACKOFF_DELAYS_MS = longArrayOf(0L, 1_000L, 2_000L, 4_000L, 8_000L)
+
+        /**
+         * Returns true only for non-retryable auth/quota/billing disconnects.
+         * Transient protocol/frame errors (including 1007 during language switches or stale handles)
+         * should recover via reconnect rather than silently killing the session.
+         */
+        internal fun isFatalDisconnectError(code: Int, reason: String): Boolean {
+            return reason.contains("credits are depleted", ignoreCase = true) ||
+                reason.contains("API key not valid", ignoreCase = true) ||
+                reason.contains("API_KEY_INVALID", ignoreCase = true) ||
+                reason.contains("quota", ignoreCase = true) ||
+                reason.contains("billing", ignoreCase = true) ||
+                reason.contains("permission denied", ignoreCase = true) ||
+                reason.contains("unauthenticated", ignoreCase = true)
+        }
+
+        /**
+         * Returns true when a disconnect code/reason indicates the server rejected session state
+         * or a resumption handle, so the next reconnect should start fresh instead of re-sending
+         * a poisoned handle.
+         */
+        internal fun shouldClearResumptionHandle(code: Int, reason: String): Boolean {
+            return code == 1007 ||
+                code == 1008 ||
+                reason.contains("resumption", ignoreCase = true) ||
+                reason.contains("handle", ignoreCase = true) ||
+                reason.contains("not found", ignoreCase = true) ||
+                reason.contains("expired", ignoreCase = true) ||
+                reason.contains("invalid argument", ignoreCase = true)
+        }
     }
 
     private val client = GeminiLiveClient(apiKey, sharedHttpClient, logger = logger)
@@ -233,6 +269,12 @@ class GeminiLiveSession(
     private var previousAudioMode: Int = AudioManager.MODE_NORMAL
     private var audioRoutingConfigured: Boolean = false
     private var audioDeviceCallback: AudioDeviceCallback? = null
+
+    // Network connectivity observer to recover promptly after Wi-Fi/cellular transitions
+    private var connectivityManager: ConnectivityManager? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    @Volatile
+    private var hasSeenInitialNetwork = false
 
     // New audio pipeline components for playback
     private var jitterBuffer: JitterBuffer? = null
@@ -411,6 +453,10 @@ class GeminiLiveSession(
             playbackThread?.start()
             Log.d(TAG, "Playback thread started")
 
+            // Observe network transitions so Wi-Fi/cellular switches trigger graceful recovery
+            registerNetworkCallback()
+
+            onConnectionStateChanged?.invoke(SessionConnectionState.Connected)
             Log.i(TAG, "Gemini Live session started successfully")
 
         } catch (e: Exception) {
@@ -441,8 +487,9 @@ class GeminiLiveSession(
                         voiceConfig = VoiceConfig(
                             prebuiltVoiceConfig = PrebuiltVoiceConfig(savedVoiceName),
                         ),
-                        // TODO: Make language code configurable
-                        languageCode = "en-US"
+                        // Omit languageCode so Gemini Live native audio auto-detects and switches
+                        // languages seamlessly without cutting off mid-conversation.
+                        languageCode = null
                     ),
                     thinkingConfig = thinkingConfig,
                 ),
@@ -492,12 +539,20 @@ class GeminiLiveSession(
                     }
                 }
 
-                val backoffDelaysMs = longArrayOf(0L, 1_000L, 2_000L, 4_000L, 8_000L)
+                val backoffDelaysMs = RECONNECT_BACKOFF_DELAYS_MS
                 for ((idx, delayMs) in backoffDelaysMs.withIndex()) {
                     if (!isSessionActive) return
-                    if (delayMs > 0L) delay(delayMs)
-
                     val attempt = idx + 1
+                    onConnectionStateChanged?.invoke(
+                        SessionConnectionState.Reconnecting(
+                            attempt = attempt,
+                            maxAttempts = backoffDelaysMs.size,
+                            reason = reason
+                        )
+                    )
+                    if (delayMs > 0L) delay(delayMs)
+                    if (!isSessionActive) return
+
                     val handleToTry = latestResumptionHandle
                     Log.i(
                         TAG,
@@ -536,6 +591,7 @@ class GeminiLiveSession(
                             "Reconnect",
                             "Reconnected seamlessly on attempt $attempt (resumed=${handleToTry != null})"
                         )
+                        onConnectionStateChanged?.invoke(SessionConnectionState.Connected)
                         return
                     }
 
@@ -549,11 +605,64 @@ class GeminiLiveSession(
                     }
                 }
 
+                val failureDetail = lastDisconnectReason ?: "Lost connection to Gemini Live ($reason)"
                 Log.e(TAG, "Exhausted all Gemini Live reconnect attempts ($reason)")
                 debugLog("Reconnect", "Failed to reconnect after ${backoffDelaysMs.size} attempts ($reason)", success = false)
+                if (isSessionActive) {
+                    isSessionActive = false
+                    onConnectionStateChanged?.invoke(SessionConnectionState.Failed(failureDetail))
+                }
             } finally {
                 pendingSetupComplete = null
                 isReconnecting = false
+            }
+        }
+    }
+
+    private fun registerNetworkCallback() {
+        try {
+            val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return
+            connectivityManager = cm
+            hasSeenInitialNetwork = false
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    if (!hasSeenInitialNetwork) {
+                        hasSeenInitialNetwork = true
+                        return
+                    }
+                    if (isSessionActive && !isReconnecting && !client.isConnected()) {
+                        Log.i(TAG, "Network restored while disconnected — triggering Gemini Live reconnect")
+                        debugLog("Network", "Network restored — reconnecting Gemini Live")
+                        sessionScope.launch(Dispatchers.IO) {
+                            reconnectSession(reason = "network restored", waitForIdleTurn = false)
+                        }
+                    }
+                }
+
+                override fun onLost(network: Network) {
+                    if (isSessionActive) {
+                        Log.w(TAG, "Active network lost during Gemini Live session")
+                        debugLog("Network", "Network lost — awaiting recovery", success = false)
+                    }
+                }
+            }
+            cm.registerDefaultNetworkCallback(cb)
+            networkCallback = cb
+        } catch (e: Exception) {
+            Log.w(TAG, "Could not register network callback: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        val cm = connectivityManager
+        val cb = networkCallback
+        connectivityManager = null
+        networkCallback = null
+        if (cm != null && cb != null) {
+            try {
+                cm.unregisterNetworkCallback(cb)
+            } catch (e: Exception) {
+                Log.w(TAG, "Error unregistering network callback: ${e.message}")
             }
         }
     }
@@ -941,11 +1050,18 @@ class GeminiLiveSession(
                         }
                         // Immediately unblock any in-flight SetupComplete wait so setup/retry sees the exact failure
                         pendingSetupComplete?.complete(false)
-                        val isFatalAccountError = message.code == 1007 ||
-                            message.reason.contains("credits are depleted", ignoreCase = true) ||
-                            message.reason.contains("API key not valid", ignoreCase = true) ||
-                            message.reason.contains("quota", ignoreCase = true)
-                        if (hasCompletedInitialSetup && !isReconnecting && !isFatalAccountError) {
+                        if (shouldClearResumptionHandle(message.code, message.reason)) {
+                            Log.w(TAG, "Clearing resumption handle after code=${message.code} so reconnect starts cleanly")
+                            latestResumptionHandle = null
+                        }
+                        val isFatalAccountError = isFatalDisconnectError(message.code, message.reason)
+                        if (hasCompletedInitialSetup && isFatalAccountError) {
+                            Log.e(TAG, "Fatal Gemini Live disconnect — notifying failure: $lastDisconnectReason")
+                            isSessionActive = false
+                            onConnectionStateChanged?.invoke(
+                                SessionConnectionState.Failed(lastDisconnectReason ?: "Disconnected from Gemini Live")
+                            )
+                        } else if (hasCompletedInitialSetup && !isReconnecting) {
                             sessionScope.launch(Dispatchers.IO) {
                                 reconnectSession(
                                     reason = "disconnect (${message.code}: ${message.reason})",
@@ -1171,6 +1287,20 @@ class GeminiLiveSession(
             return
         }
 
+        // Wait briefly if a reconnect is currently in flight so text isn't silently dropped
+        if (isReconnecting || !client.isConnected()) {
+            val waitDeadline = SystemClock.elapsedRealtime() + 6_000L
+            while (isSessionActive && (isReconnecting || !client.isConnected()) &&
+                SystemClock.elapsedRealtime() < waitDeadline
+            ) {
+                delay(150)
+            }
+            if (!isSessionActive || !client.isConnected()) {
+                Log.w(TAG, "sendText skipped — session did not reconnect in time")
+                return
+            }
+        }
+
         try {
             Log.d(TAG, "Sending text: $text")
 
@@ -1230,6 +1360,9 @@ class GeminiLiveSession(
         Log.d(TAG, "Closing session")
 
         isSessionActive = false
+
+        // Unregister network connectivity observer
+        unregisterNetworkCallback()
 
         // Stop video capture (video source is managed externally, we just stop using it)
         stopVideoCapture()

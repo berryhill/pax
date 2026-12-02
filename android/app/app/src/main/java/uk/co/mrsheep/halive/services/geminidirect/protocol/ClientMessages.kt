@@ -112,7 +112,7 @@ data class SpeechConfig(
     @SerialName("voice_config")
     val voiceConfig: VoiceConfig,
     @SerialName("language_code")
-    val languageCode: String?
+    val languageCode: String? = null
 )
 
 @Serializable

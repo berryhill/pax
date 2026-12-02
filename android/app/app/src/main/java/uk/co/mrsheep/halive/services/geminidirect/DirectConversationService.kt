@@ -16,6 +16,7 @@ import uk.co.mrsheep.halive.services.audio.MicrophoneHelper
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.ToolExecutor
 import uk.co.mrsheep.halive.services.conversation.ConversationService
+import uk.co.mrsheep.halive.services.conversation.SessionConnectionState
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import uk.co.mrsheep.halive.services.mcp.ToolCallResult
 import uk.co.mrsheep.halive.services.geminidirect.protocol.FunctionCall
@@ -53,6 +54,11 @@ class DirectConversationService(private val context: Context) :
     private var interruptable: Boolean = true
     private var thinkingLevel: String? = null
     private var logger: AppLogger? = null
+    private var onConnectionStateChanged: ((SessionConnectionState) -> Unit)? = null
+
+    override fun setConnectionStateListener(listener: ((SessionConnectionState) -> Unit)?) {
+        this.onConnectionStateChanged = listener
+    }
 
     private val json = Json {
         encodeDefaults = true
@@ -128,7 +134,14 @@ class DirectConversationService(private val context: Context) :
 
             // Create session with shared HTTP client
             val app = context.applicationContext as HAGeminiApp
-            session = GeminiLiveSession(apiKey, context, app.sharedHttpClient, onAudioLevel = onAudioLevel, logger = logger)
+            session = GeminiLiveSession(
+                apiKey,
+                context,
+                app.sharedHttpClient,
+                onAudioLevel = onAudioLevel,
+                logger = logger,
+                onConnectionStateChanged = { state -> onConnectionStateChanged?.invoke(state) }
+            )
 
             val protocolToolCallHandler: suspend (FunctionCall) -> FunctionResponse = { call ->
                 try {
@@ -260,6 +273,7 @@ class DirectConversationService(private val context: Context) :
             modelName = null
             voiceName = null
             onAudioLevel = null
+            onConnectionStateChanged = null
             Log.d(TAG, "Cleanup completed")
         } catch (e: Exception) {
             Log.e(TAG, "Error during cleanup", e)

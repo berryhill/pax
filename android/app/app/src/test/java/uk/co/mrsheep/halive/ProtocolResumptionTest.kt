@@ -6,13 +6,17 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import uk.co.mrsheep.halive.services.geminidirect.GeminiLiveSession
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ClientMessage
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ContextWindowCompressionConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.GenerationConfig
+import uk.co.mrsheep.halive.services.geminidirect.protocol.PrebuiltVoiceConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.ServerMessage
 import uk.co.mrsheep.halive.services.geminidirect.protocol.SessionResumptionConfig
 import uk.co.mrsheep.halive.services.geminidirect.protocol.SetupMessage
 import uk.co.mrsheep.halive.services.geminidirect.protocol.SlidingWindow
+import uk.co.mrsheep.halive.services.geminidirect.protocol.SpeechConfig
+import uk.co.mrsheep.halive.services.geminidirect.protocol.VoiceConfig
 
 class ProtocolResumptionTest {
 
@@ -76,5 +80,48 @@ class ProtocolResumptionTest {
             """{"usageMetadata":{"totalTokenCount":123}}"""
         )
         assertTrue(usageMsg is ServerMessage.Ignored)
+    }
+
+    @Test
+    fun speechConfigOmitsLanguageCodeForMultilingualAutoDetect() {
+        val setup = ClientMessage(
+            setup = SetupMessage(
+                model = "models/gemini-3.1-flash-live-preview",
+                generationConfig = GenerationConfig(
+                    responseModalities = listOf("AUDIO"),
+                    speechConfig = SpeechConfig(
+                        voiceConfig = VoiceConfig(PrebuiltVoiceConfig("Aoede")),
+                        languageCode = null
+                    )
+                )
+            )
+        )
+        val encoded = setupJson.encodeToString(ClientMessage.serializer(), setup)
+        assertTrue(encoded.contains("\"voice_name\":\"Aoede\""))
+        assertFalse(encoded.contains("language_code"))
+    }
+
+    @Test
+    fun disconnectClassificationAllowsReconnectOnTransientErrorsAndClearsPoisonedHandles() {
+        // Generic 1007 / 1008 / 1006 / IO errors should reconnect rather than die silently
+        assertFalse(GeminiLiveSession.isFatalDisconnectError(1007, "Invalid frame payload data"))
+        assertFalse(GeminiLiveSession.isFatalDisconnectError(1008, "Session resumption handle expired"))
+        assertFalse(GeminiLiveSession.isFatalDisconnectError(1006, "EOFException"))
+        assertFalse(GeminiLiveSession.isFatalDisconnectError(-1, "SocketException: Software caused connection abort"))
+
+        // Genuine auth / quota / billing errors are fatal and must surface failure immediately
+        assertTrue(GeminiLiveSession.isFatalDisconnectError(1008, "API key not valid. Please pass a valid API key."))
+        assertTrue(GeminiLiveSession.isFatalDisconnectError(1008, "Your credits are depleted"))
+        assertTrue(GeminiLiveSession.isFatalDisconnectError(1008, "Quota exceeded for project"))
+        assertTrue(GeminiLiveSession.isFatalDisconnectError(1008, "Unauthenticated request"))
+
+        // Poisoned handles / 1007 / 1008 should clear the resumption handle before reconnecting
+        assertTrue(GeminiLiveSession.shouldClearResumptionHandle(1007, "Invalid argument"))
+        assertTrue(GeminiLiveSession.shouldClearResumptionHandle(1008, "Policy violation"))
+        assertTrue(GeminiLiveSession.shouldClearResumptionHandle(1011, "Session resumption handle expired"))
+
+        // Normal network drops should preserve the resumption handle for seamless continuation
+        assertFalse(GeminiLiveSession.shouldClearResumptionHandle(1006, "Connection reset by peer"))
+        assertFalse(GeminiLiveSession.shouldClearResumptionHandle(-1, "SocketTimeoutException: timeout"))
     }
 }

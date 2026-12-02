@@ -41,6 +41,7 @@ import uk.co.mrsheep.halive.services.bridge.PaxRequestSigner
 import uk.co.mrsheep.halive.services.camera.CameraFacing
 import uk.co.mrsheep.halive.services.camera.VideoSource
 import uk.co.mrsheep.halive.services.conversation.ConversationService
+import uk.co.mrsheep.halive.services.conversation.SessionConnectionState
 import uk.co.mrsheep.halive.services.mcp.McpTool
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -75,6 +76,11 @@ class PipecatWebRtcConversationService(
     private var transcriptor: ((String?, String?, Boolean) -> Unit)? = null
     private var onAudioLevel: ((Float) -> Unit)? = null
     private var logger: AppLogger? = null
+    private var onConnectionStateChanged: ((SessionConnectionState) -> Unit)? = null
+
+    override fun setConnectionStateListener(listener: ((SessionConnectionState) -> Unit)?) {
+        this.onConnectionStateChanged = listener
+    }
 
     private var signalingClient: PipecatSignalingClient? = null
     private var audioRouter: PipecatAudioRouter? = null
@@ -382,9 +388,17 @@ class PipecatWebRtcConversationService(
 
         reconnectJob?.cancel()
         reconnectJob = scope.launch {
+            var lastError: String? = null
             try {
                 for (attempt in 1..MAX_RECONNECT_ATTEMPTS) {
                     if (isStopping || isConnected) break
+                    onConnectionStateChanged?.invoke(
+                        SessionConnectionState.Reconnecting(
+                            attempt = attempt,
+                            maxAttempts = MAX_RECONNECT_ATTEMPTS,
+                            reason = reason
+                        )
+                    )
                     val backoffMs = RECONNECT_BASE_DELAY_MS * (1L shl (attempt - 1))
                     Log.i(TAG, "Scheduling Lane 2 reconnect attempt $attempt/$MAX_RECONNECT_ATTEMPTS in ${backoffMs}ms ($reason)")
                     delay(backoffMs)
@@ -394,9 +408,11 @@ class PipecatWebRtcConversationService(
                     }
                     if (result.isSuccess) {
                         Log.i(TAG, "Lane 2 reconnect succeeded on attempt $attempt")
+                        onConnectionStateChanged?.invoke(SessionConnectionState.Connected)
                         break
                     } else {
                         val safeErr = SecretRedactor.redact(result.exceptionOrNull()?.message ?: "unknown error")
+                        lastError = safeErr
                         Log.w(TAG, "Lane 2 reconnect attempt $attempt failed: $safeErr")
                         logEvent(
                             toolName = "Lane 2 Reconnect",
@@ -405,6 +421,10 @@ class PipecatWebRtcConversationService(
                             result = safeErr
                         )
                     }
+                }
+                if (!isStopping && !isConnected) {
+                    val detail = lastError ?: "Lost connection to Lane 2 server ($reason)"
+                    onConnectionStateChanged?.invoke(SessionConnectionState.Failed(detail))
                 }
             } finally {
                 reconnectInProgress.set(false)

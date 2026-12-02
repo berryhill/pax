@@ -86,6 +86,16 @@ object TalkDockStateReducer {
                 showVideoButton = true,
                 showRetryButton = false
             )
+            is UiState.Reconnecting -> TalkDockUiModel(
+                orbState = PaxOrbView.VisualState.EXECUTING,
+                statusKicker = "RECONNECTING · ${uiState.attempt}/${uiState.maxAttempts}",
+                primaryButtonLabel = "END",
+                primaryButtonEnabled = true,
+                isCallActive = true,
+                showBargeIn = false,
+                showVideoButton = false,
+                showRetryButton = false
+            )
             is UiState.ExecutingAction -> TalkDockUiModel(
                 orbState = PaxOrbView.VisualState.EXECUTING,
                 statusKicker = "EXECUTING · ${uiState.tool.uppercase()}",
