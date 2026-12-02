@@ -1,0 +1,42 @@
+# Pax Lane 2 — Pipecat Media & Session Server (PoC)
+
+Standalone **Lane 2 (`Pipecat Multi-Model`)** proof-of-concept server introduced under Epic [#79](https://github.com/berryhill/pax/issues/79) / Workstream 2 ([#82](https://github.com/berryhill/pax/issues/82)).
+
+- **Strictly isolated from Lane 1 (`Gemini Direct`) and `bridge/` (`pax-fleet-bridge`)**: `bridge/` retains zero Pipecat or WebRTC dependencies, and Lane 1 Android sessions continue connecting directly to Gemini Live unchanged.
+- **Linux / macOS server runtime only** (Termux-on-Android hosting is deprecated per [#78](https://github.com/berryhill/pax/issues/78)).
+- Built on canonical **`pipecat-ai >= 1.17.0`** primitives:
+  - `PipelineWorker` + `WorkerRunner(auto_end=False)`
+  - `SmallWebRTCTransport` (`audio_in`, `audio_out`, `video_in` camera `>= 1 FPS`, Tailscale 1280 MTU SCTP clamp `1100`)
+  - `GeminiLiveLLMService` (reference native S2S provider via non-deprecated `Settings`)
+  - `UserBotLatencyObserver`, `ServiceMetricsObserver`, `TurnTrackingObserver`, optional OpenTelemetry tracing, and JSONL metrics export
+
+## Quick Start
+
+```bash
+cd pipecat-server
+cp .env.example .env
+# Edit .env and set GEMINI_API_KEY=<your-google-ai-studio-key>
+uv sync
+uv run pax-pipecat
+```
+
+Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`).
+
+### Live Endpoints
+- `GET /health` — Service health, Pipecat version, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
+- `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer and trickle ICE endpoints.
+- `GET /api/v1/sessions` — Active & recent session summaries with per-session latency/turn counts.
+- `GET /api/v1/metrics/summary` — Aggregate P50/P95/P99 user-bot latency, service TTFB/TTFA, turn, and interruption statistics.
+- `GET /client/` — Optional `pipecat-ai-prebuilt` browser WebRTC test UI for immediate audio + webcam validation.
+
+## Testing
+
+```bash
+cd pipecat-server
+uv run pytest tests
+```
+
+Verify Lane 1 isolation remains intact:
+```bash
+./scripts/check-lane1-isolation.sh --diff-base origin/main
+```
