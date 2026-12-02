@@ -1073,7 +1073,11 @@ class MultiBridgeMcpManager(
             "end_room",
             "browser_command",
             "browser_inspect",
-            "browser_status"
+            "browser_status",
+            "get_bridge_config",
+            "update_bridge_config",
+            "reset_bridge_config",
+            "manage_fleet_agents"
         )
     }
 }

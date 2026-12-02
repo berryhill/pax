@@ -362,6 +362,83 @@ class MultiBridgeMcpManagerTest {
         assertTrue(byBridge.content.first().text!!.contains("Tab A"))
     }
 
+    @Test
+    fun bridgeConfigToolsInjectBridgeParamAndRouteToTargetedBridge() = runBlocking {
+        val b1 = bridge("brg_mac", "Studio Mac", "https://mac.example")
+        val b2 = bridge("brg_linux", "Linux Box", "https://linux.example")
+
+        val configTools = defaultTools() + listOf(
+            McpTool("get_bridge_config", "Get config", McpInputSchema("object", emptyMap())),
+            McpTool(
+                "update_bridge_config",
+                "Update config",
+                McpInputSchema("object", mapOf("updates" to McpProperty("object", "Updates")))
+            ),
+            McpTool("reset_bridge_config", "Reset config", McpInputSchema("object", emptyMap())),
+            McpTool(
+                "manage_fleet_agents",
+                "Manage agents",
+                McpInputSchema("object", mapOf("action" to McpProperty("string", "Action")))
+            )
+        )
+
+        val epMac = FakeEndpoint("brg_mac", "Studio Mac", "sess_mac", tools = configTools) { name, _ ->
+            when (name) {
+                "get_bridge_config" -> ok("""{"effective":{"agy_timeout_sec":600},"overrides":{}}""")
+                "update_bridge_config" -> ok("""{"applied":true,"apply_mode":"hot_apply","effective":{"agy_timeout_sec":1800}}""")
+                "reset_bridge_config" -> ok("""{"applied":true,"reset_keys":["agy_timeout_sec"]}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+        val epLinux = FakeEndpoint("brg_linux", "Linux Box", "sess_linux", tools = configTools) { name, _ ->
+            when (name) {
+                "get_bridge_config" -> ok("""{"effective":{"agy_timeout_sec":1800},"overrides":{"agy_timeout_sec":1800}}""")
+                "update_bridge_config" -> ok("""{"applied":true,"apply_mode":"hot_apply","effective":{"agy_timeout_sec":1800}}""")
+                "reset_bridge_config" -> ok("""{"applied":true,"reset_keys":["agy_timeout_sec"]}""")
+                else -> ok("""{"ok":true}""")
+            }
+        }
+
+        val manager = MultiBridgeMcpManager { if (it.bridgeId == "brg_mac") epMac else epLinux }
+        manager.connectAll(listOf(b1, b2))
+
+        val tools = manager.getTools().associateBy { it.name }
+        for (toolName in listOf("get_bridge_config", "update_bridge_config", "reset_bridge_config", "manage_fleet_agents")) {
+            assertTrue(
+                "$toolName should declare optional bridge parameter",
+                tools[toolName]?.inputSchema?.properties?.containsKey("bridge") == true
+            )
+        }
+
+        // Targeted update_bridge_config routes only to Linux Box and strips 'bridge' before forwarding
+        val updRes = manager.callTool(
+            "update_bridge_config",
+            mapOf(
+                "bridge" to JsonPrimitive("Linux Box"),
+                "updates" to json.parseToJsonElement("""{"agy_timeout_sec":1800}""")
+            )
+        )
+        assertFalse(updRes.isError == true)
+        val updJson = json.parseToJsonElement(updRes.content.first().text!!).jsonObject
+        assertEquals("brg_linux", updJson["bridge_id"]?.jsonPrimitive?.content)
+        assertEquals("Linux Box", updJson["bridge_name"]?.jsonPrimitive?.content)
+        assertEquals(0, epMac.receivedCalls.count { it.first == "update_bridge_config" })
+        val forwarded = epLinux.receivedCalls.single { it.first == "update_bridge_config" }
+        assertFalse(forwarded.second.containsKey("bridge"))
+        assertTrue(forwarded.second.containsKey("updates"))
+
+        // Targeted get_bridge_config routes only to Studio Mac
+        val getRes = manager.callTool(
+            "get_bridge_config",
+            mapOf("bridge" to JsonPrimitive("brg_mac"))
+        )
+        assertFalse(getRes.isError == true)
+        val getJson = json.parseToJsonElement(getRes.content.first().text!!).jsonObject
+        assertEquals("Studio Mac", getJson["bridge_name"]?.jsonPrimitive?.content)
+        assertEquals(1, epMac.receivedCalls.count { it.first == "get_bridge_config" })
+        assertEquals(0, epLinux.receivedCalls.count { it.first == "get_bridge_config" })
+    }
+
     companion object {
         private fun ok(text: String) = ToolCallResult(
             isError = false,

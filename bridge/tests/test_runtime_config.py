@@ -448,12 +448,22 @@ class TestMcpConfigToolsAndFleetAgents:
             data, is_err = await call_tool("get_bridge_config", {"keys": ["agy_timeout_sec"]})
             assert not is_err
             assert data["effective"]["agy_timeout_sec"] == 240
+            assert data["defaults"]["agy_timeout_sec"] == 240
+            assert data["overrides"] == {}
 
-            err_data, is_err = await call_tool("get_bridge_config", {"keys": ["bearer_token"]})
-            assert is_err
-            assert "Tier-0" in err_data["error"]
+            for secret_key in ("bearer_token", "gemini_api_key", "agy_bin"):
+                err_data, is_err = await call_tool("get_bridge_config", {"keys": [secret_key]})
+                assert is_err
+                assert "Tier-0" in err_data["error"]
 
-            # 3. update_bridge_config hot-applies Tier 1
+                upd_err, is_err = await call_tool(
+                    "update_bridge_config",
+                    {"updates": {secret_key: "tampered"}, "confirmed": True},
+                )
+                assert is_err
+                assert "Tier-0" in upd_err["error"]
+
+            # 3. update_bridge_config hot-applies Tier 1 & get_bridge_config surfaces overrides vs defaults
             upd, is_err = await call_tool(
                 "update_bridge_config",
                 {"updates": {"agy_timeout_sec": 1800}},
@@ -462,6 +472,43 @@ class TestMcpConfigToolsAndFleetAgents:
             assert upd["applied"] is True
             assert upd["apply_mode"] == "hot_apply"
             assert jobs._adapters["agy"]._timeout_sec == 1800
+
+            timeouts_after, is_err = await call_tool(
+                "get_bridge_config",
+                {"keys": ["agy_timeout_sec", "hermes_run_budget_sec"]},
+            )
+            assert not is_err
+            assert timeouts_after["effective"]["agy_timeout_sec"] == 1800
+            assert timeouts_after["defaults"]["agy_timeout_sec"] == 240
+            assert timeouts_after["overrides"] == {"agy_timeout_sec": 1800}
+            assert timeouts_after["effective"]["hermes_run_budget_sec"] == 240
+            assert "hermes_run_budget_sec" not in timeouts_after["overrides"]
+            assert "super-secret-bearer-token" not in json.dumps(timeouts_after)
+            assert "AIza-super-secret-key" not in json.dumps(timeouts_after)
+
+            # 3b. Tier-2 setting via MCP requires confirmed=true, then hot-applies and persists across restart
+            t2_unconf, is_err = await call_tool(
+                "update_bridge_config",
+                {"updates": {"agy_skip_permissions": True}},
+            )
+            assert not is_err
+            assert t2_unconf["applied"] is False
+            assert t2_unconf["confirmation_required"] is True
+            assert t2_unconf["tier2_keys"] == ["agy_skip_permissions"]
+            assert jobs._adapters["agy"]._skip_permissions is False
+
+            t2_conf, is_err = await call_tool(
+                "update_bridge_config",
+                {"updates": {"agy_skip_permissions": True}, "confirmed": True},
+            )
+            assert not is_err
+            assert t2_conf["applied"] is True
+            assert jobs._adapters["agy"]._skip_permissions is True
+
+            # Verify MCP-applied overrides persist across a fresh app reload
+            reloaded_app = create_app(cfg)
+            assert reloaded_app.state.config.agy_timeout_sec == 1800
+            assert reloaded_app.state.config.agy_skip_permissions is True
 
             # 4. manage_fleet_agents: list, update timeout (Tier 1), disable/enable, add/remove (Tier 2)
             listed, is_err = await call_tool("manage_fleet_agents", {"action": "list"})
@@ -565,5 +612,27 @@ class TestMcpConfigToolsAndFleetAgents:
             if line.strip()
         ]
         cfg_events = [e for e in events if e.get("event") == "config_change"]
-        assert len(cfg_events) >= 6
+        assert len(cfg_events) >= 7
         assert all(e.get("caller") == "device:dev-123" for e in cfg_events)
+
+    def test_fleet_context_example_documents_config_tools_and_guardrails(self) -> None:
+        example_path = Path(__file__).resolve().parents[1] / "fleet_context.example.md"
+        text = example_path.read_text(encoding="utf-8")
+
+        # Documents all three conversational runtime config tools and concrete examples
+        assert "get_bridge_config" in text
+        assert "update_bridge_config" in text
+        assert "reset_bridge_config" in text
+        assert 'update_bridge_config(updates={"agy_timeout_sec": 1800})' in text
+        assert "overridden from startup defaults" in text.lower() or "overridden" in text.lower()
+        assert 'bridge="workstation"' in text
+
+        # Explicit guardrails: Tier-2 confirmation, Tier-0 secrets/bootstrap paths, no unprompted self-edits
+        assert "Tier-2" in text
+        assert "confirmed=true" in text
+        assert "confirmation_required: true" in text
+        assert "Tier-0" in text
+        assert "bearer_token" in text
+        assert "gemini_api_key" in text
+        assert "agy_bin" in text
+        assert "unprompted" in text.lower()
