@@ -25,6 +25,7 @@ Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`
 ### Live Endpoints
 - `GET /health` — Service health, Pipecat version, registered providers, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
 - `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`ProviderCapabilities`).
+- `GET /api/v1/bridges` — Connected `pax-fleet-bridge` execution plane status, tool count, and auth mode (redacted).
 - `POST /api/offer` & `PATCH /api/offer` — `SmallWebRTCTransport` SDP offer/answer (with optional `request_data` session-start provider/model/voice/FPS selection) and trickle ICE endpoints.
 - `GET /api/v1/sessions` — Active & recent session summaries with capabilities, latency, turns, and error telemetry.
 - `POST /api/v1/sessions/{session_id}/context` — Inject asynchronous context into an active session (`interruptible=False`, capability-gated).

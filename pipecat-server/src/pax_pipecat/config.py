@@ -11,6 +11,8 @@ from dotenv import load_dotenv
 from pipecat.transports.smallwebrtc.connection import IceServer
 from pydantic import BaseModel, Field, field_validator
 
+from pax_pipecat.execution.bridge_client import BridgeEndpointConfig
+
 DEFAULT_SYSTEM_INSTRUCTION = (
     "You are Pax running on Lane 2 (Pipecat Multi-Model). "
     "Respond naturally, concisely, and conversationally."
@@ -80,6 +82,7 @@ class ServerConfig(BaseModel):
     enable_tracing: bool = False
     metrics_path: str | None = None
     max_session_history: int = Field(default=50, ge=1, le=1000)
+    bridges: list[BridgeEndpointConfig] = Field(default_factory=list)
 
     @field_validator("gemini_model")
     @classmethod
@@ -110,6 +113,27 @@ class ServerConfig(BaseModel):
 
         metrics_path = os.environ.get("PAX_PIPECAT_METRICS_PATH", "").strip() or None
 
+        bridges: list[BridgeEndpointConfig] = []
+        raw_bridges = os.environ.get("PAX_PIPECAT_BRIDGES_JSON", "").strip()
+        if raw_bridges:
+            parsed_bridges = json.loads(raw_bridges)
+            if not isinstance(parsed_bridges, list):
+                raise ValueError("PAX_PIPECAT_BRIDGES_JSON must be a JSON array")
+            bridges = [BridgeEndpointConfig(**entry) for entry in parsed_bridges]
+        else:
+            single_url = os.environ.get("PAX_PIPECAT_BRIDGE_URL", "").strip()
+            if single_url:
+                bridges = [
+                    BridgeEndpointConfig(
+                        name=os.environ.get("PAX_PIPECAT_BRIDGE_NAME", "primary").strip() or "primary",
+                        url=single_url,
+                        device_id=os.environ.get("PAX_PIPECAT_BRIDGE_DEVICE_ID", "").strip() or None,
+                        private_key_path=os.environ.get("PAX_PIPECAT_BRIDGE_KEY_PATH", "").strip() or None,
+                        private_seed_b64url=os.environ.get("PAX_PIPECAT_BRIDGE_SEED_B64URL", "").strip() or None,
+                        bearer_token=os.environ.get("PAX_PIPECAT_BRIDGE_BEARER_TOKEN", "").strip() or None,
+                    )
+                ]
+
         return cls(
             host=os.environ.get("PAX_PIPECAT_HOST", "0.0.0.0").strip() or "0.0.0.0",
             port=_env_int("PAX_PIPECAT_PORT", 8766),
@@ -137,6 +161,7 @@ class ServerConfig(BaseModel):
             enable_tracing=_env_bool("PAX_PIPECAT_ENABLE_TRACING", False),
             metrics_path=metrics_path,
             max_session_history=_env_int("PAX_PIPECAT_MAX_SESSION_HISTORY", 50),
+            bridges=bridges,
         )
 
     def pipecat_ice_servers(self) -> list[IceServer]:
@@ -160,4 +185,5 @@ class ServerConfig(BaseModel):
             "ice_servers": [item.redacted() for item in self.ice_servers],
             "tracing_enabled": self.enable_tracing,
             "metrics_export_enabled": bool(self.metrics_path),
+            "configured_bridges": [b.redacted() for b in self.bridges],
         }

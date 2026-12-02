@@ -20,6 +20,7 @@ from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from pax_pipecat.config import ServerConfig
+from pax_pipecat.execution.plane import MultiBridgeExecutionPlane
 from pax_pipecat.observability import SessionMetricsCollector
 from pax_pipecat.providers import (
     CapabilityValidationResult,
@@ -95,6 +96,7 @@ def build_session_bundle(
     *,
     provider: PrimaryS2SProvider | None = None,
     session_spec: SessionProviderSpec | None = None,
+    execution_plane: MultiBridgeExecutionPlane | None = None,
     llm_service: Any | None = None,
     enable_silero_vad: bool | None = None,
 ) -> SessionBundle:
@@ -111,6 +113,20 @@ def build_session_bundle(
         default_camera_fps=config.camera_fps,
     )
 
+    tools_schema = None
+    effective_spec = spec
+    if execution_plane is not None and validation.effective_tools_enabled:
+        tools_schema = execution_plane.build_tools_schema()
+        briefing = execution_plane.merged_instructions()
+        if briefing:
+            base_prompt = (
+                spec.system_instruction
+                if spec.system_instruction is not None
+                else config.system_instruction
+            )
+            merged_prompt = f"<fleet_briefing>\n{briefing}\n</fleet_briefing>\n\n{base_prompt}"
+            effective_spec = spec.model_copy(update={"system_instruction": merged_prompt})
+
     transport = SmallWebRTCTransport(
         webrtc_connection=webrtc_connection,
         params=build_transport_params(
@@ -120,11 +136,14 @@ def build_session_bundle(
         ),
     )
 
-    llm = llm_service if llm_service is not None else active_provider.build_llm_service(spec)
+    llm = llm_service if llm_service is not None else active_provider.build_llm_service(effective_spec)
+    if execution_plane is not None and validation.effective_tools_enabled and tools_schema is not None:
+        execution_plane.register_on_llm(llm)
+
     use_vad = config.enable_silero_vad if enable_silero_vad is None else enable_silero_vad
     vad_analyzer = SileroVADAnalyzer() if use_vad else None
 
-    context = LLMContext()
+    context = LLMContext(tools=tools_schema) if tools_schema is not None else LLMContext()
     context_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
