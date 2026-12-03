@@ -26,6 +26,7 @@ pythonpath = ["src"]
 
 [project.scripts]
 pax-pipecat = "pax_pipecat.cli:main"
+pax-pipecat-bench = "pax_pipecat.benchmarks.cli:main"
 
 [build-system]
 requires = ["hatchling"]
