@@ -25,7 +25,8 @@ Default port is **`8766`** (avoiding collision with `pax-fleet-bridge` on `8765`
 
 ### Live Endpoints
 - `GET /health` — Service health, Pipecat version, registered providers, configured model/voice, camera FPS, ICE summary, active session count (all secrets redacted).
-- `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`ProviderCapabilities`).
+- `GET /health/ready` & `GET /api/v1/topology` — Deep non-blocking readiness and distributed topology probes across `Realtime-Venus Omni`, `MiniCPM-o 4.5`, `Gemini Live`, GPU 1 / GB10 / cloud specialists, local GPUs, and remote `pax-fleet-bridge` endpoints (graceful degradation; HTTP 503 only when zero primary providers are ready).
+- `GET /api/v1/providers` — Capability discovery across all registered primary native S2S providers (`Realtime-Venus Omni` 1st, `MiniCPM-o 4.5` 2nd, `Gemini Live`).
 - `GET /api/v1/bridges` — Connected `pax-fleet-bridge` execution plane status, tool count, and auth mode (redacted).
 - `GET /api/v1/specialists` & `GET /api/v1/routing/telemetry` — Configured asynchronous specialists (cloud APIs, existing Hermes/`agy` bridge agents, optional Fast Voice Box GPU 1 / GB10 nodes), `RoutingPolicy` status, and structured routing telemetry.
 - `POST/GET /api/v1/sessions/{session_id}/delegations` & `POST /api/v1/delegations/{task_id}/cancel` — Submit, inspect, and explicitly cancel asynchronous specialist tasks independently of user speech barge-in.

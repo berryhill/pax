@@ -1,0 +1,15 @@
+[Unit]
+Description=Pax Lane 2 Pipecat Media & Multi-Model Session Server
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/code/pax/pipecat-server
+Environment=PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=%h/code/pax/pipecat-server/start.sh
+Restart=always
+RestartSec=3
+TimeoutStopSec=10
+
+[Install]
+WantedBy=default.target

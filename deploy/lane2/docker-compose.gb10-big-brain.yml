@@ -1,0 +1,37 @@
+# Pax Lane 2 — Optional Vast.ai GB10 Big Brain Box (aarch64, NVIDIA GB10 128 GB Unified, sm_121, CUDA 13+)
+# Strictly optional on-demand asynchronous specialist tier (WS7 automatic fallback to Cloud APIs when offline).
+
+services:
+  gb10-specialist:
+    image: ${VLLM_ARM64_IMAGE:-nvcr.io/nvidia/vllm:latest}
+    container_name: pax-gb10-specialist
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve ${GB10_SPECIALIST_MODEL:-Qwen/Qwen3-Omni-30B-A3B-Instruct}
+        --trust-remote-code
+        --gpu-memory-utilization ${GB10_MEM_UTIL:-0.82}
+        --max-num-seqs ${GB10_MAX_CONCURRENCY:-4}
+        ${GB10_EXTRA_ARGS:-}
+        --host 0.0.0.0 --port ${GB10_PORT:-8000}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://127.0.0.1:${GB10_PORT:-8000}/health || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 5

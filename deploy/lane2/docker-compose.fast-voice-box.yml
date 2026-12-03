@@ -1,0 +1,207 @@
+# Pax Lane 2 — Vast.ai Fast Voice Box (x86_64, 2 x RTX 5060 Ti 16 GB, sm_120)
+# Evaluation Profiles (NOT guaranteed hardware compatibility claims — validate via Exps 1-4):
+#   - config-b-venus-1gpu   : [1st] Realtime-Venus Omni (GPU 0, quantized) + silent specialist (GPU 1)
+#   - config-d-venus-2gpu   : [1st Fallback] Realtime-Venus Omni 2-GPU stage split (GPU 0 Thinker + GPU 1 Talker/Code2Wav)
+#   - config-a-minicpm-1gpu : [2nd] MiniCPM-o 4.5 INT4/AWQ (GPU 0) + silent specialist (GPU 1)
+#   - config-d-minicpm-2gpu : [2nd Alt] MiniCPM-o 4.5 2-GPU stage split (minicpmo_4_5_2gpu.yaml)
+#   - config-c-dual-s2s     : [Stretch] Realtime-Venus Omni (GPU 0) + MiniCPM-o 4.5 (GPU 1) — still 1 active speaker/session
+#   - cpu-cloud-only        : pipecat-server only (cloud S2S / Gemini Live fallback)
+#
+# Usage:
+#   docker compose -f deploy/lane2/docker-compose.fast-voice-box.yml --profile config-b-venus-1gpu up -d
+
+services:
+  pipecat-server:
+    image: ${PAX_PIPECAT_IMAGE:-python:3.12-slim}
+    container_name: pax-pipecat-server
+    network_mode: host
+    restart: unless-stopped
+    working_dir: /app/pipecat-server
+    volumes:
+      - ../../pipecat-server:/app/pipecat-server:ro
+      - ${PAX_STATE_DIR:-/workspace/pax-state}:/workspace/pax-state
+    env_file:
+      - path: ../../pipecat-server/.env
+        required: false
+    environment:
+      PAX_PIPECAT_HOST: ${PAX_PIPECAT_HOST:-0.0.0.0}
+      PAX_PIPECAT_PORT: ${PAX_PIPECAT_PORT:-8766}
+      PAX_PIPECAT_PROVIDER: ${PAX_PIPECAT_PROVIDER:-realtime_venus}
+      PAX_PIPECAT_REALTIME_VENUS_URL: ${PAX_PIPECAT_REALTIME_VENUS_URL:-http://127.0.0.1:8091}
+      PAX_PIPECAT_MINICPM_O_URL: ${PAX_PIPECAT_MINICPM_O_URL:-http://127.0.0.1:8092}
+      PAX_PIPECAT_GPU1_SPECIALIST_URL: ${PAX_PIPECAT_GPU1_SPECIALIST_URL:-}
+      PAX_PIPECAT_GB10_SPECIALIST_URL: ${PAX_PIPECAT_GB10_SPECIALIST_URL:-}
+      PAX_PIPECAT_STATE_DB_PATH: /workspace/pax-state/lane2_state.sqlite3
+      PAX_PIPECAT_ROUTING_TELEMETRY_PATH: /workspace/pax-state/routing_telemetry.jsonl
+      PAX_PIPECAT_METRICS_PATH: /workspace/pax-state/session_metrics.jsonl
+      PIPECAT_SCTP_MAX_CHUNK_SIZE: ${PIPECAT_SCTP_MAX_CHUNK_SIZE:-1100}
+    command: ["bash", "-lc", "pip install -q uv && uv run pax-pipecat"]
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c 'import urllib.request; urllib.request.urlopen(\"http://127.0.0.1:8766/health\", timeout=3)'"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+
+  # Priority 1 — Config B: Realtime-Venus Omni on GPU 0 (16 GB independent pool)
+  venus-omni-gpu0:
+    image: ${VLLM_OMNI_IMAGE:-vllm/vllm-omni:latest}
+    container_name: pax-venus-omni-gpu0
+    profiles: ["config-b-venus-1gpu", "config-c-dual-s2s"]
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      CUDA_VISIBLE_DEVICES: "0"
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+      - ${VENUS_MODEL_DIR:-/workspace/models/Realtime-Venus}:/models/Realtime-Venus:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0"]
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve /models/Realtime-Venus/Realtime-Venus-Omni
+        --omni --trust-remote-code
+        --deploy-config ${VENUS_1GPU_DEPLOY_CONFIG:-vllm_omni/deploy/realtime_venus_omni.yaml}
+        --gpu-memory-utilization ${VENUS_GPU_MEM_UTIL:-0.85}
+        --max-num-seqs ${VENUS_MAX_CONCURRENCY:-2}
+        ${VENUS_EXTRA_ARGS:-}
+        --host 127.0.0.1 --port 8091
+
+  # Priority 1 Fallback — Config D: Realtime-Venus Omni 2-GPU stage split (GPU 0 Thinker + GPU 1 Talker/Code2Wav)
+  venus-omni-2gpu:
+    image: ${VLLM_OMNI_IMAGE:-vllm/vllm-omni:latest}
+    container_name: pax-venus-omni-2gpu
+    profiles: ["config-d-venus-2gpu"]
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      CUDA_VISIBLE_DEVICES: "0,1"
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+      - ${VENUS_MODEL_DIR:-/workspace/models/Realtime-Venus}:/models/Realtime-Venus:ro
+      - ./vllm_omni/realtime_venus_omni_2gpu.yaml:/etc/pax/realtime_venus_omni_2gpu.yaml:ro
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve /models/Realtime-Venus/Realtime-Venus-Omni
+        --omni --trust-remote-code
+        --deploy-config /etc/pax/realtime_venus_omni_2gpu.yaml
+        --max-num-seqs ${VENUS_MAX_CONCURRENCY:-2}
+        ${VENUS_EXTRA_ARGS:-}
+        --host 127.0.0.1 --port 8091
+
+  # Priority 2 — Config A: MiniCPM-o 4.5 (INT4/AWQ) on GPU 0 (or GPU 1 in stretch Config C)
+  minicpm-o-1gpu:
+    image: ${VLLM_OMNI_IMAGE:-vllm/vllm-omni:latest}
+    container_name: pax-minicpm-o-1gpu
+    profiles: ["config-a-minicpm-1gpu", "config-c-dual-s2s"]
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      CUDA_VISIBLE_DEVICES: ${MINICPM_GPU_ID:-0}
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["${MINICPM_GPU_ID:-0}"]
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve ${MINICPM_MODEL:-openbmb/MiniCPM-o-4_5}
+        --omni --trust-remote-code
+        --deploy-config ${MINICPM_1GPU_DEPLOY_CONFIG:-vllm_omni/deploy/minicpmo_4_5_duplex.yaml}
+        --gpu-memory-utilization ${MINICPM_GPU_MEM_UTIL:-0.85}
+        --max-num-seqs ${MINICPM_MAX_CONCURRENCY:-2}
+        ${MINICPM_EXTRA_ARGS:-}
+        --host 127.0.0.1 --port 8092
+
+  # Priority 2 Alt — Config D: MiniCPM-o 4.5 2-GPU stage split
+  minicpm-o-2gpu:
+    image: ${VLLM_OMNI_IMAGE:-vllm/vllm-omni:latest}
+    container_name: pax-minicpm-o-2gpu
+    profiles: ["config-d-minicpm-2gpu"]
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      CUDA_VISIBLE_DEVICES: "0,1"
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["0", "1"]
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve ${MINICPM_MODEL:-openbmb/MiniCPM-o-4_5}
+        --omni --trust-remote-code
+        --deploy-config vllm_omni/deploy/minicpmo_4_5_2gpu.yaml
+        --max-num-seqs ${MINICPM_MAX_CONCURRENCY:-2}
+        ${MINICPM_EXTRA_ARGS:-}
+        --host 127.0.0.1 --port 8092
+
+  # Silent Async Specialist on GPU 1 (used in Config B & Config A; never speaks directly to user)
+  gpu1-specialist:
+    image: ${VLLM_IMAGE:-vllm/vllm-openai:latest}
+    container_name: pax-gpu1-specialist
+    profiles: ["config-b-venus-1gpu", "config-a-minicpm-1gpu"]
+    network_mode: host
+    ipc: host
+    restart: unless-stopped
+    environment:
+      CUDA_VISIBLE_DEVICES: "1"
+      HF_HOME: /workspace/hf-cache
+      HF_HUB_ENABLE_HF_TRANSFER: "1"
+    volumes:
+      - ${HF_CACHE_DIR:-/workspace/hf-cache}:/workspace/hf-cache
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              device_ids: ["1"]
+              capabilities: [gpu]
+    command:
+      - bash
+      - -lc
+      - >
+        vllm serve ${GPU1_SPECIALIST_MODEL:-Qwen/Qwen3-8B}
+        --gpu-memory-utilization ${GPU1_MEM_UTIL:-0.85}
+        --max-num-seqs ${GPU1_MAX_CONCURRENCY:-4}
+        ${GPU1_EXTRA_ARGS:-}
+        --host 127.0.0.1 --port 8001
