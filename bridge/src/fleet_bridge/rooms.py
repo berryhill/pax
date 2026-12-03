@@ -110,6 +110,7 @@ class Room:
     title: str
     owner_session_id: str
     private: bool
+    owner_source: str = "phone"
     max_auto_hops: int = 3
     status: RoomStatus = "active"
     created_at: float = field(default_factory=time.time)
@@ -291,6 +292,7 @@ class RoomManager:
         self,
         *,
         owner_session_id: str,
+        owner_source: str = "phone",
         private: bool = False,
         agents: list[str] | None = None,
         title: str = "",
@@ -302,6 +304,7 @@ class RoomManager:
             room_id=room_id,
             title=title.strip() or "Live Group Room",
             owner_session_id=owner_session_id,
+            owner_source=owner_source or "phone",
             private=private,
             max_auto_hops=hops,
         )
@@ -357,6 +360,7 @@ class RoomManager:
         session_id: str,
         *,
         private: bool = False,
+        source: str | None = None,
     ) -> Room | None:
         self.expire_idle_rooms()
         rid = self._active_room_by_session.get(session_id)
@@ -367,12 +371,14 @@ class RoomManager:
                     return None
                 return room
         if not private:
-            # Only route passive turns to a non-detached room whose owning voice call is still live.
+            # Only route passive turns to a non-detached room from the SAME channel
+            # so turns from Chrome never leak into an active phone group room (and vice versa).
             for candidate in reversed(list(self._rooms.values())):
                 if (
                     not candidate.private
                     and candidate.status != "ended"
                     and candidate.detached_at is None
+                    and (source is None or candidate.owner_source == source)
                 ):
                     return candidate
         return None
@@ -694,9 +700,10 @@ class RoomManager:
         external_id: str | None = None,
         private: bool = False,
         turn_ts: float | None = None,
+        source: str | None = None,
     ) -> dict[str, Any] | None:
         """Fan out a finalized user/Gemini voice turn into the session's active room, if any."""
-        room = self.get_active_room_for_session(session_id, private=private)
+        room = self.get_active_room_for_session(session_id, private=private, source=source)
         if room is None or room.status == "ended":
             return None
 

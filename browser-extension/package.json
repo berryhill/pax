@@ -1,6 +1,6 @@
 {
   "name": "pax-browser-extension",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "private": true,
   "description": "Zero-build Chrome MV3 browser extension with Pax Side Panel (text chat + Gemini Live voice) and Pax Bridge browser control.",
   "type": "module",

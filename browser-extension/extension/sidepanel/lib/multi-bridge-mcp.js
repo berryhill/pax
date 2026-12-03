@@ -224,6 +224,10 @@ export class MultiBridgeMcpManager {
     return Boolean(this.slots.get(id)?.client?.isConnected);
   }
 
+  getBridgeSessionId(id) {
+    return this.slots.get(id)?.client?.sessionId || null;
+  }
+
   get instructions() {
     return this.mergedServerInstructions();
   }

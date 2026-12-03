@@ -50,6 +50,9 @@ const LEGACY_DEFAULT_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
 const TEXT_SYSTEM_PROMPT = [
   'You are Pax, a concise, capable personal AI assistant running inside the user\'s Chrome Side Panel with full parity to Pax on Android.',
   'You have direct browser control (`browser_status`, `browser_inspect`, `browser_command`) plus Pax Fleet Bridge MCP tools (fleet agents `dispatch_task`/`check_status`/`list_agents`, live rooms `room_manage`/`room_send`, web & Reddit search, skills, and shared memory `remember_fact`/`recall_memory`).',
+  'Conversation boundaries:',
+  '- This Chrome Side Panel is a separate active conversation from phone calls, though you are the same Pax agent with shared facts and fleet state.',
+  '- Never mix unrelated phone conversation topics into this chat unless asked; when asked about prior phone calls or another device, call `recall_memory(source="phone")` or `recall_memory(query="...")`.',
   'Browser control rules:',
   '- ALWAYS use `browser_command` directly when asked to open tabs (`method="tabs.create"`, `params=\'{"url":"https://...","active":true}\'`), navigate (`tabs.navigate`), list/focus/close tabs, click (`dom.click`), type (`dom.type`), evaluate JS (`page.eval`), or take screenshots (`tabs.screenshot`).',
   '- Use `browser_inspect` to read the active tab text and interactive selectors.',
@@ -63,6 +66,7 @@ const VOICE_SYSTEM_PROMPT = [
   'You are Pax, a concise, natural voice agent running inside the user\'s Chrome Side Panel with full parity to Pax on Android — including direct browser control (`browser_command`, `browser_inspect`, `browser_status`), local MCP tools, memory, and multi-agent fleet capabilities (`dispatch_task`, `check_status`, live rooms).',
   'Speaking & tool rules:',
   '- Keep every response crisp, direct, and conversational — designed to be spoken aloud. Never read markdown, code fences, brackets, or raw URLs aloud unless asked.',
+  '- This Chrome Side Panel is a separate active conversation from phone calls, though you are the same Pax agent; call `recall_memory(source="phone")` whenever asked about prior phone calls.',
   '- Use `browser_command` immediately when asked to open tabs, navigate, click, type, or inspect pages — never say you lack browser tools.',
   '- For multi-step coding, research, or command execution, call `dispatch_task(agent, prompt)` directly to the requested agent, confirm briefly, and wait for the automatic fleet update.',
   '- When a [Fleet update ...] message arrives, summarize it naturally in one or two brief spoken sentences.',
@@ -477,6 +481,10 @@ async function flushTurnsToBridgeMemory(explicitTurns = null) {
       ? createPaxRequestSigner(await ensureDeviceIdentity())
       : null;
 
+  const activeBridgeSessionId = targetBridge
+    ? mcpClient.getBridgeSessionId(targetBridge.id)
+    : null;
+
   const res = await syncContextTurns({
     httpUrl,
     token: targetBridge
@@ -485,7 +493,8 @@ async function flushTurnsToBridgeMemory(explicitTurns = null) {
         : ''
       : getEffectiveBridgeToken(),
     authSigner,
-    sessionId: store.sessionId,
+    sessionId: activeBridgeSessionId || store.sessionId,
+    source: 'chrome',
     turns,
     enabled: chatSettings.memorySync,
   });
