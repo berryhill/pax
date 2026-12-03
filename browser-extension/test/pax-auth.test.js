@@ -269,9 +269,10 @@ test('completeBridgePairing completes mutual Ed25519 handshake and rejects forge
     };
     const uri = `pax://pair?d=${b64urlEncode(new TextEncoder().encode(JSON.stringify(payloadObj)))}`;
 
-    // 1. Valid mutual pairing succeeds
+    // 1. Valid mutual pairing succeeds (including terminal-wrapped URI with newlines & indent spaces)
+    const wrappedUri = `${uri.slice(0, 48)}\n    ${uri.slice(48, 110)}\n    ${uri.slice(110)}`;
     const result = await completeBridgePairing({
-      rawPayload: uri,
+      rawPayload: wrappedUri,
       identity,
       clockEpochSeconds: () => 1700000400,
       nonceGenerator: () => 'pair_nonce_1234567890',
