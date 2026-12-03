@@ -50,10 +50,10 @@ const ORB_STATES = {
 };
 
 const DIAGRAM_FLOWS = {
-  all: '<strong>Full Picture:</strong> Pax connects your phone, your computer browser, and the AI agents on your machines into one shared personal context — working in both directions.',
-  tab: '<strong>Phone ↔ Computer Tab:</strong> Talk to Pax on your phone about the page open in Chrome on your computer — Pax reads your active tab, brings the context right into your conversation, and keeps your browser and phone in sync.',
-  outbound: '<strong>You → Your Agents:</strong> Ask from your phone or Chrome side panel to kick off coding, research, or web tasks on your computers — while you keep moving without waiting.',
-  inbound: '<strong>Agents → You:</strong> When an agent finishes a task, finds an answer, or needs a decision, it reaches back through Pax and speaks up naturally on your phone or browser when you are free.',
+  all: '<strong>Full Picture:</strong> Pax connects your phone (paired with wearables like smart glasses and gesture rings), your computer browser, and the AI agents on your machines into one shared personal context — working in both directions.',
+  tab: '<strong>Phone ↔ Computer Tab:</strong> Talk to Pax on your phone — or hands-free through paired smart glasses — about the page open in Chrome on your computer, keeping your phone and browser in sync.',
+  outbound: '<strong>You → Your Agents:</strong> Ask from your phone, wearables, or Chrome side panel to kick off coding, research, or web tasks on your computers — while you keep moving without waiting.',
+  inbound: '<strong>Agents → You:</strong> When an agent finishes a task, finds an answer, or needs a decision, it reaches back through Pax and speaks up naturally on your phone, glasses, or browser when you are free.',
 };
 
 // Theme switcher (defaults to Dark to match Pax mobile & Chrome)
