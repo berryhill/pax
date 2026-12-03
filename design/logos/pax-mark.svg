@@ -1,0 +1,43 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Pax Logo Mark">
+  <defs>
+    <linearGradient id="pax-orbit-dark" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#A78BFA" />
+    </linearGradient>
+    <linearGradient id="pax-core-dark" x1="56" y1="46" x2="72" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#5EEAD4" />
+      <stop offset="100%" stop-color="#34D399" />
+    </linearGradient>
+    <radialGradient id="pax-halo-dark" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.22" />
+      <stop offset="100%" stop-color="#2DD4BF" stop-opacity="0" />
+    </radialGradient>
+  </defs>
+
+  <!-- Subtle nocturnal core glow -->
+  <circle cx="64" cy="60" r="36" fill="url(#pax-halo-dark)" />
+
+  <!-- Outer open orbital ring (full-duplex channel & fleet ring) -->
+  <path
+    d="M 77.5 114.2 A 52 52 0 1 1 114.2 77.5"
+    stroke="url(#pax-orbit-dark)"
+    stroke-width="5.5"
+    stroke-linecap="round"
+  />
+
+  <!-- Orbiting satellite node (paired workstation fleet) -->
+  <circle cx="100.8" cy="100.8" r="5.5" fill="#A78BFA" />
+
+  <!-- Open-aperture geometric P monogram -->
+  <path
+    d="M 45 93 L 45 35 L 64 35 A 19 19 0 0 1 64 73 L 57 73"
+    stroke="#F8FAFC"
+    stroke-width="11"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Live voice resonance core inside the acoustic aperture -->
+  <circle cx="64" cy="54" r="6.5" fill="url(#pax-core-dark)" />
+</svg>

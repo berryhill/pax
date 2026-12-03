@@ -1,0 +1,36 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none" role="img" aria-label="Pax Logo Mark (Light Surface)">
+  <defs>
+    <linearGradient id="pax-orbit-light" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2" />
+      <stop offset="55%" stop-color="#0D9488" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="pax-core-light" x1="56" y1="46" x2="72" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+
+  <!-- Outer open orbital ring -->
+  <path
+    d="M 77.5 114.2 A 52 52 0 1 1 114.2 77.5"
+    stroke="url(#pax-orbit-light)"
+    stroke-width="5.5"
+    stroke-linecap="round"
+  />
+
+  <!-- Orbiting satellite node -->
+  <circle cx="100.8" cy="100.8" r="5.5" fill="#7C3AED" />
+
+  <!-- Open-aperture geometric P monogram -->
+  <path
+    d="M 45 93 L 45 35 L 64 35 A 19 19 0 0 1 64 73 L 57 73"
+    stroke="#0F172A"
+    stroke-width="11"
+    stroke-linecap="round"
+    stroke-linejoin="round"
+  />
+
+  <!-- Live voice resonance core -->
+  <circle cx="64" cy="54" r="6.5" fill="url(#pax-core-light)" />
+</svg>
