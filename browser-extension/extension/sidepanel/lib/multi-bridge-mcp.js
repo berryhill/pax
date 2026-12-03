@@ -134,6 +134,54 @@ export function maybeInjectBridgeParam(tool) {
   };
 }
 
+export function buildMcpDisconnectedPromptNote(aggState) {
+  if (!aggState || aggState.connectedCount > 0) return '';
+  if (aggState.totalEnabled === 0) {
+    return (
+      'Runtime bridge status: No Pax Fleet Bridge is configured in this extension. ' +
+      'Only local Chrome browser tools (`browser_status`, `browser_inspect`, `browser_command`) are attached right now; ' +
+      'Pax shared memory (`recall_memory`/`remember_fact`) and fleet tools (`dispatch_task`, rooms, skills) are unavailable until a bridge is added in the Bridge tab.'
+    );
+  }
+  const firstErr = (aggState.bridges || []).find((b) => b.lastError)?.lastError || '';
+  if (aggState.hasAuthError) {
+    return (
+      `Runtime bridge status: Pax Fleet Bridge authentication failed (${firstErr || 'HTTP 401 Unauthorized'}). ` +
+      'Only local Chrome browser tools (`browser_status`, `browser_inspect`, `browser_command`) are attached right now — ' +
+      'Pax memory (`recall_memory`/`remember_fact`) and fleet tools are NOT attached. ' +
+      'If the user asks about prior Pax conversations, memory, or fleet agents, tell them directly that Pax Bridge is unauthorized and they need to add their Bridge Bearer token or pair via Ed25519 (`pax-bridge pair`) in the Side Panel Bridge tab.'
+    );
+  }
+  return (
+    `Runtime bridge status: Pax Fleet Bridge is currently offline${firstErr ? ` (${firstErr})` : ''}. ` +
+    'Only local Chrome browser tools (`browser_status`, `browser_inspect`, `browser_command`) are attached right now — ' +
+    'Pax memory (`recall_memory`/`remember_fact`) and fleet tools are temporarily unavailable until the bridge reconnects (check the Bridge tab).'
+  );
+}
+
+export function getMcpBannerInfo(aggState) {
+  if (!aggState || aggState.totalEnabled === 0 || aggState.connectedCount > 0) return null;
+  if (aggState.status === 'connecting') return null;
+  if (aggState.hasAuthError) {
+    return {
+      level: 'warn',
+      text: 'Pax Bridge unauthorized — paste FLEET_BEARER_TOKEN or pair via Ed25519 in Bridge to enable memory & fleet tools.',
+      actionLabel: 'Open Bridge',
+    };
+  }
+  if (aggState.status === 'error') {
+    const firstErr = (aggState.bridges || []).find((b) => b.lastError)?.lastError;
+    return {
+      level: 'warn',
+      text: firstErr
+        ? `Pax Bridge offline (${firstErr}) — only local browser tools are attached.`
+        : 'Pax Bridge offline — only local browser tools are attached.',
+      actionLabel: 'Open Bridge',
+    };
+  }
+  return null;
+}
+
 export class MultiBridgeMcpManager {
   constructor({
     clientFactory = null,
@@ -170,6 +218,10 @@ export class MultiBridgeMcpManager {
 
   get isConnected() {
     return this._connectedSlots().length > 0;
+  }
+
+  isBridgeConnected(id) {
+    return Boolean(this.slots.get(id)?.client?.isConnected);
   }
 
   get instructions() {
@@ -260,6 +312,7 @@ export class MultiBridgeMcpManager {
         status,
         rawStatus: st.status,
         lastError: st.lastError || null,
+        authError: Boolean(st.authError),
         toolCount: Array.isArray(slot.client.tools) ? slot.client.tools.length : 0,
       });
     }
@@ -284,6 +337,7 @@ export class MultiBridgeMcpManager {
       connectingCount,
       offlineCount,
       totalEnabled,
+      hasAuthError: bridges.some((b) => b.authError && b.status !== 'connected'),
       toolCount: this.tools.length,
       bridges,
     };
@@ -449,7 +503,12 @@ export class MultiBridgeMcpManager {
             bridgeName: bridge.name || bridge.lastSeenBridgeName || '',
           });
         }
-        if (forceReconnect || configChanged || existing.client.status === 'disconnected') {
+        const shouldConnect =
+          forceReconnect ||
+          configChanged ||
+          existing.client.status === 'disconnected' ||
+          (existing.client.status === 'error' && !existing.client.authError);
+        if (shouldConnect) {
           connectPromises.push(existing.client.connect().catch(() => false));
         }
       } else {

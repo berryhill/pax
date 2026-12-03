@@ -242,9 +242,14 @@ export class BridgeRegistry {
 
   /**
    * Keep the local primary bridge entry linked with local WS `paxBridgeSettings`.
-   * Never mutates remote bridges or overrides an Ed25519-paired entry.
+   * Never mutates remote bridges or overrides an Ed25519-paired entry, and never
+   * clobbers a saved Bearer token with an empty string unless `allowEmptyTokenClear`
+   * is explicitly set (e.g. user clicked Save in the Local Browser Automation form).
    */
-  async syncLocalPrimaryFromBridgeSettings(legacyBridgeSettings) {
+  async syncLocalPrimaryFromBridgeSettings(
+    legacyBridgeSettings,
+    { allowEmptyTokenClear = false } = {}
+  ) {
     if (!legacyBridgeSettings) return false;
     const httpUrl = deriveBridgeHttpUrl(
       legacyBridgeSettings.bridgeUrl,
@@ -272,14 +277,14 @@ export class BridgeRegistry {
       return true;
     }
 
-    if (!local) return false;
+    if (!local || local.authMode === 'ed25519') return false;
 
     let changed = false;
-    if (local.httpUrl !== httpUrl) {
+    if (local.httpUrl !== httpUrl && (allowEmptyTokenClear || !local.token || Boolean(token))) {
       local.httpUrl = httpUrl;
       changed = true;
     }
-    if (local.authMode === 'bearer' && local.token !== token) {
+    if (local.authMode === 'bearer' && local.token !== token && (Boolean(token) || allowEmptyTokenClear)) {
       local.token = token;
       changed = true;
     }
@@ -322,8 +327,12 @@ export class BridgeRegistry {
         b.httpUrl === normalized.httpUrl
     );
 
+    const isAuthenticated = normalized.authMode === 'ed25519' || Boolean(normalized.token);
+    let savedId = normalized.id;
+
     if (existingIdx >= 0) {
       const existing = this.bridges[existingIdx];
+      savedId = existing.id;
       this.bridges[existingIdx] = normalizeBridgeEntry({
         ...existing,
         ...normalized,
@@ -338,8 +347,25 @@ export class BridgeRegistry {
       this.bridges.push(normalized);
     }
 
+    // If an authenticated bridge was added/updated while the current primary memory bridge
+    // is an unconfigured local-primary stub (empty bearer token), promote the authenticated bridge.
+    if (isAuthenticated && normalized.enabled !== false) {
+      const currentPrimary = this.bridges.find((b) => b.isPrimaryMemory);
+      const isUnconfiguredLocalStub =
+        currentPrimary &&
+        currentPrimary.id !== savedId &&
+        currentPrimary.isLocalPrimary &&
+        currentPrimary.authMode === 'bearer' &&
+        !currentPrimary.token;
+      if (isUnconfiguredLocalStub || normalized.isPrimaryMemory) {
+        for (const b of this.bridges) {
+          b.isPrimaryMemory = b.id === savedId;
+        }
+      }
+    }
+
     await this.save();
-    return this.getBridgeById(normalized.id) || this.getBridgeById(normalized.bridgeId);
+    return this.getBridgeById(savedId) || this.getBridgeById(normalized.bridgeId);
   }
 
   async updateBridge(id, patch = {}) {
