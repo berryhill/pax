@@ -10,5 +10,3 @@ bridge/fleet_context.md
 bridge/fleet_agents.json
 bridge/hermes-dispatch-pump.yaml
 bridge/node_tools/node_modules/
-website/node_modules/
-website/dist/
