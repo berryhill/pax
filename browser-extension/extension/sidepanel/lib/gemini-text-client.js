@@ -1,6 +1,17 @@
 export const GEMINI_API_BASE = 'https://generativelanguage.googleapis.com/v1beta';
-export const DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
+export const DEFAULT_TEXT_MODEL = 'gemini-4-hydrogen';
+export const TEXT_MODEL_PRESETS = Object.freeze([
+  'gemini-4-hydrogen',
+  'gemini-2.5-flash',
+]);
 export const DEFAULT_MAX_TOOL_ITERATIONS = 8;
+
+function invokeFetch(fetchImpl, url, init) {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch(url, init);
+  }
+  return fetchImpl(url, init);
+}
 
 /**
  * Format active Chrome tab metadata + optional compact DOM snapshot/text into
@@ -79,7 +90,7 @@ export async function runTurnBasedChat({
   onToolResult = null,
   maxIterations = DEFAULT_MAX_TOOL_ITERATIONS,
   signal = undefined,
-  fetchImpl = globalThis.fetch,
+  fetchImpl = null,
   apiBaseUrl = GEMINI_API_BASE,
 }) {
   const trimmedKey = String(apiKey || '').trim();
@@ -121,7 +132,7 @@ export async function runTurnBasedChat({
       requestBody.tools = tools;
     }
 
-    const res = await fetchImpl(endpoint, {
+    const res = await invokeFetch(fetchImpl, endpoint, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(requestBody),

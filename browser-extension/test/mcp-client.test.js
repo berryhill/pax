@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import http from 'node:http';
 import {
   McpSseClient,
+  coerceMcpToolArguments,
   deriveBridgeHttpUrl,
   parseSseEventBlock,
   sanitizeMcpToolsForGemini,
@@ -135,12 +136,24 @@ test('sanitizeMcpToolsForGemini strips unsupported keys, resolves $ref/anyOf, an
     items: { type: 'string' },
   });
 
-  // Empty object omits empty properties: {}
+  // Empty/free-form object converts to JSON string so Gemini generateContent never rejects with 400
   assert.deepEqual(complex.parameters.properties.freeFormParams, {
-    type: 'object',
-    description: 'Arbitrary params',
+    type: 'string',
+    description: 'Arbitrary params (Pass as a JSON object string.)',
   });
   assert.equal('properties' in complex.parameters.properties.freeFormParams, false);
+
+  // Coerce JSON-stringified object args back to plain objects for MCP tools/call
+  assert.deepEqual(
+    coerceMcpToolArguments(mcpTools[0].inputSchema, {
+      freeFormParams: '{"url":"https://example.com","active":true}',
+      nullableTag: 'fast',
+    }),
+    {
+      freeFormParams: { url: 'https://example.com', active: true },
+      nullableTag: 'fast',
+    }
+  );
 
   // Cyclic $ref safely falls back to string without stack overflow
   assert.deepEqual(complex.parameters.properties.cyclicField, {
@@ -227,6 +240,18 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
                     },
                   },
                 },
+                {
+                  name: 'browser_command',
+                  description: 'Run browser command',
+                  inputSchema: {
+                    type: 'object',
+                    properties: {
+                      method: { type: 'string' },
+                      params: { type: 'object', description: 'Method parameters' },
+                    },
+                    required: ['method'],
+                  },
+                },
               ],
             },
           };
@@ -284,14 +309,28 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     assert.equal(ok, true);
     assert.equal(client.isConnected, true);
     assert.equal(client.instructions, 'Use browser_inspect for active tab inspection.');
-    assert.equal(client.tools.length, 1);
+    assert.equal(client.tools.length, 2);
     assert.equal(client.geminiTools[0].functionDeclarations[0].name, 'browser_status');
+    assert.equal(
+      client.geminiTools[0].functionDeclarations[1].parameters.properties.params.type,
+      'string'
+    );
     assert.deepEqual(receivedRpcMethods, ['initialize', 'notifications/initialized', 'tools/list']);
 
-    // Execute tools/call
+    // Execute tools/call with both normal args and JSON-stringified free-form object coercion
     const callRes = await client.callTool('browser_status', { include_tabs: true });
     assert.equal(callRes.isError, false);
     assert.deepEqual(callRes.response, { connected: 1, argsEcho: { include_tabs: true } });
+
+    const cmdRes = await client.callTool('browser_command', {
+      method: 'tabs.create',
+      params: '{"url":"https://example.com"}',
+    });
+    assert.equal(cmdRes.isError, false);
+    assert.deepEqual(cmdRes.response, {
+      connected: 1,
+      argsEcho: { method: 'tabs.create', params: { url: 'https://example.com' } },
+    });
 
     // Server pushes spontaneous notifications/fleet_update
     sseRes.write(
@@ -348,5 +387,34 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     client.close();
     if (sseRes) sseRes.end();
     await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('McpSseClient binds default globalThis.fetch to globalThis (prevents Chrome Illegal invocation)', async () => {
+  const originalFetch = globalThis.fetch;
+  let checkedReceiver = false;
+
+  globalThis.fetch = async function strictBrowserFetch() {
+    if (this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    }
+    checkedReceiver = true;
+    return { ok: false, status: 401 };
+  };
+
+  const client = new McpSseClient({
+    httpUrl: 'http://127.0.0.1:18999',
+    token: 't',
+    autoReconnect: false,
+  });
+
+  try {
+    const ok = await client.connect();
+    assert.equal(ok, false);
+    assert.equal(checkedReceiver, true);
+    assert.match(client.lastError, /MCP unauthorized/i);
+  } finally {
+    client.close();
+    globalThis.fetch = originalFetch;
   }
 });

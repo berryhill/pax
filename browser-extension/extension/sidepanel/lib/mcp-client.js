@@ -2,6 +2,13 @@ const MAX_SCHEMA_DEPTH = 16;
 const DEFAULT_RPC_TIMEOUT_MS = 45000;
 const MAX_RECONNECT_DELAY_MS = 15000;
 
+function invokeFetch(fetchImpl, url, init) {
+  if (!fetchImpl || fetchImpl === globalThis.fetch) {
+    return globalThis.fetch(url, init);
+  }
+  return fetchImpl(url, init);
+}
+
 /**
  * Derive HTTP(S) base URL for Pax Fleet Bridge from a WebSocket bridgeUrl
  * (or return an explicit HTTP URL override when configured).
@@ -197,10 +204,18 @@ export function sanitizeSchemaNode(node, defs = {}, depth = 0) {
       };
     }
 
-    // Empty/free-form object: omit empty `properties: {}` so Gemini never rejects it
+    // Empty/free-form object: Gemini generateContent strictly rejects `type: "object"`
+    // with missing/empty `properties`, so represent it as a JSON object string and
+    // parse it back to an object in coerceMcpToolArguments() before tools/call.
+    const jsonHint = 'Pass as a JSON object string.';
+    const combinedDesc = description
+      ? /json/i.test(description)
+        ? description
+        : `${description} (${jsonHint})`
+      : jsonHint;
     return {
-      type: 'object',
-      ...(description ? { description } : {}),
+      type: 'string',
+      description: combinedDesc,
     };
   }
 
@@ -289,6 +304,44 @@ export function sanitizeMcpToolsForGemini(mcpTools = []) {
     .map(sanitizeMcpToolToFunctionDeclaration);
   if (declarations.length === 0) return [];
   return [{ functionDeclarations: declarations }];
+}
+
+/**
+ * Coerce JSON-stringified arguments back into plain objects when the original
+ * MCP inputSchema declares a property as `type: "object"` (e.g. `browser_command.params`).
+ */
+export function coerceMcpToolArguments(inputSchema, args) {
+  if (!args || typeof args !== 'object' || Array.isArray(args)) {
+    return {};
+  }
+  const props =
+    inputSchema && typeof inputSchema === 'object' && inputSchema.properties && typeof inputSchema.properties === 'object'
+      ? inputSchema.properties
+      : null;
+  if (!props) return { ...args };
+
+  const coerced = { ...args };
+  for (const [key, value] of Object.entries(coerced)) {
+    const schema = props[key];
+    if (!schema || typeof schema !== 'object') continue;
+    const expectedType = resolveSchemaType(schema.type);
+    if (expectedType === 'object' && typeof value === 'string') {
+      const trimmed = value.trim();
+      if (!trimmed) {
+        coerced[key] = {};
+        continue;
+      }
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          coerced[key] = parsed;
+        }
+      } catch {
+        // Leave original value if not valid JSON
+      }
+    }
+  }
+  return coerced;
 }
 
 /**
@@ -389,7 +442,7 @@ export async function syncContextTurns({
   }
 
   try {
-    const res = await fetchImpl(`${base}/api/v1/context/turns`, {
+    const res = await invokeFetch(fetchImpl, `${base}/api/v1/context/turns`, {
       method: 'POST',
       headers,
       body: JSON.stringify({
@@ -416,8 +469,8 @@ export class McpSseClient {
     token = '',
     incognito = false,
     autoReconnect = true,
-    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.0' },
-    fetchImpl = globalThis.fetch,
+    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.1' },
+    fetchImpl = null,
     onStatusChange = null,
     onFleetUpdate = null,
     onNotification = null,
@@ -527,7 +580,7 @@ export class McpSseClient {
 
     let res;
     try {
-      res = await this.fetchImpl(`${this.httpUrl}/mcp_server/sse`, {
+      res = await invokeFetch(this.fetchImpl, `${this.httpUrl}/mcp_server/sse`, {
         method: 'GET',
         headers: this._authHeaders({ Accept: 'text/event-stream' }),
         signal: ac.signal,
@@ -717,7 +770,7 @@ export class McpSseClient {
 
   async notify(method, params = {}) {
     const url = this._resolveMessageUrl();
-    const res = await this.fetchImpl(url, {
+    const res = await invokeFetch(this.fetchImpl, url, {
       method: 'POST',
       headers: this._authHeaders({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ jsonrpc: '2.0', method, params }),
@@ -741,7 +794,7 @@ export class McpSseClient {
 
     let postRes;
     try {
-      postRes = await this.fetchImpl(url, {
+      postRes = await invokeFetch(this.fetchImpl, url, {
         method: 'POST',
         headers: this._authHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
@@ -774,11 +827,13 @@ export class McpSseClient {
         throw new Error(this.lastError || 'Pax Bridge MCP is not connected');
       }
     }
+    const toolDef = this.tools.find((t) => t && t.name === name);
+    const coercedArgs = coerceMcpToolArguments(toolDef?.inputSchema, args);
     const rpcResult = await this.rpc(
       'tools/call',
       {
         name,
-        arguments: args && typeof args === 'object' ? args : {},
+        arguments: coercedArgs,
       },
       { timeoutMs }
     );
