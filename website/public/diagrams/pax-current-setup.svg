@@ -1,13 +1,13 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 688" width="1120" height="688" fill="none" role="img" aria-label="Pax Current System Setup Diagram with Device Illustrations">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 660" width="1120" height="660" fill="none" role="img" aria-label="How Pax Connects Your Devices and AI Agents">
   <defs>
-    <linearGradient id="bg-grad" x1="0" y1="0" x2="1120" y2="688" gradientUnits="userSpaceOnUse">
+    <linearGradient id="bg-grad" x1="0" y1="0" x2="1120" y2="660" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#0B0F17" />
       <stop offset="55%" stop-color="#0D1422" />
       <stop offset="100%" stop-color="#0A0F1A" />
     </linearGradient>
-    <radialGradient id="center-glow" cx="50%" cy="56%" r="44%">
-      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.14" />
-      <stop offset="60%" stop-color="#A78BFA" stop-opacity="0.06" />
+    <radialGradient id="center-glow" cx="50%" cy="50%" r="44%">
+      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.16" />
+      <stop offset="60%" stop-color="#A78BFA" stop-opacity="0.07" />
       <stop offset="100%" stop-color="#0B0F17" stop-opacity="0" />
     </radialGradient>
     <radialGradient id="phone-orb-glow" cx="50%" cy="50%" r="50%">
@@ -15,18 +15,17 @@
       <stop offset="55%" stop-color="#2DD4BF" stop-opacity="0.7" />
       <stop offset="100%" stop-color="#0B0F17" stop-opacity="0" />
     </radialGradient>
-    <linearGradient id="bridge-stroke" x1="402" y1="268" x2="734" y2="616" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#2DD4BF" stop-opacity="0.72" />
-      <stop offset="55%" stop-color="#34D399" stop-opacity="0.42" />
-      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.68" />
+    <linearGradient id="hub-stroke" x1="402" y1="56" x2="730" y2="598" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.65" />
+      <stop offset="50%" stop-color="#2DD4BF" stop-opacity="0.75" />
+      <stop offset="100%" stop-color="#A78BFA" stop-opacity="0.72" />
+    </linearGradient>
+    <linearGradient id="pax-orbit" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" />
+      <stop offset="52%" stop-color="#2DD4BF" />
+      <stop offset="100%" stop-color="#A78BFA" />
     </linearGradient>
 
-    <marker id="arr-sky" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8" />
-    </marker>
-    <marker id="arr-sky-s" viewBox="0 0 10 10" refX="2.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
-      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#38BDF8" />
-    </marker>
     <marker id="arr-teal" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#2DD4BF" />
     </marker>
@@ -48,6 +47,12 @@
     <marker id="arr-amber" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#FBBF24" />
     </marker>
+    <marker id="arr-sky" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#38BDF8" />
+    </marker>
+    <marker id="arr-sky-s" viewBox="0 0 10 10" refX="2.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
+      <path d="M 9 1.5 L 1.5 5 L 9 8.5 z" fill="#38BDF8" />
+    </marker>
     <marker id="arr-muted" viewBox="0 0 10 10" refX="7.5" refY="5" markerWidth="6" markerHeight="6" orient="auto">
       <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#64748B" />
     </marker>
@@ -57,318 +62,262 @@
   </defs>
 
   <!-- Canvas -->
-  <rect width="1120" height="688" rx="20" fill="url(#bg-grad)" />
-  <rect width="1120" height="688" rx="20" fill="url(#center-glow)" />
-  <rect x="1" y="1" width="1118" height="686" rx="19" stroke="#263348" stroke-width="1.5" />
+  <rect width="1120" height="660" rx="20" fill="url(#bg-grad)" />
+  <rect width="1120" height="660" rx="20" fill="url(#center-glow)" />
+  <rect x="1" y="1" width="1118" height="658" rx="19" stroke="#263348" stroke-width="1.5" />
 
   <!-- Column Headers -->
-  <text x="32" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">01 · YOUR DEVICES (THIN CLIENTS)</text>
-  <text x="406" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">02 · LIVE VOICE AI &amp; PERSONAL BRIDGE</text>
-  <text x="804" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">03 · WORKSTATIONS, AGENTS &amp; TOOLS</text>
+  <text x="32" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">01 · YOUR DEVICES</text>
+  <text x="406" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">02 · PAX PERSONAL ASSISTANT</text>
+  <text x="802" y="36" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="11" font-weight="600" letter-spacing="1.2">03 · YOUR COMPUTERS &amp; AI AGENTS</text>
 
   <!-- ================= COLUMN 1: YOUR DEVICES ================= -->
 
-  <!-- Card 1A: Smartphone (Android App) -->
+  <!-- Card 1A: Smartphone (Android) -->
   <g>
-    <rect x="28" y="54" width="308" height="198" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <text x="46" y="84" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="16" font-weight="700">Your Phone</text>
-    <text x="46" y="102" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10.5">Android App · nowake flavor</text>
-    <rect x="256" y="68" width="64" height="22" rx="11" fill="#134E4A" stroke="#34D399" stroke-opacity="0.45" />
-    <text x="288" y="82" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">TODAY</text>
+    <rect x="28" y="56" width="306" height="192" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
+    <text x="46" y="85" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="16" font-weight="700">Your Phone</text>
+    <text x="46" y="102" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10.5">Android App</text>
+    <rect x="254" y="69" width="64" height="22" rx="11" fill="#134E4A" stroke="#34D399" stroke-opacity="0.45" />
+    <text x="286" y="83" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">TODAY</text>
 
     <!-- Smartphone Hardware Illustration -->
     <g transform="translate(48 118)">
-      <!-- Phone outer chassis -->
-      <rect x="0" y="0" width="60" height="114" rx="12" fill="#0B0F17" stroke="#475569" stroke-width="1.8" />
-      <!-- Screen bezel -->
-      <rect x="4" y="5" width="52" height="104" rx="8.5" fill="#0F172A" stroke="#1E293B" stroke-width="1" />
-      <!-- Camera punch-hole -->
-      <circle cx="30" cy="11" r="2.2" fill="#1E293B" />
-      <!-- Live status dot -->
+      <rect x="0" y="0" width="58" height="112" rx="12" fill="#0B0F17" stroke="#475569" stroke-width="1.8" />
+      <rect x="4" y="5" width="50" height="102" rx="8.5" fill="#0F172A" stroke="#1E293B" stroke-width="1" />
+      <circle cx="29" cy="11" r="2.1" fill="#1E293B" />
       <circle cx="14" cy="19" r="2" fill="#34D399" />
-      <rect x="20" y="17.5" width="24" height="3" rx="1.5" fill="#334155" />
-      <!-- Luminous Voice Orb inside phone screen -->
-      <circle cx="30" cy="52" r="21" fill="url(#phone-orb-glow)" opacity="0.45" />
-      <circle cx="30" cy="52" r="14" stroke="#2DD4BF" stroke-width="1.4" stroke-opacity="0.7" />
-      <circle cx="30" cy="52" r="8" fill="#2DD4BF" fill-opacity="0.28" stroke="#5EEAD4" stroke-width="1.2" />
-      <circle cx="30" cy="52" r="3" fill="#34D399" />
-      <!-- Voice waveform bars -->
-      <rect x="17" y="79" width="2.5" height="8" rx="1.2" fill="#34D399" />
-      <rect x="22.5" y="75" width="2.5" height="12" rx="1.2" fill="#2DD4BF" />
-      <rect x="28" y="72" width="2.5" height="16" rx="1.2" fill="#5EEAD4" />
-      <rect x="33.5" y="76" width="2.5" height="11" rx="1.2" fill="#2DD4BF" />
-      <rect x="39" y="80" width="2.5" height="7" rx="1.2" fill="#A78BFA" />
-      <!-- Gesture bar -->
-      <rect x="20" y="101" width="20" height="2.4" rx="1.2" fill="#475569" />
+      <rect x="20" y="17.5" width="22" height="3" rx="1.5" fill="#334155" />
+      <circle cx="29" cy="51" r="20" fill="url(#phone-orb-glow)" opacity="0.48" />
+      <circle cx="29" cy="51" r="13.5" stroke="#2DD4BF" stroke-width="1.4" stroke-opacity="0.7" />
+      <circle cx="29" cy="51" r="7.5" fill="#2DD4BF" fill-opacity="0.28" stroke="#5EEAD4" stroke-width="1.2" />
+      <circle cx="29" cy="51" r="3" fill="#34D399" />
+      <rect x="16" y="77" width="2.5" height="8" rx="1.2" fill="#34D399" />
+      <rect x="21.5" y="73" width="2.5" height="12" rx="1.2" fill="#2DD4BF" />
+      <rect x="27" y="70" width="2.5" height="16" rx="1.2" fill="#5EEAD4" />
+      <rect x="32.5" y="74" width="2.5" height="11" rx="1.2" fill="#2DD4BF" />
+      <rect x="38" y="78" width="2.5" height="7" rx="1.2" fill="#A78BFA" />
+      <rect x="19" y="99" width="20" height="2.4" rx="1.2" fill="#475569" />
     </g>
 
-    <!-- Phone Feature List -->
-    <g transform="translate(124 134)">
+    <g transform="translate(122 134)">
       <circle cx="4" cy="0" r="3" fill="#34D399" />
       <text x="15" y="4" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Hands-free voice &amp; camera</text>
 
-      <circle cx="4" cy="27" r="3" fill="#2DD4BF" />
-      <text x="15" y="31" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">On-device voice memory</text>
+      <circle cx="4" cy="26" r="3" fill="#2DD4BF" />
+      <text x="15" y="30" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Ask about your desktop tabs</text>
 
-      <circle cx="4" cy="54" r="3" fill="#A78BFA" />
-      <text x="15" y="58" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Proactive spoken updates</text>
+      <circle cx="4" cy="52" r="3" fill="#A78BFA" />
+      <text x="15" y="56" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Hear back when tasks finish</text>
 
-      <circle cx="4" cy="81" r="3" fill="#38BDF8" />
-      <text x="15" y="85" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">KeyStore Ed25519 multi-box</text>
+      <circle cx="4" cy="78" r="3" fill="#38BDF8" />
+      <text x="15" y="82" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Remembers past voice chats</text>
     </g>
   </g>
 
   <!-- Card 1B: Computer / Laptop with Chrome Browser -->
   <g>
-    <rect x="28" y="274" width="308" height="198" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <text x="46" y="304" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="16" font-weight="700">Computer Browser</text>
-    <text x="46" y="322" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10.5">Chrome Extension · MV3 Side Panel</text>
-    <rect x="256" y="288" width="64" height="22" rx="11" fill="#134E4A" stroke="#34D399" stroke-opacity="0.45" />
-    <text x="288" y="302" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">TODAY</text>
+    <rect x="28" y="268" width="306" height="192" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
+    <text x="46" y="297" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="16" font-weight="700">Your Browser</text>
+    <text x="46" y="314" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10.5">Google Chrome Extension</text>
+    <rect x="254" y="281" width="64" height="22" rx="11" fill="#134E4A" stroke="#34D399" stroke-opacity="0.45" />
+    <text x="286" y="295" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">TODAY</text>
 
     <!-- Laptop + Chrome Window + Side Panel Illustration -->
-    <g transform="translate(42 346)">
-      <!-- Laptop screen lid -->
+    <g transform="translate(42 338)">
       <rect x="6" y="0" width="90" height="62" rx="6" fill="#0B0F17" stroke="#475569" stroke-width="1.8" />
-      <!-- Browser top bar -->
       <rect x="9" y="3" width="84" height="12" rx="3" fill="#131A26" />
-      <!-- Active glowing Chrome tab -->
       <rect x="12" y="5" width="24" height="8" rx="2" fill="#134E4A" stroke="#2DD4BF" stroke-width="0.9" />
       <circle cx="16.5" cy="9" r="1.5" fill="#2DD4BF" />
       <rect x="20" y="8" width="12" height="2" rx="1" fill="#5EEAD4" />
-      <!-- Inactive tab -->
       <rect x="39" y="5.5" width="18" height="7" rx="2" fill="#1E293B" />
-      <!-- Main web page area -->
       <rect x="11" y="18" width="52" height="39" rx="2.5" fill="#0F172A" />
       <rect x="15" y="23" width="28" height="4" rx="1.5" fill="#334155" />
       <rect x="15" y="30" width="42" height="2.5" rx="1" fill="#1E293B" />
       <rect x="15" y="35" width="38" height="2.5" rx="1" fill="#1E293B" />
       <rect x="15" y="42" width="42" height="11" rx="2" fill="#131A26" stroke="#263348" stroke-width="0.8" />
-      <!-- Docked Pax Side Panel on right of Chrome -->
       <rect x="65" y="18" width="26" height="39" rx="2.5" fill="#1E1B3A" stroke="#A78BFA" stroke-width="1" />
       <circle cx="78" cy="29" r="5" fill="#A78BFA" fill-opacity="0.3" stroke="#A78BFA" stroke-width="1" />
       <circle cx="78" cy="29" r="2" fill="#34D399" />
       <rect x="69" y="39" width="18" height="2.5" rx="1" fill="#94A3B8" fill-opacity="0.65" />
       <rect x="69" y="44" width="14" height="2.5" rx="1" fill="#94A3B8" fill-opacity="0.45" />
       <rect x="69" y="50" width="18" height="4" rx="1.5" fill="#2DD4BF" fill-opacity="0.35" />
-      <!-- Laptop metallic base -->
       <path d="M 0 64 L 102 64 L 97 71 L 5 71 Z" fill="#1E293B" stroke="#475569" stroke-width="1.3" stroke-linejoin="round" />
       <rect x="41" y="65.5" width="20" height="2" rx="1" fill="#64748B" />
-      <!-- Label beneath laptop -->
       <text x="51" y="88" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9">Active Tab + Panel</text>
     </g>
 
-    <!-- Browser Feature List -->
-    <g transform="translate(154 352)">
+    <g transform="translate(154 344)">
       <circle cx="4" cy="0" r="3" fill="#2DD4BF" />
-      <text x="15" y="4" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Bridges open tab to phone</text>
+      <text x="15" y="4" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Shares live tab with phone</text>
 
-      <circle cx="4" cy="27" r="3" fill="#A78BFA" />
-      <text x="15" y="31" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Voice &amp; chat Side Panel</text>
+      <circle cx="4" cy="26" r="3" fill="#A78BFA" />
+      <text x="15" y="30" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Voice &amp; chat Side Panel</text>
 
-      <circle cx="4" cy="54" r="3" fill="#34D399" />
-      <text x="15" y="58" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">DOM, tabs &amp; snapshots</text>
+      <circle cx="4" cy="52" r="3" fill="#34D399" />
+      <text x="15" y="56" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Reads &amp; acts on any page</text>
 
-      <circle cx="4" cy="81" r="3" fill="#FBBF24" />
-      <text x="15" y="85" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Full CDP when needed</text>
+      <circle cx="4" cy="78" r="3" fill="#FBBF24" />
+      <text x="15" y="82" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Same continuous thread</text>
     </g>
   </g>
 
-  <!-- Card 1C: Beyond Phone & Browser (Hardware Silhouettes) -->
+  <!-- Card 1C: Every Surface Next -->
   <g>
-    <rect x="28" y="494" width="308" height="122" rx="16" fill="#0F172A" stroke="#263348" stroke-width="1.5" stroke-dasharray="6 6" />
-    <text x="46" y="518" fill="#E2E8F0" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13.5" font-weight="700">Not Limited to Phone &amp; Chrome</text>
+    <rect x="28" y="480" width="306" height="118" rx="16" fill="#0F172A" stroke="#263348" stroke-width="1.5" stroke-dasharray="6 6" />
+    <text x="46" y="504" fill="#E2E8F0" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13.5" font-weight="700">Not Limited to Phone &amp; Chrome</text>
 
-    <!-- Mini Device Tile 1: Desktop Monitor -->
-    <g transform="translate(44 532)">
-      <rect width="64" height="68" rx="10" fill="#131A26" stroke="#263348" />
-      <rect x="17" y="13" width="30" height="20" rx="3" stroke="#94A3B8" stroke-width="1.6" />
-      <path d="M 27 33 L 27 38 M 37 33 L 37 38 M 22 38 L 42 38" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" />
-      <text x="32" y="57" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Desktop</text>
+    <g transform="translate(44 518)">
+      <rect width="63" height="66" rx="10" fill="#131A26" stroke="#263348" />
+      <rect x="16.5" y="12" width="30" height="20" rx="3" stroke="#94A3B8" stroke-width="1.6" />
+      <path d="M 26.5 32 L 26.5 37 M 36.5 32 L 36.5 37 M 21.5 37 L 41.5 37" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" />
+      <text x="31.5" y="55" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Desktop</text>
     </g>
 
-    <!-- Mini Device Tile 2: iOS / Tablet -->
-    <g transform="translate(115 532)">
-      <rect width="64" height="68" rx="10" fill="#131A26" stroke="#263348" />
-      <rect x="22" y="11" width="20" height="30" rx="4" stroke="#94A3B8" stroke-width="1.6" />
-      <circle cx="32" cy="36" r="1.4" fill="#94A3B8" />
-      <text x="32" y="57" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">iOS</text>
+    <g transform="translate(114 518)">
+      <rect width="63" height="66" rx="10" fill="#131A26" stroke="#263348" />
+      <rect x="21.5" y="10" width="20" height="29" rx="4" stroke="#94A3B8" stroke-width="1.6" />
+      <circle cx="31.5" cy="34.5" r="1.4" fill="#94A3B8" />
+      <text x="31.5" y="55" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">iOS</text>
     </g>
 
-    <!-- Mini Device Tile 3: Smart Glasses -->
-    <g transform="translate(186 532)">
-      <rect width="64" height="68" rx="10" fill="#131A26" stroke="#263348" />
-      <rect x="13" y="20" width="15" height="11" rx="4" stroke="#94A3B8" stroke-width="1.6" />
-      <rect x="36" y="20" width="15" height="11" rx="4" stroke="#94A3B8" stroke-width="1.6" />
-      <path d="M 28 25 C 30 23 34 23 36 25 M 13 24 L 9 22 M 51 24 L 55 22" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" />
-      <text x="32" y="57" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Glasses</text>
+    <g transform="translate(184 518)">
+      <rect width="63" height="66" rx="10" fill="#131A26" stroke="#263348" />
+      <rect x="12.5" y="19" width="15" height="11" rx="4" stroke="#94A3B8" stroke-width="1.6" />
+      <rect x="35.5" y="19" width="15" height="11" rx="4" stroke="#94A3B8" stroke-width="1.6" />
+      <path d="M 27.5 24 C 29.5 22 33.5 22 35.5 24 M 12.5 23 L 8.5 21 M 50.5 23 L 54.5 21" stroke="#94A3B8" stroke-width="1.6" stroke-linecap="round" />
+      <text x="31.5" y="55" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Glasses</text>
     </g>
 
-    <!-- Mini Device Tile 4: Smart Home Hub -->
-    <g transform="translate(257 532)">
-      <rect width="64" height="68" rx="10" fill="#131A26" stroke="#263348" />
-      <path d="M 19 25 L 32 14 L 45 25 V 38 H 19 Z" stroke="#94A3B8" stroke-width="1.6" stroke-linejoin="round" />
-      <circle cx="32" cy="29" r="2.5" fill="#2DD4BF" />
-      <text x="32" y="57" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Home</text>
+    <g transform="translate(254 518)">
+      <rect width="63" height="66" rx="10" fill="#131A26" stroke="#263348" />
+      <path d="M 18.5 24 L 31.5 13 L 44.5 24 V 37 H 18.5 Z" stroke="#94A3B8" stroke-width="1.6" stroke-linejoin="round" />
+      <circle cx="31.5" cy="28" r="2.5" fill="#2DD4BF" />
+      <text x="31.5" y="55" text-anchor="middle" fill="#CBD5E1" font-family="'JetBrains Mono', monospace" font-size="9.5">Home</text>
     </g>
   </g>
 
-  <!-- ================= COLUMN 2: VOICE AI + PERSONAL BRIDGE ================= -->
-
-  <!-- Card 2A: Voice & Multimodal AI -->
+  <!-- ================= COLUMN 2: PAX CENTER HUB ================= -->
   <g>
-    <rect x="402" y="54" width="332" height="182" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <!-- Acoustic Orb Header Icon -->
-    <g transform="translate(418 70)">
-      <rect width="28" height="28" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45" />
-      <circle cx="14" cy="14" r="7" stroke="#38BDF8" stroke-width="1.4" />
-      <circle cx="14" cy="14" r="3" fill="#2DD4BF" />
-    </g>
-    <text x="454" y="89" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15" font-weight="700">Voice &amp; Vision AI</text>
-    <rect x="642" y="72" width="76" height="22" rx="11" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45" />
-    <text x="680" y="86" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">DUAL-LANE</text>
+    <rect x="402" y="56" width="328" height="542" rx="20" fill="#131A26" stroke="url(#hub-stroke)" stroke-width="2" />
 
-    <!-- Lane 1 Card with Cloud Icon -->
-    <rect x="418" y="108" width="300" height="54" rx="10" fill="#0F172A" stroke="#34D399" stroke-opacity="0.45" />
-    <g transform="translate(430 123)">
-      <path d="M 6 18 H 19 A 4.5 4.5 0 0 0 19.5 9.2 A 6 6 0 0 0 8 7.5 A 4.5 4.5 0 0 0 6 18 Z" stroke="#34D399" stroke-width="1.6" stroke-linejoin="round" />
+    <!-- Pax Emblem & Header -->
+    <g transform="translate(422 78)">
+      <rect width="54" height="54" rx="15" fill="#0B0F17" stroke="#263348" stroke-width="1.4" />
+      <g transform="translate(7 7) scale(0.3125)">
+        <path d="M 77.5 114.2 A 52 52 0 1 1 114.2 77.5" stroke="url(#pax-orbit)" stroke-width="7.5" stroke-linecap="round" />
+        <circle cx="100.8" cy="100.8" r="6.8" fill="#A78BFA" />
+        <path d="M 45 93 L 45 35 L 64 35 A 19 19 0 0 1 64 73 L 57 73" stroke="#F8FAFC" stroke-width="12.5" stroke-linecap="round" stroke-linejoin="round" />
+        <circle cx="64" cy="54" r="7.5" fill="#34D399" />
+      </g>
     </g>
-    <text x="462" y="130" fill="#F8FAFC" font-family="'Inter', sans-serif" font-size="12" font-weight="600">Lane 1 · Gemini Direct</text>
-    <rect x="640" y="116" width="66" height="18" rx="9" fill="#134E4A" />
-    <text x="673" y="128" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5">DEFAULT</text>
-    <text x="462" y="150" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10">Direct cloud WebSocket voice &amp; vision</text>
 
-    <!-- Lane 2 Card with GPU/Server Chip Icon -->
-    <rect x="418" y="170" width="300" height="54" rx="10" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.45" />
-    <g transform="translate(430 185)">
-      <rect x="4" y="4" width="16" height="16" rx="3" stroke="#A78BFA" stroke-width="1.6" />
-      <rect x="8.5" y="8.5" width="7" height="7" rx="1.2" fill="#A78BFA" fill-opacity="0.45" />
-      <path d="M 9 1 V 4 M 15 1 V 4 M 9 20 V 23 M 15 20 V 23 M 1 9 H 4 M 1 15 H 4 M 20 9 H 23 M 20 15 H 23" stroke="#A78BFA" stroke-width="1.4" stroke-linecap="round" />
+    <text x="490" y="100" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="22" font-weight="800">Pax</text>
+    <rect x="596" y="81" width="114" height="22" rx="11" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.5" />
+    <text x="653" y="95" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">SHARED CONTEXT</text>
+    <text x="490" y="121" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="12">One continuous assistant across</text>
+    <text x="490" y="137" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="12">every device and agent you use.</text>
+
+    <!-- 2x2 Product Capability Tiles -->
+    <!-- Tile 1: Live Voice & Vision -->
+    <rect x="420" y="166" width="142" height="134" rx="13" fill="#0F172A" stroke="#263348" />
+    <g transform="translate(434 180)">
+      <rect width="30" height="30" rx="8" fill="#134E4A" fill-opacity="0.55" />
+      <circle cx="15" cy="15" r="7" stroke="#34D399" stroke-width="1.5" />
+      <circle cx="15" cy="15" r="2.8" fill="#34D399" />
     </g>
-    <text x="462" y="192" fill="#F8FAFC" font-family="'Inter', sans-serif" font-size="12" font-weight="600">Lane 2 · Pipecat</text>
-    <rect x="618" y="178" width="88" height="18" rx="9" fill="#1E1B3A" />
-    <text x="662" y="190" text-anchor="middle" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="9.5">EXPERIMENTAL</text>
-    <text x="462" y="212" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10">WebRTC · Venus Omni · MiniCPM-o</text>
+    <text x="434" y="232" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13" font-weight="700">Voice &amp; Vision</text>
+    <text x="434" y="252" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">Natural speech with</text>
+    <text x="434" y="268" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">instant interrupt &amp;</text>
+    <text x="434" y="284" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">camera awareness</text>
+
+    <!-- Tile 2: Shared Screen Context -->
+    <rect x="570" y="166" width="142" height="134" rx="13" fill="#0F172A" stroke="#263348" />
+    <g transform="translate(584 180)">
+      <rect width="30" height="30" rx="8" fill="#134E4A" fill-opacity="0.55" />
+      <rect x="7" y="9" width="16" height="12" rx="2.5" stroke="#2DD4BF" stroke-width="1.5" />
+      <line x1="7" y1="13" x2="23" y2="13" stroke="#2DD4BF" stroke-width="1.2" />
+    </g>
+    <text x="584" y="232" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13" font-weight="700">Bridged Context</text>
+    <text x="584" y="252" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">Talk on your phone</text>
+    <text x="584" y="268" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">about what's open</text>
+    <text x="584" y="284" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">on your computer</text>
+
+    <!-- Tile 3: Two-Way Updates -->
+    <rect x="420" y="314" width="142" height="134" rx="13" fill="#0F172A" stroke="#263348" />
+    <g transform="translate(434 328)">
+      <rect width="30" height="30" rx="8" fill="#1E1B3A" />
+      <path d="M 15 8 C 11.8 8 10.5 10.6 10.5 13.5 V 17 L 9 19 H 21 L 19.5 17 V 13.5 C 19.5 10.6 18.2 8 15 8 Z" stroke="#A78BFA" stroke-width="1.5" stroke-linejoin="round" />
+      <circle cx="15" cy="21.5" r="1.4" fill="#A78BFA" />
+    </g>
+    <text x="434" y="380" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13" font-weight="700">Two-Way Reach</text>
+    <text x="434" y="400" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">Devices &amp; agents</text>
+    <text x="434" y="416" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">speak back when a</text>
+    <text x="434" y="432" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">task needs you</text>
+
+    <!-- Tile 4: Personal Memory -->
+    <rect x="570" y="314" width="142" height="134" rx="13" fill="#0F172A" stroke="#263348" />
+    <g transform="translate(584 328)">
+      <rect width="30" height="30" rx="8" fill="#2A2008" />
+      <circle cx="15" cy="15" r="7" stroke="#FBBF24" stroke-width="1.5" />
+      <path d="M 15 11.5 V 15.5 L 18 17" stroke="#FBBF24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    </g>
+    <text x="584" y="380" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13" font-weight="700">Shared Memory</text>
+    <text x="584" y="400" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">Remembers earlier</text>
+    <text x="584" y="416" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">conversations</text>
+    <text x="584" y="432" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">across devices</text>
+
+    <!-- Bottom Private Instant QR Pairing Strip -->
+    <rect x="420" y="468" width="292" height="108" rx="14" fill="#0B0F17" stroke="#263348" />
+    <g transform="translate(436 494)">
+      <rect width="52" height="52" rx="8" fill="#131A26" stroke="#2DD4BF" stroke-opacity="0.55" />
+      <rect x="7" y="7" width="14" height="14" rx="2" stroke="#F8FAFC" stroke-width="2" />
+      <rect x="11.5" y="11.5" width="5" height="5" fill="#2DD4BF" />
+      <rect x="31" y="7" width="14" height="14" rx="2" stroke="#F8FAFC" stroke-width="2" />
+      <rect x="35.5" y="11.5" width="5" height="5" fill="#2DD4BF" />
+      <rect x="7" y="31" width="14" height="14" rx="2" stroke="#F8FAFC" stroke-width="2" />
+      <rect x="11.5" y="35.5" width="5" height="5" fill="#34D399" />
+      <rect x="27" y="27" width="5" height="5" fill="#F8FAFC" />
+      <rect x="35" y="27" width="5" height="5" fill="#A78BFA" />
+      <rect x="40" y="34" width="5" height="5" fill="#F8FAFC" />
+      <rect x="27" y="39" width="5" height="5" fill="#2DD4BF" />
+      <rect x="35" y="40" width="5" height="5" fill="#F8FAFC" />
+    </g>
+    <text x="502" y="506" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="13.5" font-weight="700">Private Instant Pairing</text>
+    <text x="502" y="527" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11.5">Scan a QR code to link any</text>
+    <text x="502" y="544" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11.5">computer or phone in seconds.</text>
+    <text x="502" y="564" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5">Your devices · Your control</text>
   </g>
 
-  <!-- Card 2B: pax-fleet-bridge (Your Computers / Server Hardware) -->
+  <!-- ================= COLUMN 3: YOUR COMPUTERS & AGENTS ================= -->
+
+  <!-- Card 3A: Coding & Builder Agents -->
   <g>
-    <rect x="402" y="268" width="332" height="348" rx="18" fill="#131A26" stroke="url(#bridge-stroke)" stroke-width="2" />
-
-    <!-- Workstation / Server Blades Hardware Illustration -->
-    <g transform="translate(418 282)">
-      <rect width="38" height="38" rx="10" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.55" />
-      <!-- Upper server blade -->
-      <rect x="7" y="9" width="24" height="8.5" rx="2" fill="#131A26" stroke="#2DD4BF" stroke-width="1.2" />
-      <circle cx="11.5" cy="13.2" r="1.5" fill="#34D399" />
-      <line x1="16" y1="13.2" x2="27" y2="13.2" stroke="#475569" stroke-width="1.5" stroke-linecap="round" />
-      <!-- Lower server blade -->
-      <rect x="7" y="21" width="24" height="8.5" rx="2" fill="#131A26" stroke="#A78BFA" stroke-width="1.2" />
-      <circle cx="11.5" cy="25.2" r="1.5" fill="#2DD4BF" />
-      <line x1="16" y1="25.2" x2="27" y2="25.2" stroke="#475569" stroke-width="1.5" stroke-linecap="round" />
-    </g>
-
-    <text x="466" y="298" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15.5" font-weight="700">pax-fleet-bridge</text>
-    <rect x="636" y="282" width="82" height="22" rx="11" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.5" />
-    <text x="677" y="296" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5">PORT 8765</text>
-    <text x="466" y="317" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="11">Runs on 1+ Linux/macOS boxes (port 8765)</text>
-
-    <!-- 2x2 Internal Modules with Crisp Icons -->
-    <!-- Module 1: MCP SSE Server -->
-    <rect x="418" y="336" width="144" height="84" rx="11" fill="#0F172A" stroke="#263348" />
-    <g transform="translate(428 347)">
-      <circle cx="7" cy="7" r="2.2" fill="#34D399" />
-      <path d="M 9 7 H 16 M 13 4 L 16 7 L 13 10" stroke="#34D399" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" />
-    </g>
-    <text x="450" y="358" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600">MCP SSE Hub</text>
-    <text x="430" y="381" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11">/mcp_server/sse</text>
-    <text x="430" y="400" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="10.5">Tools, dispatch &amp; rooms</text>
-
-    <!-- Module 2: Browser Hub -->
-    <rect x="574" y="336" width="144" height="84" rx="11" fill="#0F172A" stroke="#263348" />
-    <g transform="translate(584 347)">
-      <rect x="1" y="2" width="14" height="11" rx="2" stroke="#2DD4BF" stroke-width="1.3" />
-      <line x1="1" y1="6" x2="15" y2="6" stroke="#2DD4BF" stroke-width="1.1" />
-    </g>
-    <text x="606" y="358" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600">Browser Hub</text>
-    <text x="586" y="381" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11">/ws/extension</text>
-    <text x="586" y="400" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="10.5">Live tabs, DOM &amp; CDP</text>
-
-    <!-- Module 3: Push-Back Bus -->
-    <rect x="418" y="432" width="144" height="84" rx="11" fill="#0F172A" stroke="#263348" />
-    <g transform="translate(428 443)">
-      <path d="M 8 3 C 5 3 4 5.5 4 8 V 11 L 2.5 13 H 13.5 L 12 11 V 8 C 12 5.5 11 3 8 3 Z" stroke="#A78BFA" stroke-width="1.3" stroke-linejoin="round" />
-    </g>
-    <text x="450" y="454" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600">Push-Back</text>
-    <text x="430" y="477" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11">fleet_update SSE</text>
-    <text x="430" y="496" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="10.5">Spoken results to phone</text>
-
-    <!-- Module 4: Shared Context -->
-    <rect x="574" y="432" width="144" height="84" rx="11" fill="#0F172A" stroke="#263348" />
-    <g transform="translate(584 443)">
-      <circle cx="8" cy="8" r="5.5" stroke="#FBBF24" stroke-width="1.3" />
-      <circle cx="8" cy="8" r="2" fill="#FBBF24" />
-    </g>
-    <text x="606" y="454" fill="#FBBF24" font-family="'JetBrains Mono', monospace" font-size="10.5" font-weight="600">Context</text>
-    <text x="586" y="477" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11">Memory &amp; Skills</text>
-    <text x="586" y="496" fill="#94A3B8" font-family="'Inter', sans-serif" font-size="10.5">Voice recall + SKILL.md</text>
-
-    <!-- Bottom Zero-Trust Bar with Visual QR Code Graphic -->
-    <rect x="418" y="530" width="300" height="70" rx="12" fill="#0B0F17" stroke="#263348" />
-    <!-- Crisp Mini QR Matrix Illustration -->
-    <g transform="translate(430 544)">
-      <rect width="42" height="42" rx="6" fill="#131A26" stroke="#2DD4BF" stroke-opacity="0.55" />
-      <!-- Finder squares -->
-      <rect x="6" y="6" width="11" height="11" rx="1.5" stroke="#F8FAFC" stroke-width="1.8" />
-      <rect x="9.5" y="9.5" width="4" height="4" fill="#2DD4BF" />
-      <rect x="25" y="6" width="11" height="11" rx="1.5" stroke="#F8FAFC" stroke-width="1.8" />
-      <rect x="28.5" y="9.5" width="4" height="4" fill="#2DD4BF" />
-      <rect x="6" y="25" width="11" height="11" rx="1.5" stroke="#F8FAFC" stroke-width="1.8" />
-      <rect x="9.5" y="28.5" width="4" height="4" fill="#34D399" />
-      <!-- QR data dots -->
-      <rect x="22" y="22" width="4" height="4" fill="#F8FAFC" />
-      <rect x="28" y="22" width="4" height="4" fill="#A78BFA" />
-      <rect x="33" y="27" width="4" height="4" fill="#F8FAFC" />
-      <rect x="22" y="31" width="4" height="4" fill="#2DD4BF" />
-      <rect x="28" y="32" width="4" height="4" fill="#F8FAFC" />
-    </g>
-    <text x="484" y="560" fill="#F8FAFC" font-family="'Inter', sans-serif" font-size="12" font-weight="600">Scan QR to Pair Any Machine</text>
-    <text x="484" y="580" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="9.5">pax://pair · Ed25519 · Tailscale/LAN</text>
-  </g>
-
-  <!-- ================= COLUMN 3: WORKSTATIONS, AGENTS & TOOLS ================= -->
-
-  <!-- Card 3A: Workstation + agy Coding Agents -->
-  <g>
-    <rect x="800" y="54" width="292" height="164" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <!-- Workstation Terminal Monitor Illustration -->
-    <g transform="translate(816 70)">
+    <rect x="798" y="56" width="294" height="162" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
+    <g transform="translate(814 72)">
       <rect width="38" height="34" rx="8" fill="#0F172A" stroke="#FBBF24" stroke-opacity="0.45" />
       <rect x="6" y="6" width="26" height="17" rx="2.5" fill="#0B0F17" stroke="#94A3B8" stroke-width="1.3" />
       <path d="M 11 12 L 15 15 L 11 18" stroke="#FBBF24" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
       <line x1="18" y1="18" x2="25" y2="18" stroke="#2DD4BF" stroke-width="1.5" stroke-linecap="round" />
       <path d="M 16 23 L 16 28 M 22 23 L 22 28 M 12 28 L 26 28" stroke="#64748B" stroke-width="1.4" stroke-linecap="round" />
     </g>
-    <text x="862" y="86" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15.5" font-weight="700">agy Agents</text>
-    <text x="862" y="103" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">Workstation coding</text>
-    <rect x="1014" y="70" width="62" height="22" rx="11" fill="#2A2008" stroke="#FBBF24" stroke-opacity="0.45" />
-    <text x="1045" y="84" text-anchor="middle" fill="#FBBF24" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">ASYNC</text>
+    <text x="860" y="88" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15" font-weight="700">Coding Agents</text>
+    <text x="860" y="104" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">On your computers</text>
 
-    <circle cx="826" cy="138" r="3" fill="#FBBF24" />
-    <text x="838" y="142" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Code edits, tests &amp; PR shipping</text>
+    <circle cx="824" cy="138" r="3" fill="#FBBF24" />
+    <text x="836" y="142" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Write code, run tests &amp; ship updates</text>
 
-    <circle cx="826" cy="164" r="3" fill="#2DD4BF" />
-    <text x="838" y="168" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Isolated git worktrees per task</text>
+    <circle cx="824" cy="164" r="3" fill="#2DD4BF" />
+    <text x="836" y="168" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Works in background while you move</text>
 
-    <circle cx="826" cy="190" r="3" fill="#A78BFA" />
-    <text x="838" y="194" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Speaks back via bridge when done</text>
+    <circle cx="824" cy="190" r="3" fill="#A78BFA" />
+    <text x="836" y="194" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Reaches back in voice when ready</text>
   </g>
 
-  <!-- Card 3B: Hermes & Multi-Agent Rooms -->
+  <!-- Card 3B: Research & Specialist Agents -->
   <g>
-    <rect x="800" y="246" width="292" height="164" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <!-- Multi-Agent Constellation Illustration -->
-    <g transform="translate(816 262)">
+    <rect x="798" y="246" width="294" height="162" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
+    <g transform="translate(814 262)">
       <rect width="38" height="34" rx="8" fill="#0F172A" stroke="#A78BFA" stroke-opacity="0.45" />
       <line x1="19" y1="10" x2="11" y2="23" stroke="#A78BFA" stroke-width="1.3" stroke-opacity="0.7" />
       <line x1="19" y1="10" x2="27" y2="23" stroke="#2DD4BF" stroke-width="1.3" stroke-opacity="0.7" />
@@ -377,109 +326,88 @@
       <circle cx="11" cy="23" r="3.2" fill="#34D399" />
       <circle cx="27" cy="23" r="3.2" fill="#2DD4BF" />
     </g>
-    <text x="862" y="278" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15.5" font-weight="700">Hermes &amp; Fleet</text>
-    <text x="862" y="295" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">Profiles &amp; group rooms</text>
-    <rect x="1014" y="262" width="62" height="22" rx="11" fill="#1E1B3A" stroke="#A78BFA" stroke-opacity="0.45" />
-    <text x="1045" y="276" text-anchor="middle" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">ROOMS</text>
+    <text x="860" y="278" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15" font-weight="700">Specialist Agents</text>
+    <text x="860" y="294" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">Research &amp; teamwork</text>
 
-    <circle cx="826" cy="330" r="3" fill="#A78BFA" />
-    <text x="838" y="334" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Multi-profile autonomous dispatch</text>
+    <circle cx="824" cy="328" r="3" fill="#A78BFA" />
+    <text x="836" y="332" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Deep research &amp; ongoing monitors</text>
 
-    <circle cx="826" cy="356" r="3" fill="#34D399" />
-    <text x="838" y="360" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Live multi-agent group rooms</text>
+    <circle cx="824" cy="354" r="3" fill="#34D399" />
+    <text x="836" y="358" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Multiple agents collaborating live</text>
 
-    <circle cx="826" cy="382" r="3" fill="#2DD4BF" />
-    <text x="838" y="386" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Proactive updates back to Pax</text>
+    <circle cx="824" cy="380" r="3" fill="#2DD4BF" />
+    <text x="836" y="384" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Checks in when it needs a decision</text>
   </g>
 
-  <!-- Card 3C: Skills, Web & Open MCP -->
+  <!-- Card 3C: Your Computers, Apps & The Web -->
   <g>
-    <rect x="800" y="438" width="292" height="178" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
-    <!-- Globe / Open Tools Illustration -->
-    <g transform="translate(816 454)">
-      <rect width="38" height="34" rx="8" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.45" />
-      <circle cx="19" cy="17" r="9.5" stroke="#2DD4BF" stroke-width="1.4" />
-      <ellipse cx="19" cy="17" rx="4.5" ry="9.5" stroke="#2DD4BF" stroke-width="1.2" stroke-opacity="0.7" />
-      <line x1="9.5" y1="17" x2="28.5" y2="17" stroke="#2DD4BF" stroke-width="1.2" stroke-opacity="0.7" />
+    <rect x="798" y="436" width="294" height="162" rx="16" fill="#131A26" stroke="#263348" stroke-width="1.5" />
+    <g transform="translate(814 452)">
+      <rect width="38" height="34" rx="8" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.45" />
+      <circle cx="19" cy="17" r="9.5" stroke="#38BDF8" stroke-width="1.4" />
+      <ellipse cx="19" cy="17" rx="4.5" ry="9.5" stroke="#2DD4BF" stroke-width="1.2" stroke-opacity="0.75" />
+      <line x1="9.5" y1="17" x2="28.5" y2="17" stroke="#2DD4BF" stroke-width="1.2" stroke-opacity="0.75" />
     </g>
-    <text x="862" y="470" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15.5" font-weight="700">Skills &amp; Tools</text>
-    <text x="862" y="487" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">SKILL.md · external MCP</text>
-    <rect x="1014" y="454" width="62" height="22" rx="11" fill="#0F172A" stroke="#2DD4BF" stroke-opacity="0.45" />
-    <text x="1045" y="468" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5" font-weight="600">OPEN</text>
+    <text x="860" y="468" fill="#F8FAFC" font-family="'Plus Jakarta Sans', 'Inter', sans-serif" font-size="15" font-weight="700">Apps, Tools &amp; Web</text>
+    <text x="860" y="484" fill="#64748B" font-family="'JetBrains Mono', monospace" font-size="10">Bring what you use</text>
 
-    <circle cx="826" cy="520" r="3" fill="#2DD4BF" />
-    <text x="838" y="524" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Bundled portable SKILL.md suite</text>
+    <circle cx="824" cy="518" r="3" fill="#38BDF8" />
+    <text x="836" y="522" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Live web search &amp; page reading</text>
 
-    <circle cx="826" cy="545" r="3" fill="#34D399" />
-    <text x="838" y="549" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Web search &amp; fetch with guardrails</text>
+    <circle cx="824" cy="544" r="3" fill="#2DD4BF" />
+    <text x="836" y="548" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Connect one laptop or many boxes</text>
 
-    <circle cx="826" cy="570" r="3" fill="#38BDF8" />
-    <text x="838" y="574" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Plug in any external MCP server</text>
-
-    <circle cx="826" cy="595" r="3" fill="#FBBF24" />
-    <text x="838" y="599" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Browser CLI &amp; REST controllers</text>
+    <circle cx="824" cy="570" r="3" fill="#FBBF24" />
+    <text x="836" y="574" fill="#CBD5E1" font-family="'Inter', sans-serif" font-size="11.5">Works with the agents you choose</text>
   </g>
 
-  <!-- ================= CONNECTIONS ================= -->
+  <!-- ================= CLEAN STRAIGHT TWO-WAY ARROWS (ZERO CROSSINGS) ================= -->
 
-  <!-- Phone <-> Voice AI -->
-  <path d="M 342 124 L 396 124" stroke="#38BDF8" stroke-width="2.2" marker-start="url(#arr-sky-s)" marker-end="url(#arr-sky)" />
-  <rect x="342" y="100" width="54" height="16" rx="4" fill="#0B0F17" />
-  <text x="369" y="111" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', monospace" font-size="9.5">Audio/Cam</text>
+  <!-- Phone <-> Pax -->
+  <path d="M 340 152 L 396 152" stroke="#34D399" stroke-width="2.4" marker-start="url(#arr-live-s)" marker-end="url(#arr-live)" />
+  <rect x="342" y="128" width="52" height="16" rx="4" fill="#0B0F17" />
+  <text x="368" y="139" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5">Voice</text>
 
-  <!-- Laptop Chrome Side Panel <-> Voice AI -->
-  <path d="M 342 312 L 358 312 L 358 186 L 396 186" stroke="#38BDF8" stroke-width="1.8" stroke-opacity="0.85" marker-start="url(#arr-sky-s)" marker-end="url(#arr-sky)" />
+  <!-- Computer Browser <-> Pax -->
+  <path d="M 340 364 L 396 364" stroke="#2DD4BF" stroke-width="2.4" marker-start="url(#arr-teal-s)" marker-end="url(#arr-teal)" />
+  <rect x="340" y="340" width="56" height="16" rx="4" fill="#0B0F17" />
+  <text x="368" y="351" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5">Live Tabs</text>
 
-  <!-- Phone <-> Personal Bridge (Ed25519 MCP SSE + Push-Back) -->
-  <path d="M 342 212 L 378 212 L 378 328 L 396 328" stroke="#34D399" stroke-width="2.2" marker-start="url(#arr-live-s)" marker-end="url(#arr-live)" />
-  <rect x="343" y="252" width="52" height="16" rx="4" fill="#0B0F17" />
-  <text x="369" y="263" text-anchor="middle" fill="#34D399" font-family="'JetBrains Mono', monospace" font-size="9.5">Ed25519</text>
+  <!-- Future Devices <-> Pax -->
+  <path d="M 340 539 L 396 539" stroke="#64748B" stroke-width="1.8" stroke-dasharray="5 5" marker-start="url(#arr-muted-s)" marker-end="url(#arr-muted)" />
+  <rect x="343" y="517" width="50" height="15" rx="4" fill="#0B0F17" />
+  <text x="368" y="527" text-anchor="middle" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="9">Next Up</text>
 
-  <!-- Computer Browser <-> Bridge Browser Hub -->
-  <path d="M 342 400 L 396 400" stroke="#2DD4BF" stroke-width="2.4" marker-start="url(#arr-teal-s)" marker-end="url(#arr-teal)" />
-  <rect x="342" y="376" width="54" height="16" rx="4" fill="#0B0F17" />
-  <text x="369" y="387" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5">Live Tabs</text>
+  <!-- Pax <-> Coding Agents -->
+  <path d="M 736 137 L 792 137" stroke="#FBBF24" stroke-width="2.4" marker-start="url(#arr-violet-s)" marker-end="url(#arr-amber)" />
+  <rect x="738" y="113" width="52" height="16" rx="4" fill="#0B0F17" />
+  <text x="764" y="124" text-anchor="middle" fill="#FBBF24" font-family="'JetBrains Mono', monospace" font-size="9.5">Tasks</text>
 
-  <!-- Future Devices <-> Bridge -->
-  <path d="M 342 556 L 396 556" stroke="#64748B" stroke-width="1.8" stroke-dasharray="5 5" marker-start="url(#arr-muted-s)" marker-end="url(#arr-muted)" />
-  <rect x="343" y="534" width="52" height="15" rx="4" fill="#0B0F17" />
-  <text x="369" y="544" text-anchor="middle" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="9">Open API</text>
+  <!-- Pax <-> Specialist Agents -->
+  <path d="M 736 327 L 792 327" stroke="#A78BFA" stroke-width="2.4" marker-start="url(#arr-violet-s)" marker-end="url(#arr-violet)" />
+  <rect x="737" y="303" width="54" height="16" rx="4" fill="#0B0F17" />
+  <text x="764" y="314" text-anchor="middle" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="9.5">Updates</text>
 
-  <!-- Lane 2 Pipecat <-> Bridge -->
-  <path d="M 568 242 L 568 262" stroke="#A78BFA" stroke-width="2.2" marker-start="url(#arr-violet-s)" marker-end="url(#arr-violet)" />
-  <rect x="580" y="244" width="144" height="16" rx="4" fill="#0B0F17" />
-  <text x="586" y="255" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="9.5">Async delegate → Bridge</text>
-
-  <!-- Bridge <-> agy Agents -->
-  <path d="M 740 318 L 767 318 L 767 136 L 794 136" stroke="#FBBF24" stroke-width="2.2" marker-start="url(#arr-violet-s)" marker-end="url(#arr-amber)" />
-  <rect x="740" y="112" width="54" height="16" rx="4" fill="#0B0F17" />
-  <text x="767" y="123" text-anchor="middle" fill="#FBBF24" font-family="'JetBrains Mono', monospace" font-size="9.5">dispatch</text>
-
-  <!-- Bridge <-> Hermes & Rooms -->
-  <path d="M 740 418 L 767 418 L 767 328 L 794 328" stroke="#A78BFA" stroke-width="2.2" marker-start="url(#arr-violet-s)" marker-end="url(#arr-violet)" />
-  <rect x="739" y="424" width="56" height="16" rx="4" fill="#0B0F17" />
-  <text x="767" y="435" text-anchor="middle" fill="#A78BFA" font-family="'JetBrains Mono', monospace" font-size="9.5">push-back</text>
-
-  <!-- Bridge <-> Skills & Tools -->
-  <path d="M 740 526 L 794 526" stroke="#2DD4BF" stroke-width="2.2" marker-start="url(#arr-teal-s)" marker-end="url(#arr-teal)" />
-  <rect x="740" y="503" width="54" height="16" rx="4" fill="#0B0F17" />
-  <text x="767" y="514" text-anchor="middle" fill="#2DD4BF" font-family="'JetBrains Mono', monospace" font-size="9.5">MCP / IO</text>
+  <!-- Pax <-> Apps, Tools & Web -->
+  <path d="M 736 517 L 792 517" stroke="#38BDF8" stroke-width="2.4" marker-start="url(#arr-sky-s)" marker-end="url(#arr-sky)" />
+  <rect x="738" y="493" width="52" height="16" rx="4" fill="#0B0F17" />
+  <text x="764" y="504" text-anchor="middle" fill="#38BDF8" font-family="'JetBrains Mono', monospace" font-size="9.5">Tools</text>
 
   <!-- ================= BOTTOM LEGEND ================= -->
-  <g transform="translate(32 644)">
-    <line x1="0" y1="10" x2="22" y2="10" stroke="#38BDF8" stroke-width="2.2" />
-    <text x="30" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Voice / Video Stream</text>
+  <g transform="translate(36 622)">
+    <line x1="0" y1="10" x2="22" y2="10" stroke="#34D399" stroke-width="2.4" />
+    <text x="30" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Live Voice &amp; Shared Context</text>
 
-    <line x1="196" y1="10" x2="218" y2="10" stroke="#2DD4BF" stroke-width="2.2" />
-    <text x="226" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Shared Context &amp; Browser Hub</text>
+    <line x1="252" y1="10" x2="274" y2="10" stroke="#FBBF24" stroke-width="2.4" />
+    <text x="282" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">You → Background Agents</text>
 
-    <line x1="444" y1="10" x2="466" y2="10" stroke="#FBBF24" stroke-width="2.2" />
-    <text x="474" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Async Agent Dispatch</text>
+    <line x1="484" y1="10" x2="506" y2="10" stroke="#A78BFA" stroke-width="2.4" />
+    <text x="514" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Agents &amp; Devices → Back to You</text>
 
-    <line x1="646" y1="10" x2="668" y2="10" stroke="#A78BFA" stroke-width="2.2" />
-    <text x="676" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Proactive Updates Back to You</text>
+    <line x1="766" y1="10" x2="788" y2="10" stroke="#38BDF8" stroke-width="2.4" />
+    <text x="796" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Web &amp; Connected Tools</text>
 
-    <line x1="900" y1="10" x2="922" y2="10" stroke="#64748B" stroke-width="2" stroke-dasharray="4 4" />
-    <text x="930" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Open Extensible Port</text>
+    <line x1="974" y1="10" x2="996" y2="10" stroke="#64748B" stroke-width="2" stroke-dasharray="4 4" />
+    <text x="1004" y="14" fill="#94A3B8" font-family="'JetBrains Mono', monospace" font-size="10.5">Coming Next</text>
   </g>
 </svg>
