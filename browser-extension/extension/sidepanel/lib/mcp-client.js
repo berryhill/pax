@@ -389,21 +389,32 @@ export function normalizeMcpToolResult(rpcResult) {
 /**
  * Build a human-friendly display summary for a `notifications/fleet_update` payload.
  */
-export function formatFleetUpdateNotification(params = {}) {
+export function formatFleetUpdateNotification(
+  params = {},
+  { bridgeId = null, bridgeName = null, includeBridgeInVoiceText = false } = {}
+) {
   const agent = params.agent ? String(params.agent) : 'agent';
   const status = params.status ? String(params.status) : 'update';
   const handle = params.handle ? ` ${params.handle}` : '';
   const summary = params.summary ? String(params.summary) : JSON.stringify(params);
+  const effectiveBridgeId = params.bridge_id || bridgeId || null;
+  const effectiveBridgeName = params.bridge_name || bridgeName || null;
+  const bridgePrefix =
+    (includeBridgeInVoiceText || Boolean(params.bridge_name)) && effectiveBridgeName
+      ? `${effectiveBridgeName} | `
+      : '';
   return {
     jobId: params.job_id || null,
     handle: params.handle || null,
     agent,
     status,
+    bridgeId: effectiveBridgeId,
+    bridgeName: effectiveBridgeName,
     title: params.title || null,
     branch: params.branch || null,
     links: Array.isArray(params.links) ? params.links : [],
     summary,
-    voiceText: `[Fleet update | ${agent}${handle} (${status})]: ${summary}`,
+    voiceText: `[Fleet update | ${bridgePrefix}${agent}${handle} (${status})]: ${summary}`,
   };
 }
 
@@ -414,6 +425,7 @@ export function formatFleetUpdateNotification(params = {}) {
 export async function syncContextTurns({
   httpUrl,
   token = '',
+  authSigner = null,
   sessionId = 'browser-sidepanel',
   turns = [],
   enabled = true,
@@ -436,19 +448,25 @@ export async function syncContextTurns({
 
   if (normalizedTurns.length === 0) return { ok: false, skipped: 'empty' };
 
+  const url = `${base}/api/v1/context/turns`;
+  const bodyStr = JSON.stringify({
+    session_id: sessionId,
+    turns: normalizedTurns,
+  });
+
   const headers = { 'Content-Type': 'application/json' };
-  if (token) {
+  if (typeof authSigner === 'function') {
+    const signed = await authSigner({ method: 'POST', url, body: bodyStr });
+    Object.assign(headers, signed);
+  } else if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
 
   try {
-    const res = await invokeFetch(fetchImpl, `${base}/api/v1/context/turns`, {
+    const res = await invokeFetch(fetchImpl, url, {
       method: 'POST',
       headers,
-      body: JSON.stringify({
-        session_id: sessionId,
-        turns: normalizedTurns,
-      }),
+      body: bodyStr,
     });
     if (!res.ok) {
       return { ok: false, status: res.status, error: `HTTP ${res.status}` };
@@ -467,6 +485,9 @@ export class McpSseClient {
   constructor({
     httpUrl = '',
     token = '',
+    authSigner = null,
+    bridgeId = '',
+    bridgeName = '',
     incognito = false,
     autoReconnect = true,
     clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.2' },
@@ -477,6 +498,9 @@ export class McpSseClient {
   } = {}) {
     this.httpUrl = String(httpUrl || '').replace(/\/+$/, '');
     this.token = String(token || '');
+    this.authSigner = typeof authSigner === 'function' ? authSigner : null;
+    this.bridgeId = String(bridgeId || '');
+    this.bridgeName = String(bridgeName || '');
     this.incognito = Boolean(incognito);
     this.autoReconnect = Boolean(autoReconnect);
     this.clientInfo = clientInfo;
@@ -512,8 +536,9 @@ export class McpSseClient {
       status: this.status,
       lastError: this.lastError,
       httpUrl: this.httpUrl,
+      bridgeId: this.serverInfo?.bridge_id || this.bridgeId || '',
       toolCount: this.tools.length,
-      serverName: this.serverInfo?.bridge_name || this.serverInfo?.name || '',
+      serverName: this.serverInfo?.bridge_name || this.serverInfo?.name || this.bridgeName || '',
       instructionsLength: this.instructions.length,
     };
   }
@@ -530,9 +555,12 @@ export class McpSseClient {
     }
   }
 
-  _authHeaders(extra = {}) {
+  async _buildAuthHeaders({ method, url, body = '', extra = {} }) {
     const headers = { ...extra };
-    if (this.token) {
+    if (typeof this.authSigner === 'function') {
+      const signed = await this.authSigner({ method, url, body });
+      Object.assign(headers, signed);
+    } else if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
     if (this.incognito) {
@@ -541,16 +569,24 @@ export class McpSseClient {
     return headers;
   }
 
-  updateConfig({ httpUrl, token, incognito }) {
+  updateConfig({ httpUrl, token, authSigner, incognito, bridgeId, bridgeName }) {
     const nextUrl = httpUrl !== undefined ? String(httpUrl || '').replace(/\/+$/, '') : this.httpUrl;
     const nextToken = token !== undefined ? String(token || '') : this.token;
+    const nextSigner =
+      authSigner !== undefined ? (typeof authSigner === 'function' ? authSigner : null) : this.authSigner;
     const nextIncognito = incognito !== undefined ? Boolean(incognito) : this.incognito;
 
     const changed =
-      nextUrl !== this.httpUrl || nextToken !== this.token || nextIncognito !== this.incognito;
+      nextUrl !== this.httpUrl ||
+      nextToken !== this.token ||
+      nextSigner !== this.authSigner ||
+      nextIncognito !== this.incognito;
     this.httpUrl = nextUrl;
     this.token = nextToken;
+    this.authSigner = nextSigner;
     this.incognito = nextIncognito;
+    if (bridgeId !== undefined) this.bridgeId = String(bridgeId || '');
+    if (bridgeName !== undefined) this.bridgeName = String(bridgeName || '');
     return changed;
   }
 
@@ -580,9 +616,16 @@ export class McpSseClient {
 
     let res;
     try {
-      res = await invokeFetch(this.fetchImpl, `${this.httpUrl}/mcp_server/sse`, {
+      const sseUrl = `${this.httpUrl}/mcp_server/sse`;
+      const headers = await this._buildAuthHeaders({
         method: 'GET',
-        headers: this._authHeaders({ Accept: 'text/event-stream' }),
+        url: sseUrl,
+        body: '',
+        extra: { Accept: 'text/event-stream' },
+      });
+      res = await invokeFetch(this.fetchImpl, sseUrl, {
+        method: 'GET',
+        headers,
         signal: ac.signal,
       });
     } catch (err) {
@@ -738,7 +781,10 @@ export class McpSseClient {
     // Server-initiated notification
     if (msg && typeof msg.method === 'string') {
       if (msg.method === 'notifications/fleet_update') {
-        const formatted = formatFleetUpdateNotification(msg.params || {});
+        const formatted = formatFleetUpdateNotification(msg.params || {}, {
+          bridgeId: this.serverInfo?.bridge_id || this.bridgeId || null,
+          bridgeName: this.serverInfo?.bridge_name || this.bridgeName || null,
+        });
         if (typeof this.onFleetUpdate === 'function') {
           try {
             this.onFleetUpdate(formatted);
@@ -770,10 +816,17 @@ export class McpSseClient {
 
   async notify(method, params = {}) {
     const url = this._resolveMessageUrl();
+    const body = JSON.stringify({ jsonrpc: '2.0', method, params });
+    const headers = await this._buildAuthHeaders({
+      method: 'POST',
+      url,
+      body,
+      extra: { 'Content-Type': 'application/json' },
+    });
     const res = await invokeFetch(this.fetchImpl, url, {
       method: 'POST',
-      headers: this._authHeaders({ 'Content-Type': 'application/json' }),
-      body: JSON.stringify({ jsonrpc: '2.0', method, params }),
+      headers,
+      body,
     });
     if (!res.ok) {
       throw new Error(`MCP notification '${method}' failed with HTTP ${res.status}`);
@@ -794,10 +847,17 @@ export class McpSseClient {
 
     let postRes;
     try {
+      const body = JSON.stringify({ jsonrpc: '2.0', id, method, params });
+      const headers = await this._buildAuthHeaders({
+        method: 'POST',
+        url,
+        body,
+        extra: { 'Content-Type': 'application/json' },
+      });
       postRes = await invokeFetch(this.fetchImpl, url, {
         method: 'POST',
-        headers: this._authHeaders({ 'Content-Type': 'application/json' }),
-        body: JSON.stringify({ jsonrpc: '2.0', id, method, params }),
+        headers,
+        body,
       });
     } catch (err) {
       const pending = this._pendingRpc.get(id);
