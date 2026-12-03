@@ -46,12 +46,29 @@ Tools, memory & dispatches:
 
     const val DEFAULT_INITIAL_MESSAGE_TO_AGENT = ""
 
-    const val DEFAULT_MODEL = "gemini-3.1-flash-live-preview"
+    const val LEGACY_DEFAULT_LIVE_MODEL = "gemini-3.1-flash-live-preview"
+    const val DEFAULT_MODEL = "gemini-4-live"
     const val DEFAULT_VOICE = "Kore"
     const val DEFAULT_INCLUDE_LIVE_CONTEXT = false
     const val DEFAULT_ENABLE_TRANSCRIPTION = true
     const val DEFAULT_INTERRUPTABLE = true
     const val DEFAULT_THINKING_LEVEL = "medium"
+
+    private val GEMINI_VERSION_REGEX = Regex(
+        "gemini(?:-[a-z]+)*-(\\d+)(?:\\.(\\d+))?",
+        RegexOption.IGNORE_CASE
+    )
+
+    /**
+     * Returns true for Gemini Live models that accept native `thinkingConfig.thinkingLevel`
+     * (Gemini 3.1+ and Gemini 4.x, e.g. `gemini-4-live`, `gemini-3.1-flash-live-preview`).
+     */
+    fun supportsThinkingLevel(model: String): Boolean {
+        val match = GEMINI_VERSION_REGEX.find(model) ?: return false
+        val major = match.groupValues[1].toIntOrNull() ?: return false
+        val minor = match.groupValues[2].toIntOrNull() ?: 0
+        return major >= 4 || (major == 3 && minor >= 1)
+    }
 
     private fun getPrefs(context: Context): SharedPreferences {
         return context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)

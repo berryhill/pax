@@ -18,6 +18,21 @@ class LocalProfileRepository(context: Context) : ProfileRepository {
         private const val TAG = "LocalProfileRepository"
         private const val PREFS_NAME = "profiles"
         private const val KEY_PROFILES = "profiles_list"
+        private const val KEY_MIGRATED_GEMINI_4_LIVE = "migrated_gemini_4_live_v1"
+
+        internal fun migrateLegacyLiveModels(profiles: List<Profile>): Pair<List<Profile>, Boolean> {
+            var changed = false
+            val migrated = profiles.map { profile ->
+                val normalized = profile.model.trim().removePrefix("models/")
+                if (normalized == SystemPromptConfig.LEGACY_DEFAULT_LIVE_MODEL) {
+                    changed = true
+                    profile.copy(model = SystemPromptConfig.DEFAULT_MODEL)
+                } else {
+                    profile
+                }
+            }
+            return migrated to changed
+        }
     }
 
     private val prefs: SharedPreferences =
@@ -29,11 +44,30 @@ class LocalProfileRepository(context: Context) : ProfileRepository {
     }
 
     override suspend fun getAll(): List<Profile> = withContext(Dispatchers.IO) {
-        val jsonString = prefs.getString(KEY_PROFILES, null) ?: return@withContext emptyList()
+        val jsonString = prefs.getString(KEY_PROFILES, null)
+        if (jsonString == null) {
+            if (!prefs.getBoolean(KEY_MIGRATED_GEMINI_4_LIVE, false)) {
+                prefs.edit().putBoolean(KEY_MIGRATED_GEMINI_4_LIVE, true).apply()
+            }
+            return@withContext emptyList()
+        }
 
         try {
-            json.decodeFromString<List<Profile>>(jsonString)
+            val loaded = json.decodeFromString<List<Profile>>(jsonString)
                 .map { it.copy(source = ProfileSource.LOCAL) }
+
+            if (!prefs.getBoolean(KEY_MIGRATED_GEMINI_4_LIVE, false)) {
+                val (migrated, changed) = migrateLegacyLiveModels(loaded)
+                val editor = prefs.edit().putBoolean(KEY_MIGRATED_GEMINI_4_LIVE, true)
+                if (changed) {
+                    editor.putString(KEY_PROFILES, json.encodeToString(migrated))
+                    Log.i(TAG, "Migrated local profiles from ${SystemPromptConfig.LEGACY_DEFAULT_LIVE_MODEL} to ${SystemPromptConfig.DEFAULT_MODEL}")
+                }
+                editor.apply()
+                return@withContext migrated
+            }
+
+            loaded
         } catch (e: Exception) {
             Log.e(TAG, "Failed to load local profiles", e)
             emptyList()

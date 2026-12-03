@@ -87,10 +87,19 @@ class _QueuedFrameWorker:
 
 
 def test_gemini_live_provider_capabilities_and_model_version_gating() -> None:
-    cfg = ServerConfig(gemini_api_key="test-key", gemini_model="models/gemini-3.1-flash-live-preview")
+    cfg = ServerConfig(gemini_api_key="test-key", gemini_model="models/gemini-4-live")
     provider = GeminiLiveProvider(cfg)
 
     assert provider.is_configured() is True
+    assert provider.supported_models()[0] == "models/gemini-4-live"
+
+    caps_4 = provider.capabilities("models/gemini-4-live")
+    assert caps_4.supports_video_stream is True
+    assert caps_4.supports_native_tools is True
+    assert caps_4.supports_context_injection is True
+    assert caps_4.supports_voice_cloning_ref is False
+    assert caps_4.supports_async_tool_streaming is True
+
     caps_31 = provider.capabilities("models/gemini-3.1-flash-live-preview")
     assert caps_31.supports_video_stream is True
     assert caps_31.supports_native_tools is True

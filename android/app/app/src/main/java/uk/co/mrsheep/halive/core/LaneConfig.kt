@@ -101,7 +101,7 @@ object Lane2ProviderCatalog {
         Lane2ProviderOption(
             providerId = PROVIDER_GEMINI_LIVE,
             displayLabel = "Google Gemini Live (Cloud Reference)",
-            defaultModel = "models/gemini-3.1-flash-live-preview"
+            defaultModel = "models/gemini-4-live"
         )
     )
 

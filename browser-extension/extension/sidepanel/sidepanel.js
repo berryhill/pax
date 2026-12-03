@@ -38,8 +38,9 @@ import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const CHAT_SETTINGS_STORAGE_KEY = 'paxSidePanelSettings';
 const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
-const CHAT_SETTINGS_VERSION = 2;
+const CHAT_SETTINGS_VERSION = 3;
 const LEGACY_DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
+const LEGACY_DEFAULT_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
 
 const TEXT_SYSTEM_PROMPT = [
   'You are Pax, a concise, capable personal AI assistant running inside the user\'s Chrome Side Panel with full parity to Pax on Android.',
@@ -1273,8 +1274,22 @@ async function loadChatSettings() {
         : DEFAULT_TEXT_MODEL;
 
     // One-time upgrade from previous default (gemini-2.5-flash) to gemini-4-hydrogen
-    if (savedVersion < CHAT_SETTINGS_VERSION && textModel === LEGACY_DEFAULT_TEXT_MODEL) {
+    if (savedVersion < 2 && textModel === LEGACY_DEFAULT_TEXT_MODEL) {
       textModel = DEFAULT_TEXT_MODEL;
+      needsMigrationSave = true;
+    }
+
+    let liveModel =
+      typeof saved.liveModel === 'string' && saved.liveModel.trim()
+        ? saved.liveModel.trim()
+        : DEFAULT_LIVE_MODEL;
+
+    // One-time upgrade from previous default (gemini-3.1-flash-live-preview) to gemini-4-live
+    if (savedVersion < CHAT_SETTINGS_VERSION && liveModel === LEGACY_DEFAULT_LIVE_MODEL) {
+      liveModel = DEFAULT_LIVE_MODEL;
+      needsMigrationSave = true;
+    }
+    if (savedVersion < CHAT_SETTINGS_VERSION && Object.keys(saved).length > 0) {
       needsMigrationSave = true;
     }
 
@@ -1282,10 +1297,7 @@ async function loadChatSettings() {
       settingsVersion: CHAT_SETTINGS_VERSION,
       geminiApiKey: typeof saved.geminiApiKey === 'string' ? saved.geminiApiKey : '',
       textModel,
-      liveModel:
-        typeof saved.liveModel === 'string' && saved.liveModel.trim()
-          ? saved.liveModel.trim()
-          : DEFAULT_LIVE_MODEL,
+      liveModel,
       voiceName:
         typeof saved.voiceName === 'string' && saved.voiceName.trim()
           ? saved.voiceName.trim()
