@@ -1,18 +1,12 @@
-# Pax — Pixel Gemini Live Voice Agent for Hermes & `agy`
+# Pax — Open-Source Fleet MCP SSE Bridge, Browser Extension & Lane 2 Server
 
-*(Formerly Voicerr.)* Fork of [`mrsheepuk/ha-live`](https://github.com/mrsheepuk/ha-live) (MIT) paired with a lightweight Python FastAPI **Fleet MCP SSE Bridge** so you can talk with **Pax** on Android over native Gemini Live speech-to-speech with on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
+*(Formerly Voicerr.)* Lightweight Python FastAPI **Fleet MCP SSE Bridge**, Chrome MV3 browser automation extension, Lane 2 Pipecat multi-model server, design system, and website for **Pax**. Pairs with the private **Pax Mobile** Android client (`berryhill/pax-mobile`) for native Gemini Live speech-to-speech, on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
 
 ## Layout
 - `bridge/` — FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite including `browser-control`), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, WebSocket browser control hub (`/ws/extension`, `/ws/controller`, `/api/v1/browser/*`, and `browser_status`/`browser_inspect`/`browser_command` MCP tools), live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
 - `browser-extension/` — Zero-build Chrome MV3 extension + CLI/SDK (`browser-extension/extension/` loaded unpacked in Chrome) that connects over WebSocket to `pax-fleet-bridge` for full hybrid browser automation (tabs, windows, DOM scripting, screenshots, and `chrome.debugger` CDP). See [browser-extension/README.md](browser-extension/README.md).
 - `termux/` — *(Deprecated)* Legacy Termux-on-Android bootstrap (`install.sh`), health diagnostics (`doctor.sh`), and migration notice (`termux/README.md`). Use per-workstation / server `pax-fleet-bridge` + QR onboarding instead.
-- `android/` — Forked `ha-live` Android client (`nowake` product flavor, displayed as **Pax**):
-  - Android KeyStore `EncryptedSharedPreferences` for Gemini API key + per-device Ed25519 keys (`allowBackup="false"`), with QR onboarding, simultaneous multi-bridge pairing, and optional custom/local loopback endpoints.
-  - On-device vectorized SQLite phone transcript recall (`search_phone_transcripts`, `list_phone_conversations`, `get_phone_transcript`).
-  - Non-blocking async MCP tool execution + plain-text MCP response fallback.
-  - Turn-aware `sendTextWhenIdle()` queue for SSE push-back so updates never cut off active speech.
-  - Hardware `AcousticEchoCanceler` + `NoiseSuppressor` and tuned Gemini Live VAD (`START_SENSITIVITY_LOW`, `END_SENSITIVITY_LOW`, `silence_duration_ms=1000`, `TURN_INCLUDES_ONLY_ACTIVITY`).
-  - Dynamic MCP `InitializeResult.instructions` injected into the session prompt on startup.
+- **Mobile client (separate private repo):** The Pax Android client (`nowake` flavor, Lane 1 Gemini Direct + Lane 2 Pipecat WebRTC, Android KeyStore `EncryptedSharedPreferences`, QR onboarding, Meta Wearables capture) lives in the private companion repository `berryhill/pax-mobile`. Keep `docs/test-vectors/qr-onboarding-v1.json` in sync across both repos.
 - `docs/architecture/dual-lane-architecture.md` — Dual-Lane Architecture ADR & Lane 1 protection contract ([Epic #79](https://github.com/berryhill/pax/issues/79)): preserves **Lane 1 (`Gemini Direct`)** untouched while introducing **Lane 2 (`Pipecat Multi-Model`)** as an independent Linux/macOS server-mediated media plane (`pipecat-server/`).
 - `pipecat-server/` — Standalone **Lane 2** Pipecat (`pipecat-ai >= 1.17.0`) PoC media & session server (`SmallWebRTCTransport` audio + `>=1 FPS` camera video, `GeminiLiveLLMService` reference provider, `PipelineWorker` + `WorkerRunner`, latency/usage observability, optional `/client` prebuilt browser UI). Completely isolated from `bridge/` and Lane 1. See [pipecat-server/README.md](pipecat-server/README.md).
 - `design/` — Pax brand identity & design system: shared dark/light design tokens (`tokens/`), SVG logo & wordmark masters (`logos/`), exported PNG icons (`icons/`), Open Graph social preview card (`social/`), and hero artwork (`artwork/`). See [design/README.md](design/README.md).
@@ -41,13 +35,14 @@ cp bridge/hermes-dispatch-pump.example.yaml bridge/hermes-dispatch-pump.yaml
 ./systemd/install-dispatch-pump.sh          # install systemd user unit (add --enable to start immediately)
 ```
 
-### 2. Build & Sideload the Android APK (`nowake` flavor)
+### 2. Build & Sideload the Android APK (`berryhill/pax-mobile`)
+The Android mobile client has been extracted to the private companion repository `berryhill/pax-mobile` (typically cloned alongside this repo in a shared workspace):
 ```bash
-cd android/app
-./gradlew assembleNowakeDebug
+cd ../pax-mobile/android/app
+./gradlew :app:assembleNowakeDebug
 adb install -r app/build/outputs/apk/nowake/debug/app-nowake-debug.apk
 ```
-On Linux, run `sudo ./setup-adb-udev.sh` once if `adb` reports missing USB permissions for a Google Pixel.
+See `berryhill/pax-mobile/README.md` for ADB udev rules (`setup-adb-udev.sh`) and onboarding helpers (`fill-pixel-onboarding.sh`).
 
 ### 3. Secure QR Onboarding & Simultaneous Multi-Machine Pairing
 Fresh Pax installs require **no pre-installed Gemini API key** and **no static bearer token copy-paste**:
@@ -93,4 +88,4 @@ Load `browser-extension/extension/` unpacked in `chrome://extensions`, open the 
 - See [docs/pax-v3-epic-11-status.md](docs/pax-v3-epic-11-status.md) for the full audit breakdown of what is implemented versus outstanding for each issue.
 
 ## Attribution
-The Android client in `android/` is forked from [mrsheepuk/ha-live](https://github.com/mrsheepuk/ha-live) under the MIT License (see `android/LICENSE`).
+The Pax Android client (now maintained in the private companion repository `berryhill/pax-mobile`) originates from [mrsheepuk/ha-live](https://github.com/mrsheepuk/ha-live) under the MIT License.

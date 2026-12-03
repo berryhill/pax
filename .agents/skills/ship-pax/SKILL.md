@@ -16,9 +16,11 @@ Every coding task in Pax must ship end-to-end — never stop at an unpushed bran
 1. **Isolate:** Confirm you are on a dedicated worktree branch created from `main`.
 2. **Implement and test:** Make the minimal clean change and run the relevant suites:
    - Bridge: `cd bridge && uv run pytest tests`
-   - Android: `cd android/app && ./gradlew :app:testNowakeDebugUnitTest` (and `:app:assembleNowakeDebug` for UI/manifest/build changes)
+   - Pipecat server: `cd pipecat-server && uv run pytest tests`
    - Browser extension: `cd browser-extension && npm test`
-   - Shared MCP/REST contract changes: run both bridge and Android tests.
+   - Website: `cd website && npm run build && npm test`
+   - Android (`berryhill/pax-mobile`, `../pax-mobile`): `cd ../pax-mobile/android/app && ./gradlew :app:testNowakeDebugUnitTest` (and `:app:assembleNowakeDebug` for UI/manifest/build changes)
+   - Shared MCP/REST/QR contract changes: run both bridge tests here and Android tests in `berryhill/pax-mobile`, keeping `docs/test-vectors/qr-onboarding-v1.json` in lockstep.
 3. **Commit, push, and open PR:** Commit cleanly, push the branch to `origin`, and open a Pull Request against `main` via `gh pr create` including a concise summary, exact verification commands/results, and `Closes #N` / `Refs #N` when tied to an issue.
 4. **Merge and clean up:** Once checks and mergeability are green, merge to `main` (`gh pr merge --squash --delete-branch`), fast-forward the root `main` checkout (`git pull --ff-only origin main`), remove the finished worktree, and run `git worktree prune`.
 5. **Verify live:**

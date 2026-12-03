@@ -20,11 +20,17 @@ Thanks for contributing to Pax! Because this repository is frequently worked on 
      cd bridge
      uv run pytest tests
      ```
-   - **Android client (`android/app/`):**
+   - **Browser extension (`browser-extension/`):**
      ```bash
-     cd android/app
-     ./gradlew :app:testNowakeDebugUnitTest
+     cd browser-extension
+     npm test
      ```
+   - **Pipecat server (`pipecat-server/`):**
+     ```bash
+     cd pipecat-server
+     uv run pytest tests
+     ```
+   - **Mobile app:** The Android client now lives in the private companion repository `berryhill/pax-mobile`. Keep `docs/test-vectors/qr-onboarding-v1.json` in lockstep when updating QR onboarding contracts.
 4. **Commit clearly and open a PR** targeting `main` (referencing `Closes #N` or `Refs #N` where applicable).
 5. **Clean up once merged:**
    ```bash

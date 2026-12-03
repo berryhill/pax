@@ -311,7 +311,7 @@ All pairing and authentication error responses use JSON with a stable machine-re
 The canonical golden test vectors live in [`docs/test-vectors/qr-onboarding-v1.json`](test-vectors/qr-onboarding-v1.json) and are executed in both test suites:
 
 - **Bridge (Python):** `bridge/tests/test_qr_onboarding_vectors.py` (`cd bridge && uv run pytest tests`)
-- **Android (Kotlin):** `android/app/app/src/test/java/uk/co/mrsheep/halive/QrOnboardingProtocolVectorsTest.kt` (`cd android/app && ./gradlew :app:testNowakeDebugUnitTest`)
+- **Android (Kotlin, in `berryhill/pax-mobile`):** `android/app/app/src/test/java/uk/co/mrsheep/halive/QrOnboardingProtocolVectorsTest.kt` (`cd android/app && ./gradlew :app:testNowakeDebugUnitTest`)
 
 The vectors cover:
 1. Deterministic Ed25519 keypair derivation from 32-byte seeds (bridge & device) and `bridge_id` / `device_id` derivation.
