@@ -4,34 +4,54 @@ const THEME_STORAGE_KEY = 'pax-site-theme';
 
 const ORB_STATES = {
   listening: {
-    label: 'Listening · Lane 1 Gemini Direct',
-    channel: 'voice · full-duplex VAD',
-    latency: 'barge-in ready',
-    line: '“Kick off the test suite on workstation-1 and inspect the open PR diff in Chrome.”',
+    label: 'Shared Context · Phone ↔ Desktop Chrome',
+    channel: 'phone voice ↔ desktop chrome tab',
+    latency: 'live context',
+    line: '“Hey Pax, look at the tab open on my computer browser — summarize the spec and compare it with what we discussed yesterday.”',
+    nodes: [
+      { dot: 'dot-live', text: 'Phone · Voice' },
+      { dot: 'dot-accent', text: 'Desktop · Active Tab' },
+      { dot: 'dot-thought', text: 'Memory · Yesterday' },
+    ],
   },
   speaking: {
-    label: 'Speaking · Turn-Aware Push-Back',
-    channel: 'notifications/fleet_update',
-    latency: 'streaming audio',
-    line: '“Workstation-1 finished all 148 bridge tests green, and PR #118 is ready to merge.”',
+    label: 'Agents → You · Proactive Spoken Update',
+    channel: 'workstation agent → phone voice',
+    latency: 'turn-aware',
+    line: '“Your workstation agent finished the tests and opened a pull request. Want me to pull up the diff in Chrome on your desktop?”',
+    nodes: [
+      { dot: 'dot-thought', text: 'Workstation · Coding Agent' },
+      { dot: 'dot-live', text: 'Phone · Speaking' },
+      { dot: 'dot-accent', text: 'Desktop · Chrome' },
+    ],
   },
   executing: {
-    label: 'Dispatching · Async Fleet Bridge',
-    channel: 'dispatch_task → agy + hermes',
-    latency: 'non-blocking',
-    line: '“Queued parallel tasks across workstation-1 and workstation-2 — voice stays unblocked.”',
+    label: 'You → Agents · Non-Blocking Delegation',
+    channel: 'phone voice → desktop & research agent',
+    latency: 'running in background',
+    line: '“Send that article from my desktop tab to my research agent, and tell me here when the breakdown is ready.”',
+    nodes: [
+      { dot: 'dot-live', text: 'Phone · Voice' },
+      { dot: 'dot-accent', text: 'Desktop · Tab Context' },
+      { dot: 'dot-executing', text: 'Workstation · Research Agent' },
+    ],
   },
   idle: {
-    label: 'Ready · Multi-Bridge Connected',
-    channel: 'ed25519 · 2 bridges synced',
+    label: 'Always Ready · Encrypted Personal Mesh',
+    channel: 'shared context · all devices linked',
     latency: 'standby',
-    line: '“Paired with workstation-1 and workstation-2 over mutual Ed25519. Tap or speak anytime.”',
+    line: '“Your phone, desktop Chrome, and two computers are bridged in one private context. Speak or type from anywhere.”',
+    nodes: [
+      { dot: 'dot-idle', text: 'Android · Connected' },
+      { dot: 'dot-accent', text: 'Chrome · Side Panel' },
+      { dot: 'dot-live', text: '2 Computers + Agents' },
+    ],
   },
 };
 
 const QUICKSTART_TABS = {
   bridge: {
-    hint: 'Run a per-workstation FastAPI MCP SSE bridge (Linux / macOS)',
+    hint: 'Run a lightweight Pax bridge on your Linux or macOS machine',
     code: `git clone https://github.com/berryhill/pax.git
 cd pax/bridge
 cp fleet_context.example.md fleet_context.md
@@ -41,7 +61,7 @@ cp fleet_context.example.md fleet_context.md
 curl http://127.0.0.1:8765/health`,
   },
   android: {
-    hint: 'Build & sideload the Android client (nowake flavor)',
+    hint: 'Build & sideload the Pax Android app (nowake flavor)',
     code: `cd pax/android/app
 ./gradlew assembleNowakeDebug
 adb install -r app/build/outputs/apk/nowake/debug/app-nowake-debug.apk
@@ -61,7 +81,7 @@ uv run pax-bridge devices list --active-only
 uv run pax-bridge devices revoke <device_id>`,
   },
   chrome: {
-    hint: 'Load the zero-build Chrome MV3 extension & connect to pax-fleet-bridge',
+    hint: 'Load the zero-build Chrome MV3 extension & bridge live tab context',
     code: `# 1. Open chrome://extensions and enable Developer mode
 # 2. Click "Load unpacked" -> select pax/browser-extension/extension/
 # 3. Open Pax Bridge Control, connect to ws://127.0.0.1:8765/ws/extension
@@ -72,7 +92,7 @@ node bridge/cli.js clients
 node bridge/cli.js call tabs.list`,
   },
   lane2: {
-    hint: 'Optional experimental Lane 2 Pipecat WebRTC media server',
+    hint: 'Optional experimental Lane 2 Pipecat WebRTC multi-model server',
     code: `cd pax/pipecat-server
 ./start.sh
 
@@ -137,6 +157,7 @@ function initOrbStage() {
   const channelEl = document.getElementById('telemetry-channel');
   const latencyEl = document.getElementById('telemetry-latency');
   const lineEl = document.getElementById('telemetry-line');
+  const nodesEl = document.getElementById('telemetry-nodes');
   const buttons = document.querySelectorAll('[data-set-orb]');
 
   const setState = (key) => {
@@ -147,6 +168,20 @@ function initOrbStage() {
     if (channelEl) channelEl.textContent = config.channel;
     if (latencyEl) latencyEl.textContent = config.latency;
     if (lineEl) lineEl.textContent = config.line;
+    if (nodesEl && Array.isArray(config.nodes)) {
+      nodesEl.replaceChildren(
+        ...config.nodes.map((node) => {
+          const pill = document.createElement('div');
+          pill.className = 'node-pill';
+          const dot = document.createElement('span');
+          dot.className = `status-dot ${node.dot}`;
+          const text = document.createElement('span');
+          text.textContent = node.text;
+          pill.append(dot, text);
+          return pill;
+        }),
+      );
+    }
     buttons.forEach((btn) => {
       btn.classList.toggle('is-active', btn.getAttribute('data-set-orb') === key);
     });
@@ -159,7 +194,7 @@ function initOrbStage() {
   });
 }
 
-// Dual-Lane filter tabs
+// Architecture filter tabs
 function initLaneTabs() {
   const grid = document.getElementById('lanes-grid');
   const tabs = document.querySelectorAll('[data-lane-tab]');

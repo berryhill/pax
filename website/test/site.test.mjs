@@ -58,7 +58,7 @@ test('production Vite build exists and references synced public assets', () => {
   assert.ok(fs.existsSync(indexHtmlPath), 'Run npm run build before npm test');
 
   const html = fs.readFileSync(indexHtmlPath, 'utf8');
-  assert.match(html, /Talk to your entire/);
+  assert.match(html, /Your personal AI across/);
   assert.match(html, /og-card\.png/);
   assert.match(html, /pax-wordmark-dark\.svg/);
   assert.match(html, /hero-orb\.jpg/);
