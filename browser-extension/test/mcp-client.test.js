@@ -416,7 +416,14 @@ test('McpSseClient binds default globalThis.fetch to globalThis (prevents Chrome
     const ok = await client.connect();
     assert.equal(ok, false);
     assert.equal(checkedReceiver, true);
+    assert.equal(client.authError, true);
+    assert.equal(client.getState().authError, true);
     assert.match(client.lastError, /MCP unauthorized/i);
+
+    // Updating token clears authError so next connect attempt proceeds cleanly
+    const changed = client.updateConfig({ token: 'fixed-token' });
+    assert.equal(changed, true);
+    assert.equal(client.authError, false);
   } finally {
     client.close();
     globalThis.fetch = originalFetch;

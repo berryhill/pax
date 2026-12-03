@@ -542,11 +542,11 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
         sessionId
       );
       initialState = evalRes.result?.value;
-      if (initialState?.mcpStatus?.startsWith('MCP SSE: connected')) break;
+      if (initialState?.mcpStatus?.startsWith('MCP Fleet: 1/1 connected')) break;
     }
 
     assert.equal(initialState.textModel, 'gemini-4-hydrogen');
-    assert.match(initialState.mcpStatus, /MCP SSE: connected \(e2e-bridge\) • 1 tools/);
+    assert.match(initialState.mcpStatus, /MCP Fleet: 1\/1 connected • 1 tools/);
     assert.equal(initialState.mcpPillLabel, 'MCP 1');
     assert.equal(runtimeExceptions.length, 0);
 

@@ -12,6 +12,8 @@ import {
 import {
   BRIDGE_TARGETABLE_TOOLS,
   MultiBridgeMcpManager,
+  buildMcpDisconnectedPromptNote,
+  getMcpBannerInfo,
 } from '../extension/sidepanel/lib/multi-bridge-mcp.js';
 
 function createMemoryStorage(initial = {}) {
@@ -33,12 +35,17 @@ function createMemoryStorage(initial = {}) {
 }
 
 class FakeMcpClient {
-  constructor(bridge, { online = true, tools = [], instructions = '', handlers = {}, onStatusChange, onFleetUpdate } = {}) {
+  constructor(
+    bridge,
+    { online = true, authError = false, tools = [], instructions = '', handlers = {}, onStatusChange, onFleetUpdate } = {}
+  ) {
     this.bridge = bridge;
     this.httpUrl = bridge.httpUrl;
     this.token = bridge.token || '';
     this.incognito = false;
     this.online = online;
+    this.authError = false;
+    this._failWithAuthError = authError;
     this.tools = tools;
     this.instructions = instructions;
     this.handlers = handlers;
@@ -48,6 +55,7 @@ class FakeMcpClient {
     this.lastError = null;
     this.serverInfo = { bridge_id: bridge.bridgeId, bridge_name: bridge.name };
     this.calls = [];
+    this.connectAttempts = 0;
     this.closed = false;
   }
 
@@ -59,6 +67,7 @@ class FakeMcpClient {
     return {
       status: this.status,
       lastError: this.lastError,
+      authError: this.authError,
       httpUrl: this.httpUrl,
       bridgeId: this.bridge.bridgeId,
       toolCount: this.tools.length,
@@ -71,17 +80,23 @@ class FakeMcpClient {
     if (httpUrl !== undefined) this.httpUrl = httpUrl;
     if (token !== undefined) this.token = token;
     if (incognito !== undefined) this.incognito = incognito;
+    this.authError = false;
     return true;
   }
 
   async connect() {
+    this.connectAttempts += 1;
     if (!this.online) {
       this.status = 'error';
-      this.lastError = 'Connection refused';
+      this.authError = Boolean(this._failWithAuthError);
+      this.lastError = this.authError
+        ? 'MCP unauthorized: add Bridge Bearer token or pair via Ed25519'
+        : 'Connection refused';
       this.onStatusChange?.(this.getState());
       return false;
     }
     this.status = 'connected';
+    this.authError = false;
     this.lastError = null;
     this.onStatusChange?.(this.getState());
     return true;
@@ -430,6 +445,136 @@ test('MultiBridgeMcpManager fans out discovery tools, qualifies handle collision
   assert.equal(fleetUpdates[0].bridgeId, 'brg_remote');
   assert.equal(fleetUpdates[0].bridgeName, 'StudioMac');
   assert.match(fleetUpdates[0].voiceText, /StudioMac/);
+
+  mgr.close();
+});
+
+test('BridgeRegistry preserves saved local token against empty background ticks, protects Ed25519 local primary, and promotes authenticated bridges over unconfigured stubs', async () => {
+  const storage = createMemoryStorage();
+  const registry = new BridgeRegistry({ storage });
+
+  // Start with unconfigured local-primary (empty bearer token from fresh install)
+  await registry.load({
+    legacyBridgeSettings: {
+      bridgeUrl: 'ws://127.0.0.1:8765/ws/extension',
+      httpUrl: '',
+      token: '',
+    },
+  });
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).token, '');
+  assert.equal(registry.getPrimaryMemoryBridge().id, LOCAL_PRIMARY_ID);
+
+  // User edits Local Bridge in Paired Bridges and saves a bearer token
+  await registry.updateBridge(LOCAL_PRIMARY_ID, { token: 'saved-via-paired-card' });
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).token, 'saved-via-paired-card');
+
+  // Background state tick with stale empty token must NOT clobber the saved token
+  const changedOnTick = await registry.syncLocalPrimaryFromBridgeSettings({
+    bridgeUrl: 'ws://127.0.0.1:8765/ws/extension',
+    httpUrl: '',
+    token: '',
+  });
+  assert.equal(changedOnTick, false);
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).token, 'saved-via-paired-card');
+
+  // Explicit Save in Local Browser Automation with empty token DOES clear when allowEmptyTokenClear=true
+  const changedOnExplicitClear = await registry.syncLocalPrimaryFromBridgeSettings(
+    {
+      bridgeUrl: 'ws://127.0.0.1:8765/ws/extension',
+      httpUrl: '',
+      token: '',
+    },
+    { allowEmptyTokenClear: true }
+  );
+  assert.equal(changedOnExplicitClear, true);
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).token, '');
+
+  // Pairing a remote Ed25519 bridge while local-primary has no token auto-promotes it to primary memory
+  const pairedRemote = await registry.upsertBridge({
+    bridgeId: 'brg_remote_ed',
+    name: 'Workstation',
+    httpUrl: 'https://workstation.tailnet.ts.net:8765',
+    authMode: 'ed25519',
+    bridgePubkey: 'pub123',
+    enabled: true,
+  });
+  assert.equal(registry.getPrimaryMemoryBridge().id, pairedRemote.id);
+
+  // Upgrading local-primary in-place to Ed25519 is protected from future background WS syncs
+  await registry.upsertBridge({
+    id: LOCAL_PRIMARY_ID,
+    bridgeId: 'brg_local_ed',
+    name: 'Local Ed25519',
+    httpUrl: 'http://100.64.0.1:8765',
+    authMode: 'ed25519',
+    bridgePubkey: 'localpub',
+    enabled: true,
+    isLocalPrimary: true,
+    isPrimaryMemory: true,
+  });
+  const edChanged = await registry.syncLocalPrimaryFromBridgeSettings(
+    {
+      bridgeUrl: 'ws://127.0.0.1:8765/ws/extension',
+      token: 'legacy-token',
+    },
+    { allowEmptyTokenClear: true }
+  );
+  assert.equal(edChanged, false);
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).authMode, 'ed25519');
+  assert.equal(registry.getBridgeById(LOCAL_PRIMARY_ID).httpUrl, 'http://100.64.0.1:8765');
+});
+
+test('MultiBridgeMcpManager retries transient errors on sync, gates auth errors, and generates actionable disconnected banners & prompt notes', async () => {
+  const bAuth = { id: 'b_auth', bridgeId: 'brg_auth', name: 'AuthBox', httpUrl: 'http://127.0.0.1:8765', enabled: true };
+  const bFlaky = { id: 'b_flaky', bridgeId: 'brg_flaky', name: 'FlakyBox', httpUrl: 'http://127.0.0.1:8766', enabled: true };
+
+  const clients = new Map();
+  const mgr = new MultiBridgeMcpManager({
+    clientFactory: (bridge, opts) => {
+      const c = new FakeMcpClient(bridge, {
+        online: false,
+        authError: bridge.id === 'b_auth',
+        tools: COMMON_TOOLS,
+        ...opts,
+      });
+      clients.set(bridge.id, c);
+      return c;
+    },
+  });
+
+  // Initial sync: both fail (one with authError, one transient)
+  const st1 = await mgr.syncBridges([bAuth, bFlaky]);
+  assert.equal(st1.status, 'error');
+  assert.equal(st1.hasAuthError, true);
+  assert.equal(clients.get('b_auth').connectAttempts, 1);
+  assert.equal(clients.get('b_flaky').connectAttempts, 1);
+
+  // Banner & prompt note surface clear unauthorized guidance
+  const authBanner = getMcpBannerInfo(st1);
+  assert.ok(authBanner);
+  assert.match(authBanner.text, /unauthorized/i);
+  assert.equal(authBanner.actionLabel, 'Open Bridge');
+  const authPromptNote = buildMcpDisconnectedPromptNote(st1);
+  assert.match(authPromptNote, /authentication failed/i);
+  assert.match(authPromptNote, /Bridge tab/i);
+
+  // Subsequent sync (e.g. ensureMcpReady): transient error retries automatically, authError does not spam
+  clients.get('b_flaky').online = true;
+  const st2 = await mgr.syncBridges([bAuth, bFlaky]);
+  assert.equal(clients.get('b_auth').connectAttempts, 1);
+  assert.equal(clients.get('b_flaky').connectAttempts, 2);
+  assert.equal(st2.status, 'partial');
+  assert.equal(mgr.isBridgeConnected('b_flaky'), true);
+  assert.equal(mgr.isBridgeConnected('b_auth'), false);
+  assert.equal(getMcpBannerInfo(st2), null);
+  assert.equal(buildMcpDisconnectedPromptNote(st2), '');
+
+  // Updating config on the auth-failed bridge resets authError and reconnects
+  clients.get('b_auth').online = true;
+  const st3 = await mgr.syncBridges([{ ...bAuth, token: 'new-token' }, bFlaky]);
+  assert.equal(clients.get('b_auth').connectAttempts, 2);
+  assert.equal(st3.status, 'connected');
+  assert.equal(st3.hasAuthError, false);
 
   mgr.close();
 });

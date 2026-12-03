@@ -4,11 +4,16 @@ import {
 } from './lib/mcp-client.js';
 import {
   BridgeRegistry,
+  LOCAL_PRIMARY_ID,
   isInsecureRemoteUrl,
   normalizeBridgeHttpUrl,
   probeBridgeHealth,
 } from './lib/bridge-registry.js';
-import { MultiBridgeMcpManager } from './lib/multi-bridge-mcp.js';
+import {
+  MultiBridgeMcpManager,
+  buildMcpDisconnectedPromptNote,
+  getMcpBannerInfo,
+} from './lib/multi-bridge-mcp.js';
 import {
   completeBridgePairing,
   createPaxRequestSigner,
@@ -157,8 +162,10 @@ const els = {
 
 let bridgeState = null;
 let bridgeFormDirty = false;
+let lastSyncedBgBridgeSettings = null;
 let deviceIdentity = null;
 let lastMcpAggregateState = null;
+let wasMcpConnected = false;
 let activeTabMeta = null;
 let includeActiveTab = false;
 let isGeneratingText = false;
@@ -420,23 +427,63 @@ function getAuthSignerForBridge(bridge) {
   return createPaxRequestSigner(deviceIdentity);
 }
 
+function syncChatStatusBanner() {
+  if (!chatSettings.geminiApiKey.trim()) {
+    showBanner('Add your Gemini API key in Bridge / Settings to start chatting or using voice.', {
+      level: 'warn',
+      actionLabel: 'Configure',
+      onAction: () => switchTab('settings'),
+    });
+    return;
+  }
+
+  const mcpBanner = getMcpBannerInfo(lastMcpAggregateState);
+  if (mcpBanner) {
+    showBanner(mcpBanner.text, {
+      level: mcpBanner.level,
+      actionLabel: mcpBanner.actionLabel,
+      onAction: () => switchTab('settings'),
+    });
+    return;
+  }
+
+  showBanner('');
+}
+
 async function flushTurnsToBridgeMemory(explicitTurns = null) {
   if (!chatSettings.memorySync) return;
   const turns = explicitTurns || store.getUnsyncedTurns();
   if (!turns || turns.length === 0) return;
 
   const primary = bridgeRegistry.getPrimaryMemoryBridge();
-  const httpUrl = primary?.httpUrl || getEffectiveBridgeHttpUrl();
+  let targetBridge = primary;
+  if (targetBridge && !mcpClient.isBridgeConnected(targetBridge.id)) {
+    const connectedFallback = bridgeRegistry
+      .getEnabledBridges()
+      .find((b) => mcpClient.isBridgeConnected(b.id));
+    if (connectedFallback) {
+      targetBridge = connectedFallback;
+    } else if (lastMcpAggregateState?.hasAuthError) {
+      // Avoid fruitless 401 spam while unauthorized; keep turns unsynced until auth succeeds
+      return;
+    }
+  }
+
+  const httpUrl = targetBridge?.httpUrl || getEffectiveBridgeHttpUrl();
   if (!httpUrl) return;
 
   const authSigner =
-    primary?.authMode === 'ed25519'
+    targetBridge?.authMode === 'ed25519'
       ? createPaxRequestSigner(await ensureDeviceIdentity())
       : null;
 
   const res = await syncContextTurns({
     httpUrl,
-    token: primary ? (primary.authMode === 'bearer' ? primary.token : '') : getEffectiveBridgeToken(),
+    token: targetBridge
+      ? targetBridge.authMode === 'bearer'
+        ? targetBridge.token
+        : ''
+      : getEffectiveBridgeToken(),
     authSigner,
     sessionId: store.sessionId,
     turns,
@@ -459,9 +506,16 @@ const bridgeRegistry = new BridgeRegistry({
 const mcpClient = new MultiBridgeMcpManager({
   authSignerProvider: (bridge) => getAuthSignerForBridge(bridge),
   onStateChange: (aggState) => {
+    const nowConnected = aggState.connectedCount > 0;
+    const becameConnected = !wasMcpConnected && nowConnected;
+    wasMcpConnected = nowConnected;
     lastMcpAggregateState = aggState;
     renderMcpStatus(aggState);
     renderPairedBridgesList();
+    syncChatStatusBanner();
+    if (becameConnected) {
+      flushTurnsToBridgeMemory().catch(() => {});
+    }
   },
   onBridgeMetadata: (id, meta) => {
     bridgeRegistry.updateDiscoveredMetadata(id, meta);
@@ -766,6 +820,12 @@ async function buildSystemPrompt({ voice = false } = {}) {
   if (mcpClient.instructions) {
     sections.push(mcpClient.instructions);
   }
+  if (!mcpClient.isConnected) {
+    const disconnectedNote = buildMcpDisconnectedPromptNote(mcpClient.getAggregateState());
+    if (disconnectedNote) {
+      sections.push(disconnectedNote);
+    }
+  }
   if (includeActiveTab) {
     try {
       const ctx = await sendBgAction('getActiveTabContext', {
@@ -946,7 +1006,7 @@ async function startVoiceSession() {
     return;
   }
 
-  showBanner('');
+  syncChatStatusBanner();
   isVoiceMuted = false;
 
   try {
@@ -1076,7 +1136,7 @@ async function handleSendMessage() {
     return;
   }
 
-  showBanner('');
+  syncChatStatusBanner();
   els.chatInput.value = '';
   autoResizeInput();
 
@@ -1329,14 +1389,10 @@ async function loadChatSettings() {
 
   if (!chatSettings.geminiApiKey) {
     els.textModelsHint.textContent = 'Showing Gemini 2.5+ presets (add API key to load live list)';
-    showBanner('Add your Gemini API key in Bridge / Settings to start chatting or using voice.', {
-      level: 'warn',
-      actionLabel: 'Configure',
-      onAction: () => switchTab('settings'),
-    });
   } else {
     refreshAvailableTextModels();
   }
+  syncChatStatusBanner();
 }
 
 async function saveChatSettings({ showIndicator = true } = {}) {
@@ -1372,12 +1428,10 @@ async function saveChatSettings({ showIndicator = true } = {}) {
     setTimeout(() => els.chatSettingsSaved.classList.add('hidden'), 1800);
   }
 
-  if (chatSettings.geminiApiKey) {
-    showBanner('');
-    if (chatSettings.geminiApiKey !== prevApiKey) {
-      refreshAvailableTextModels({ force: true });
-    }
+  if (chatSettings.geminiApiKey && chatSettings.geminiApiKey !== prevApiKey) {
+    refreshAvailableTextModels({ force: true });
   }
+  syncChatStatusBanner();
   syncMcpConfigAndConnect();
 }
 
@@ -1499,10 +1553,21 @@ function renderBridgeState(state) {
   }
 
   if (bridgeRegistry.loaded && state.settings) {
-    bridgeRegistry
-      .syncLocalPrimaryFromBridgeSettings(state.settings)
-      .then(() => syncMcpConfigAndConnect())
-      .catch(() => {});
+    const nextBgKey = JSON.stringify({
+      bridgeUrl: state.settings.bridgeUrl || '',
+      httpUrl: state.settings.httpUrl || '',
+      token: state.settings.token || '',
+    });
+    if (nextBgKey !== lastSyncedBgBridgeSettings) {
+      lastSyncedBgBridgeSettings = nextBgKey;
+      bridgeRegistry
+        .syncLocalPrimaryFromBridgeSettings(state.settings)
+        .then((changed) => {
+          if (changed) return syncMcpConfigAndConnect();
+          return undefined;
+        })
+        .catch(() => {});
+    }
   }
 }
 
@@ -1517,10 +1582,17 @@ async function saveBridgeFormSettings() {
       streamEvents: els.streamEvents.checked,
     },
   });
-  renderBridgeState(next);
   if (next?.settings) {
-    await bridgeRegistry.syncLocalPrimaryFromBridgeSettings(next.settings);
+    lastSyncedBgBridgeSettings = JSON.stringify({
+      bridgeUrl: next.settings.bridgeUrl || '',
+      httpUrl: next.settings.httpUrl || '',
+      token: next.settings.token || '',
+    });
+    await bridgeRegistry.syncLocalPrimaryFromBridgeSettings(next.settings, {
+      allowEmptyTokenClear: true,
+    });
   }
+  renderBridgeState(next);
   await syncMcpConfigAndConnect({ forceReconnect: true });
 }
 
@@ -1607,6 +1679,27 @@ async function handleCompletePairing() {
       identity,
     });
 
+    // If an unconfigured local-primary stub points to the exact same bridge_id,
+    // upgrade it in-place to Ed25519 so we don't leave a duplicate 401ing stub behind.
+    const localPrimary = bridgeRegistry.getBridges().find((b) => b.isLocalPrimary);
+    if (
+      localPrimary &&
+      localPrimary.authMode === 'bearer' &&
+      !localPrimary.token &&
+      localPrimary.bridgeId === LOCAL_PRIMARY_ID &&
+      localPrimary.httpUrl &&
+      localPrimary.httpUrl !== bridgeEntry.httpUrl
+    ) {
+      const localProbe = await probeBridgeHealth(localPrimary.httpUrl, { timeoutMs: 2500 }).catch(
+        () => null
+      );
+      if (localProbe?.ok && localProbe.bridgeId === confirmation.bridgeId) {
+        bridgeEntry.id = localPrimary.id;
+        bridgeEntry.isLocalPrimary = true;
+        bridgeEntry.isPrimaryMemory = true;
+      }
+    }
+
     await bridgeRegistry.upsertBridge(bridgeEntry);
 
     if (bootstrapGeminiApiKey && !chatSettings.geminiApiKey) {
@@ -1652,8 +1745,9 @@ async function handleTestAndSaveManualBridge() {
     const effectiveName = manualName || probe.bridgeName || existing?.name || new URL(httpUrl).hostname;
     const effectiveBridgeId = probe.bridgeId || existing?.bridgeId || undefined;
 
+    let savedBridge = null;
     if (existing) {
-      await bridgeRegistry.updateBridge(existing.id, {
+      savedBridge = await bridgeRegistry.updateBridge(existing.id, {
         name: effectiveName,
         httpUrl,
         ...(authMode === 'bearer' ? { token } : {}),
@@ -1661,7 +1755,7 @@ async function handleTestAndSaveManualBridge() {
         ...(probe.bridgeName ? { lastSeenBridgeName: probe.bridgeName } : {}),
       });
     } else {
-      await bridgeRegistry.upsertBridge({
+      savedBridge = await bridgeRegistry.upsertBridge({
         bridgeId: effectiveBridgeId,
         name: effectiveName,
         httpUrl,
@@ -1670,6 +1764,25 @@ async function handleTestAndSaveManualBridge() {
         enabled: true,
         lastSeenBridgeName: probe.bridgeName || '',
       });
+    }
+
+    // Keep Local Browser Automation WS settings in sync when editing the local primary bridge
+    // so background state ticks never overwrite the newly saved token/URL.
+    if (savedBridge?.isLocalPrimary && savedBridge.authMode === 'bearer') {
+      const derivedFromWs = deriveBridgeHttpUrl(bridgeState?.settings?.bridgeUrl || '', '');
+      const bgPatch = {
+        token: savedBridge.token || '',
+        ...(savedBridge.httpUrl !== derivedFromWs ? { httpUrl: savedBridge.httpUrl } : { httpUrl: '' }),
+      };
+      const nextBg = await sendBgAction('updateSettings', { settings: bgPatch }).catch(() => null);
+      if (nextBg?.settings) {
+        lastSyncedBgBridgeSettings = JSON.stringify({
+          bridgeUrl: nextBg.settings.bridgeUrl || '',
+          httpUrl: nextBg.settings.httpUrl || '',
+          token: nextBg.settings.token || '',
+        });
+        renderBridgeState(nextBg);
+      }
     }
 
     if (probe.ok) {
@@ -1700,6 +1813,8 @@ async function handleTestAndSaveManualBridge() {
 // ---------------------------------------------------------------------------
 els.tabChatBtn.addEventListener('click', () => switchTab('chat'));
 els.tabSettingsBtn.addEventListener('click', () => switchTab('settings'));
+els.mcpPill.addEventListener('click', () => switchTab('settings'));
+els.wsPill.addEventListener('click', () => switchTab('settings'));
 
 els.clearChatBtn.addEventListener('click', async () => {
   if (isGeneratingText && textAbortController) {
@@ -1878,9 +1993,18 @@ window.addEventListener('beforeunload', () => {
   connectBackgroundPort();
   const state = await sendBgAction('getState').catch(() => null);
   await bridgeRegistry.load({ legacyBridgeSettings: state?.settings || null });
+  if (state?.settings) {
+    lastSyncedBgBridgeSettings = JSON.stringify({
+      bridgeUrl: state.settings.bridgeUrl || '',
+      httpUrl: state.settings.httpUrl || '',
+      token: state.settings.token || '',
+    });
+    await bridgeRegistry.syncLocalPrimaryFromBridgeSettings(state.settings);
+  }
   if (state) renderBridgeState(state);
   renderPairedBridgesList();
   await syncMcpConfigAndConnect();
+  syncChatStatusBanner();
   const tabRes = await sendBgAction('getActiveTab').catch(() => null);
   if (tabRes?.tab) {
     activeTabMeta = tabRes.tab;

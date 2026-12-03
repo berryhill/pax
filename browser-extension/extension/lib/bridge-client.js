@@ -60,6 +60,7 @@ export class BridgeClient {
 
     this._ws = null;
     this._manualDisconnect = false;
+    this._authRejected = false;
     this._reconnectTimer = null;
     this._heartbeatTimer = null;
     this._missedPongs = 0;
@@ -189,7 +190,12 @@ export class BridgeClient {
   async handleAlarm(alarm) {
     if (alarm?.name !== WATCHDOG_ALARM) return;
     await this.init();
-    if (this.settings.autoConnect && !this._manualDisconnect && this.status === 'disconnected') {
+    if (
+      this.settings.autoConnect &&
+      !this._manualDisconnect &&
+      !this._authRejected &&
+      this.status === 'disconnected'
+    ) {
       this._log('info', 'Watchdog waking worker and reconnecting');
       this.connect();
     }
@@ -214,6 +220,9 @@ export class BridgeClient {
     this._emitState();
 
     const connectionChanged = prevUrl !== this.settings.bridgeUrl || prevToken !== this.settings.token;
+    if (connectionChanged) {
+      this._authRejected = false;
+    }
     if (connectionChanged && (this.status !== 'disconnected' || this.settings.autoConnect)) {
       this.reconnect();
     }
@@ -222,6 +231,7 @@ export class BridgeClient {
 
   connect() {
     this._manualDisconnect = false;
+    this._authRejected = false;
     this._clearReconnectTimer();
 
     if (this._ws && (this._ws.readyState === WebSocket.OPEN || this._ws.readyState === WebSocket.CONNECTING)) {
@@ -288,6 +298,7 @@ export class BridgeClient {
       this._log(evt.code === 1000 ? 'info' : 'warn', `Disconnected [code ${evt.code}]${reason}`);
 
       if (evt.code === 4001) {
+        this._authRejected = true;
         this.lastError = 'Unauthorized: check bridge token';
         this._emitState();
         return; // Do not spam reconnect on auth rejection
@@ -322,6 +333,7 @@ export class BridgeClient {
 
   reconnect() {
     this._manualDisconnect = false;
+    this._authRejected = false;
     this._clearReconnectTimer();
     this._stopHeartbeat();
     if (this._ws) {

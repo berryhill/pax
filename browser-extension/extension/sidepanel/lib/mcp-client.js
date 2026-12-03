@@ -512,6 +512,7 @@ export class McpSseClient {
 
     this.status = 'disconnected'; // 'disconnected' | 'connecting' | 'connected' | 'error'
     this.lastError = null;
+    this.authError = false;
     this.endpointPath = null;
     this.instructions = '';
     this.serverInfo = null;
@@ -535,6 +536,7 @@ export class McpSseClient {
     return {
       status: this.status,
       lastError: this.lastError,
+      authError: this.authError,
       httpUrl: this.httpUrl,
       bridgeId: this.serverInfo?.bridge_id || this.bridgeId || '',
       toolCount: this.tools.length,
@@ -587,6 +589,9 @@ export class McpSseClient {
     this.incognito = nextIncognito;
     if (bridgeId !== undefined) this.bridgeId = String(bridgeId || '');
     if (bridgeName !== undefined) this.bridgeName = String(bridgeName || '');
+    if (changed) {
+      this.authError = false;
+    }
     return changed;
   }
 
@@ -609,6 +614,7 @@ export class McpSseClient {
   async _connectInternal() {
     this._abortActiveStream();
     this.endpointPath = null;
+    this.authError = false;
     this._emitStatus('connecting', null);
 
     const ac = new AbortController();
@@ -637,12 +643,15 @@ export class McpSseClient {
     }
 
     if (!res.ok) {
-      const errMsg =
-        res.status === 401 || res.status === 403
-          ? 'MCP unauthorized: check Bridge Bearer token'
-          : `MCP SSE HTTP ${res.status}`;
+      const isAuthFailure = res.status === 401 || res.status === 403;
+      this.authError = isAuthFailure;
+      const errMsg = isAuthFailure
+        ? this.authSigner
+          ? 'MCP unauthorized: re-pair device via Ed25519 in Bridge tab'
+          : 'MCP unauthorized: add Bridge Bearer token or pair via Ed25519'
+        : `MCP SSE HTTP ${res.status}`;
       this._emitStatus('error', errMsg);
-      if (res.status !== 401 && res.status !== 403) {
+      if (!isAuthFailure) {
         this._scheduleReconnect();
       }
       return false;
@@ -943,6 +952,7 @@ export class McpSseClient {
 
   close() {
     this._closed = true;
+    this.authError = false;
     this._clearReconnectTimer();
     this._abortActiveStream();
     this.endpointPath = null;
