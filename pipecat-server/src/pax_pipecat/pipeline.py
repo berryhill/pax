@@ -33,6 +33,13 @@ from pax_pipecat.providers import (
     SessionProviderSpec,
     validate_session_request,
 )
+from pax_pipecat.state import (
+    DEFAULT_USER_ID,
+    BridgeMemorySyncClient,
+    Lane2SessionStateRepository,
+    SessionRecoveryBundle,
+    SessionStateObserver,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -100,6 +107,10 @@ def build_session_bundle(
     session_spec: SessionProviderSpec | None = None,
     execution_plane: MultiBridgeExecutionPlane | None = None,
     delegation_coordinator: SpecialistDelegationCoordinator | None = None,
+    state_repository: Lane2SessionStateRepository | None = None,
+    bridge_sync: BridgeMemorySyncClient | None = None,
+    recovery_bundle: SessionRecoveryBundle | None = None,
+    user_id: str = DEFAULT_USER_ID,
     llm_service: Any | None = None,
     enable_silero_vad: bool | None = None,
 ) -> SessionBundle:
@@ -135,6 +146,22 @@ def build_session_bundle(
     if delegation_coordinator is not None and validation.effective_tools_enabled:
         standard_tools.extend(delegation_coordinator.build_function_schemas())
 
+    if recovery_bundle is not None and recovery_bundle.turns:
+        recovery_brief = recovery_bundle.to_system_briefing()
+        if recovery_brief:
+            base_prompt = (
+                effective_spec.system_instruction
+                if effective_spec.system_instruction is not None
+                else config.system_instruction
+            )
+            effective_spec = effective_spec.model_copy(
+                update={
+                    "system_instruction": (
+                        f"<recovered_session>\n{recovery_brief}\n</recovered_session>\n\n{base_prompt}"
+                    )
+                }
+            )
+
     tools_schema = ToolsSchema(standard_tools=standard_tools) if standard_tools else None
 
     transport = SmallWebRTCTransport(
@@ -155,7 +182,12 @@ def build_session_bundle(
     use_vad = config.enable_silero_vad if enable_silero_vad is None else enable_silero_vad
     vad_analyzer = SileroVADAnalyzer() if use_vad else None
 
-    context = LLMContext(tools=tools_schema) if tools_schema is not None else LLMContext()
+    initial_messages = recovery_bundle.to_llm_messages() if recovery_bundle is not None else []
+    context = (
+        LLMContext(messages=initial_messages, tools=tools_schema)
+        if tools_schema is not None
+        else LLMContext(messages=initial_messages)
+    )
     context_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=vad_analyzer),
@@ -178,6 +210,16 @@ def build_session_bundle(
         metrics_path=config.metrics_path,
     )
     latency_obs, service_obs, turn_obs = metrics.create_observers()
+    observers_list: list[Any] = [latency_obs, service_obs, turn_obs]
+    if state_repository is not None:
+        observers_list.append(
+            SessionStateObserver(
+                session_id=session_id,
+                user_id=user_id,
+                repository=state_repository,
+                bridge_sync=bridge_sync,
+            )
+        )
 
     worker = PipelineWorker(
         pipeline,
@@ -197,7 +239,7 @@ def build_session_bundle(
             enable_metrics=True,
             enable_usage_metrics=True,
         ),
-        observers=[latency_obs, service_obs, turn_obs],
+        observers=observers_list,
     )
 
     controller = Lane2SessionController(
@@ -230,7 +272,7 @@ def build_session_bundle(
         pipeline=pipeline,
         worker=worker,
         metrics=metrics,
-        observers=(latency_obs, service_obs, turn_obs),
+        observers=tuple(observers_list),
         controller=controller,
         capabilities=capabilities,
         validation=validation,

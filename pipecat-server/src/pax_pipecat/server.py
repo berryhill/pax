@@ -61,8 +61,17 @@ from pax_pipecat.providers import (
     build_default_registry,
     validate_session_request,
 )
+from pax_pipecat.state import (
+    DEFAULT_USER_ID,
+    BridgeMemorySyncClient,
+    Lane2SessionStateRepository,
+    SecretRedactingLogFilter,
+    SessionAccessError,
+    SessionRecoveryBundle,
+)
 
 logger = logging.getLogger(__name__)
+logging.getLogger("pax_pipecat").addFilter(SecretRedactingLogFilter())
 
 
 class PatchCandidatePayload(BaseModel):
@@ -103,6 +112,14 @@ class DelegationCreatePayload(BaseModel):
     image_base64: str | None = None
     context_summary: str | None = Field(default=None, max_length=16000)
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class TurnCommitPayload(BaseModel):
+    role: str = Field(default="user")
+    text: str = Field(min_length=1, max_length=16000)
+    source: str = Field(default="api", max_length=64)
+    provenance: dict[str, Any] | None = None
+    incognito: bool | None = None
 
 
 class SessionRegistry:
@@ -165,6 +182,9 @@ def _extract_session_spec(payload: dict[str, Any]) -> SessionProviderSpec:
         camera_fps=source.get("camera_fps"),
         enable_tools=source.get("enable_tools"),
         reference_voice_path=source.get("reference_voice_path"),
+        resume_session_id=source.get("resume_session_id") or source.get("session_id"),
+        user_id=source.get("user_id"),
+        incognito=source.get("incognito"),
     )
 
 
@@ -174,6 +194,8 @@ def create_app(
     provider_registry: ProviderRegistry | None = None,
     execution_plane: MultiBridgeExecutionPlane | None = None,
     delegation_coordinator: SpecialistDelegationCoordinator | None = None,
+    state_repository: Lane2SessionStateRepository | None = None,
+    bridge_sync_client: BridgeMemorySyncClient | None = None,
     webrtc_handler: SmallWebRTCRequestHandler | None = None,
     session_factory: Callable[..., SessionBundle] = build_session_bundle,
 ) -> FastAPI:
@@ -284,6 +306,54 @@ def create_app(
     delegations.set_result_sink(_forward_specialist_result)
     delegations.set_frame_sink(_forward_specialist_frame)
 
+    state_repo = (
+        state_repository
+        if state_repository is not None
+        else Lane2SessionStateRepository(
+            cfg.state_db_path,
+            ttl_days=cfg.state_ttl_days,
+            default_incognito=cfg.default_incognito,
+            retain_visual_summaries=cfg.retain_visual_summaries,
+        )
+    )
+    bridge_sync = (
+        bridge_sync_client
+        if bridge_sync_client is not None
+        else BridgeMemorySyncClient(
+            cfg.bridges,
+            state_repo,
+            enabled=cfg.bridge_sync_enabled,
+        )
+    )
+
+    def _persist_delegation_record(record: DelegationTaskRecord) -> None:
+        try:
+            state_repo.upsert_delegation_record(record)
+        except Exception as exc:
+            logger.warning("Failed persisting delegation record '%s': %s", record.task_id, exc)
+
+    delegations.add_observer(_persist_delegation_record)
+
+    def _resolve_caller_user(request: Request, device_id: str | None, fallback: str | None = None) -> str:
+        if device_id:
+            return device_id
+        hdr = request.headers.get("x-pax-user-id", "").strip()
+        if hdr:
+            return hdr
+        if fallback and fallback.strip():
+            return fallback.strip()
+        return DEFAULT_USER_ID
+
+    def _request_incognito(request: Request, explicit: bool | None = None) -> bool | None:
+        if explicit is not None:
+            return bool(explicit)
+        hdr = request.headers.get("x-fleet-incognito", "").strip().lower()
+        if hdr in {"1", "true", "yes"}:
+            return True
+        if hdr in {"0", "false", "no"}:
+            return False
+        return None
+
     async def _forward_bridge_push(text: str, provenance: dict[str, Any]) -> None:
         for ctrl in registry.controllers():
             if not ctrl.active or not ctrl.capabilities.supports_context_injection:
@@ -340,6 +410,16 @@ def create_app(
             except Exception as exc:
                 logger.warning("Error closing SpecialistDelegationCoordinator: %s", exc)
             try:
+                await bridge_sync.sync_pending()
+                await bridge_sync.close()
+            except Exception as exc:
+                logger.warning("Error closing BridgeMemorySyncClient: %s", exc)
+            try:
+                if state_repository is None:
+                    state_repo.close()
+            except Exception as exc:
+                logger.warning("Error closing Lane2SessionStateRepository: %s", exc)
+            try:
                 await bridges.close()
             except Exception as exc:
                 logger.warning("Error closing MultiBridgeExecutionPlane: %s", exc)
@@ -380,6 +460,8 @@ def create_app(
             "providers": providers.list_providers(),
             "execution_plane": bridges.status_summary(),
             "delegation": delegations.status_summary(),
+            "session_state": state_repo.status_summary(),
+            "bridge_sync": bridge_sync.status_summary(),
             **cfg.safe_summary(),
         }
 
@@ -397,6 +479,109 @@ def create_app(
             "routing_policy": delegations.routing_policy.policy_name,
             "records": delegations.recent_telemetry(limit=limit),
         }
+
+    @app.get("/api/v1/state/sessions")
+    async def list_persisted_sessions(request: Request, limit: int = 50) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        return {
+            "user_id": user_id,
+            "sessions": state_repo.list_sessions(user_id=user_id, limit=limit),
+            "summary": state_repo.status_summary(),
+        }
+
+    @app.get("/api/v1/state/sessions/{session_id}")
+    async def get_persisted_session(session_id: str, request: Request) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        data = state_repo.get_session(session_id, user_id=user_id)
+        if data is None:
+            raise HTTPException(status_code=404, detail=f"Persisted session '{session_id}' not found")
+        return data
+
+    @app.post("/api/v1/state/sessions/{session_id}/turns")
+    async def commit_session_turn(
+        session_id: str,
+        payload: TurnCommitPayload,
+        request: Request,
+    ) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        incognito = _request_incognito(request, payload.incognito)
+        if incognito is True:
+            state_repo.create_or_resume_session(session_id, user_id=user_id, incognito=True)
+            return {"session_id": session_id, "persisted": False, "incognito": True}
+        try:
+            turn = state_repo.append_turn(
+                session_id,
+                role=payload.role,
+                text=payload.text,
+                user_id=user_id,
+                source=payload.source,
+                provenance=payload.provenance,
+            )
+        except SessionAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        if turn is None:
+            return {"session_id": session_id, "persisted": False, "incognito": state_repo.is_incognito(session_id)}
+        bridge_sync.schedule_sync_session(session_id)
+        return {"session_id": session_id, "persisted": True, "turn": turn}
+
+    @app.get("/api/v1/state/search")
+    async def search_persisted_turns(
+        request: Request,
+        q: str,
+        session_id: str | None = None,
+        limit: int = 25,
+    ) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        results = state_repo.search_turns(q, user_id=user_id, session_id=session_id, limit=limit)
+        return {"user_id": user_id, "query": q, "count": len(results), "results": results}
+
+    @app.post("/api/v1/state/sessions/{session_id}/recover")
+    async def recover_persisted_session(
+        session_id: str,
+        request: Request,
+        include_bridge: bool = True,
+    ) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        bridge_turns: list[dict[str, Any]] = []
+        if include_bridge and bridge_sync.configured:
+            bridge_turns = await bridge_sync.fetch_session_turns(session_id)
+        try:
+            bundle = state_repo.build_recovery_bundle(
+                session_id,
+                user_id=user_id,
+                bridge_turns=bridge_turns,
+            )
+        except SessionAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return bundle.public_summary()
+
+    @app.delete("/api/v1/state/sessions/{session_id}")
+    async def forget_persisted_session(session_id: str, request: Request) -> dict[str, Any]:
+        device_id = await _authenticate_request(request)
+        user_id = _resolve_caller_user(request, device_id)
+        try:
+            deleted = state_repo.forget_session(session_id, user_id=user_id)
+        except SessionAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
+        return {"session_id": session_id, "forgotten": deleted}
+
+    @app.post("/api/v1/state/purge")
+    async def purge_expired_state(request: Request) -> dict[str, Any]:
+        await _authenticate_request(request)
+        return state_repo.purge_expired()
+
+    @app.post("/api/v1/state/sync")
+    async def sync_state_to_bridge(
+        request: Request,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        await _authenticate_request(request)
+        return await bridge_sync.sync_pending(session_id=session_id)
 
     @app.post("/api/v1/sessions/{session_id}/delegations")
     async def create_session_delegation(
@@ -512,12 +697,20 @@ def create_app(
         if controller is None:
             raise HTTPException(status_code=404, detail=f"Session '{session_id}' not found")
         try:
-            return await controller.inject_context(
+            result = await controller.inject_context(
                 payload.text,
                 role=payload.role,
                 run_llm=payload.run_llm,
                 provenance=payload.provenance,
             )
+            state_repo.append_turn(
+                controller.session_id,
+                role=payload.role,
+                text=payload.text,
+                source="context_injection",
+                provenance=payload.provenance,
+            )
+            return result
         except UnsupportedCapabilityError as exc:
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
         except ProviderLifecycleError as exc:
@@ -542,13 +735,24 @@ def create_app(
         if len(raw_bytes) > 4 * 1024 * 1024:
             raise HTTPException(status_code=413, detail="Image payload exceeds 4 MiB limit")
         try:
-            return await controller.inject_image(
+            result = await controller.inject_image(
                 raw_bytes,
                 caption=payload.caption,
                 run_llm=payload.run_llm,
                 mode=payload.mode,
                 user_id=device_id or "",
             )
+            if payload.caption and payload.caption.strip():
+                state_repo.record_visual_summary(
+                    controller.session_id,
+                    summary=payload.caption,
+                    source=payload.source or ("glasses" if payload.mode == "still" else "camera"),
+                    capture_id=payload.capture_id,
+                    mode=payload.mode,
+                    width=result.get("width"),
+                    height=result.get("height"),
+                )
+            return result
         except UnsupportedCapabilityError as exc:
             raise HTTPException(status_code=400, detail={"code": exc.code, "message": str(exc), **exc.details}) from exc
         except ProviderLifecycleError as exc:
@@ -573,7 +777,7 @@ def create_app(
 
     @app.post("/api/offer")
     async def offer(payload: dict[str, Any], http_request: Request) -> dict[str, Any]:
-        await _authenticate_request(http_request)
+        device_id = await _authenticate_request(http_request)
         try:
             spec = _extract_session_spec(payload)
             selected_provider: PrimaryS2SProvider = providers.resolve(spec.provider_id)
@@ -609,23 +813,63 @@ def create_app(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid WebRTC offer payload: {exc}") from exc
 
-        session_id = uuid.uuid4().hex[:12]
+        caller_user_id = _resolve_caller_user(http_request, device_id, spec.user_id)
+        effective_incognito = _request_incognito(http_request, spec.incognito)
+        session_id = (spec.resume_session_id or "").strip() or uuid.uuid4().hex[:12]
+
+        recovery_bundle: SessionRecoveryBundle | None = None
+        if spec.resume_session_id and not (effective_incognito is True):
+            bridge_turns = (
+                await bridge_sync.fetch_session_turns(session_id)
+                if bridge_sync.configured
+                else []
+            )
+            try:
+                recovery_bundle = state_repo.build_recovery_bundle(
+                    session_id,
+                    user_id=caller_user_id,
+                    bridge_turns=bridge_turns,
+                )
+            except SessionAccessError as exc:
+                raise HTTPException(status_code=403, detail=str(exc)) from exc
+
+        try:
+            state_repo.create_or_resume_session(
+                session_id,
+                user_id=caller_user_id,
+                provider_id=selected_provider.provider_id,
+                model=target_model,
+                voice=(spec.voice or selected_provider.default_voice()).strip(),
+                incognito=effective_incognito,
+            )
+        except SessionAccessError as exc:
+            raise HTTPException(status_code=403, detail=str(exc)) from exc
 
         async def _on_webrtc_connection(webrtc_connection: SmallWebRTCConnection) -> None:
+            factory_kwargs: dict[str, Any] = {
+                "provider": selected_provider,
+                "session_spec": spec,
+                "execution_plane": bridges,
+                "delegation_coordinator": delegations,
+            }
+            if session_factory is build_session_bundle:
+                factory_kwargs["state_repository"] = state_repo
+                factory_kwargs["bridge_sync"] = bridge_sync
+                factory_kwargs["recovery_bundle"] = recovery_bundle
+                factory_kwargs["user_id"] = caller_user_id
             bundle = session_factory(
                 webrtc_connection,
                 cfg,
                 session_id,
-                provider=selected_provider,
-                session_spec=spec,
-                execution_plane=bridges,
-                delegation_coordinator=delegations,
+                **factory_kwargs,
             )
             registry.register(bundle.controller, pc_id=getattr(webrtc_connection, "pc_id", None))
 
             @webrtc_connection.event_handler("closed")
             async def _on_closed(_conn: SmallWebRTCConnection) -> None:
                 bundle.metrics.mark_ended()
+                state_repo.mark_session_ended(session_id)
+                bridge_sync.schedule_sync_session(session_id)
 
             if runner is None:
                 raise RuntimeError("WorkerRunner is not started")
@@ -646,6 +890,9 @@ def create_app(
             "session_id": session_id,
             "provider_id": selected_provider.provider_id,
             "model": target_model,
+            "recovered_turns": len(recovery_bundle.turns) if recovery_bundle is not None else 0,
+            "recovery_source": recovery_bundle.source if recovery_bundle is not None else "new",
+            "incognito": state_repo.is_incognito(session_id),
         }
 
     @app.patch("/api/offer")
@@ -682,6 +929,8 @@ def create_app(
     app.state.providers = providers
     app.state.execution_plane = bridges
     app.state.delegations = delegations
+    app.state.state_repo = state_repo
+    app.state.bridge_sync = bridge_sync
     app.state.registry = registry
     app.state.runner = runner
     app.state.webrtc_handler = handler

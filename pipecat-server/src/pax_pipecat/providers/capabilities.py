@@ -65,6 +65,9 @@ class SessionProviderSpec(BaseModel):
     camera_fps: int | None = Field(default=None, ge=1, le=30)
     enable_tools: bool | None = None
     reference_voice_path: str | None = None
+    resume_session_id: str | None = None
+    user_id: str | None = None
+    incognito: bool | None = None
     extra: dict[str, Any] = Field(default_factory=dict)
 
 
