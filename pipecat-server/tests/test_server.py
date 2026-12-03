@@ -132,8 +132,9 @@ def test_providers_discovery_and_capability_gating_on_offer() -> None:
         assert prov_res.status_code == 200
         body = prov_res.json()
         assert body["default_provider"] == "gemini_live"
-        assert len(body["providers"]) == 1
-        assert body["providers"][0]["capabilities"]["supports_video_stream"] is True
+        by_id = {p["provider_id"]: p for p in body["providers"]}
+        assert set(by_id.keys()) == {"realtime_venus", "minicpm_o", "gemini_live"}
+        assert by_id["gemini_live"]["capabilities"]["supports_video_stream"] is True
 
         # Unknown provider -> 400
         bad_prov = client.post(

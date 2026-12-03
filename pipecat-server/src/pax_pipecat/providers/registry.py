@@ -9,6 +9,7 @@ from pax_pipecat.config import ServerConfig
 from pax_pipecat.providers.base import PrimaryS2SProvider
 from pax_pipecat.providers.capabilities import ProviderNotFoundError
 from pax_pipecat.providers.gemini_live import GeminiLiveProvider
+from pax_pipecat.providers.vllm_omni import MiniCpmOProvider, RealtimeVenusProvider
 
 
 class ProviderRegistry:
@@ -42,7 +43,9 @@ class ProviderRegistry:
 
 
 def build_default_registry(config: ServerConfig) -> ProviderRegistry:
-    """Build the default Lane 2 provider registry from ServerConfig."""
+    """Build the default Lane 2 provider registry from ServerConfig (Venus-first order)."""
     registry = ProviderRegistry(default_provider_id=config.default_provider)
+    registry.register(RealtimeVenusProvider(config))
+    registry.register(MiniCpmOProvider(config))
     registry.register(GeminiLiveProvider(config))
     return registry

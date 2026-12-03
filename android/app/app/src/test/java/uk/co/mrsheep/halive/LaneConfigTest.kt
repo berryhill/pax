@@ -168,4 +168,30 @@ class LaneConfigTest {
         assertEquals("custom-u", merged[1].username)
         assertEquals("custom-p", merged[1].credential)
     }
+
+    @Test
+    fun providerCatalogOrdersVenusFirstAndMergesLiveDiscoveryStatus() {
+        val defaults = uk.co.mrsheep.halive.core.Lane2ProviderCatalog.buildSelectorOptions()
+        assertEquals(
+            listOf("", "realtime_venus", "minicpm_o", "gemini_live"),
+            defaults.map { it.providerId }
+        )
+
+        val merged = uk.co.mrsheep.halive.core.Lane2ProviderCatalog.buildSelectorOptions(
+            discovered = listOf(
+                Triple("realtime_venus", "Realtime-Venus Omni (1st Native S2S)", true to "inclusionAI/Realtime-Venus-Omni"),
+                Triple("minicpm_o", "MiniCPM-o 4.5 (2nd Native S2S)", false to "openbmb/MiniCPM-o-4_5"),
+                Triple("gemini_live", "Google Gemini Live", true to "models/gemini-3.1-flash-live-preview")
+            ),
+            savedProviderId = "custom_s2s"
+        )
+        assertEquals(
+            listOf("", "realtime_venus", "minicpm_o", "gemini_live", "custom_s2s"),
+            merged.map { it.providerId }
+        )
+        assertTrue(merged[1].displayLabel.contains("Ready"))
+        assertTrue(merged[2].displayLabel.contains("Not configured"))
+        assertEquals(true, merged[1].configured)
+        assertEquals(false, merged[2].configured)
+    }
 }
