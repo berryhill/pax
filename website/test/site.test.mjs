@@ -65,6 +65,11 @@ test('production Vite build exists and references synced public assets', () => {
   assert.match(html, /pax-wordmark-dark\.svg/);
   assert.match(html, /hero-orb\.jpg/);
 
+  // Keep internal architecture plumbing off the public product landing page
+  for (const forbidden of [/Lane 1/i, /Lane 2/i, /Pipecat/i, /BidiGenerateContent/i, /pax-fleet-bridge/i, /Ed25519/i, /MCP SSE/i]) {
+    assert.doesNotMatch(html, forbidden, `Public landing page should not expose internal plumbing: ${forbidden}`);
+  }
+
   const requiredDistAssets = [
     'favicon.svg',
     'og-card.png',

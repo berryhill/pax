@@ -37,7 +37,7 @@ The **Pax Resonant Aperture** combines three minimal geometric elements:
   - `pax-app-icon.svg`
 - `icons/` — `favicon.svg` plus rasterized PNG exports (`16`, `32`, `48`, `128`, `192`, `512`, `apple-touch-icon.png`).
 - `social/` — `og-card.svg` and `og-card.png` (`1200x630` Open Graph / GitHub social preview).
-- `diagrams/` — `pax-current-setup.svg` and `pax-current-setup.png` (current end-to-end Pax topology across Android, Chrome, Dual-Lane Voice, `pax-fleet-bridge`, and agents).
+- `diagrams/` — `pax-current-setup.svg` and `pax-current-setup.png` (product-focused visual overview of how Pax connects your phone, browser, future devices, and AI agents).
 - `artwork/` — Atmospheric hero and backdrop visuals.
 - `scripts/export-assets.mjs` — Reproducible script to re-render PNG icons and `og-card.png` from SVG masters and sync website public assets.
 

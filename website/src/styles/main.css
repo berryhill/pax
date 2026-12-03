@@ -1046,8 +1046,8 @@ pre code {
 }
 
 .diagram-frame[data-flow="tab"] .diag-el:not([data-flows~="tab"]),
-.diagram-frame[data-flow="agents"] .diag-el:not([data-flows~="agents"]),
-.diagram-frame[data-flow="voice"] .diag-el:not([data-flows~="voice"]) {
+.diagram-frame[data-flow="outbound"] .diag-el:not([data-flows~="outbound"]),
+.diagram-frame[data-flow="inbound"] .diag-el:not([data-flows~="inbound"]) {
   opacity: 0.16;
 }
 
@@ -1096,6 +1096,32 @@ pre code {
 .diagram-downloads .btn-secondary:hover {
   border-color: #2dd4bf;
   color: #5eead4;
+}
+
+.cta-banner {
+  margin-top: 28px;
+  padding: 28px 32px;
+  border-radius: var(--pax-radius-lg);
+  border: 1px solid color-mix(in srgb, var(--pax-accent) 36%, var(--pax-border));
+  background: linear-gradient(135deg, color-mix(in srgb, var(--pax-accent) 8%, var(--pax-surface)) 0%, var(--pax-surface) 60%, color-mix(in srgb, var(--pax-thought) 8%, var(--pax-surface)) 100%);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 24px;
+  flex-wrap: wrap;
+}
+
+.cta-banner h3 {
+  margin: 0 0 6px;
+  font-family: var(--pax-font-display);
+  font-size: 1.24rem;
+  font-weight: 700;
+}
+
+.cta-banner p {
+  margin: 0;
+  color: var(--pax-text-secondary);
+  font-size: 0.94rem;
 }
 
 /* Surfaces & Open Expansion */
