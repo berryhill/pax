@@ -1,10 +1,11 @@
 export const GEMINI_LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
-export const DEFAULT_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
+export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 export const DEFAULT_LIVE_VOICE = 'Kore';
 
 export const LIVE_MODEL_PRESETS = Object.freeze([
+  'gemini-4-live',
   'gemini-3.1-flash-live-preview',
   'gemini-2.5-flash-native-audio-preview-12-2025',
 ]);

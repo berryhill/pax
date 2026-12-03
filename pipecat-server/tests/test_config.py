@@ -25,7 +25,7 @@ def test_defaults_and_secret_redaction(monkeypatch: pytest.MonkeyPatch, tmp_path
 
     cfg = ServerConfig.from_env(env_file=empty_env)
     assert cfg.port == 8766
-    assert cfg.gemini_model == "models/gemini-3.1-flash-live-preview"
+    assert cfg.gemini_model == "models/gemini-4-live"
     assert cfg.gemini_voice == "Kore"
     assert cfg.camera_fps == 1
     assert cfg.sctp_max_chunk_size == 1100

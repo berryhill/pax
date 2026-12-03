@@ -467,7 +467,10 @@ class GeminiLiveSession(
     }
 
     private fun buildSetupMessage(resumptionHandle: String?): ClientMessage {
-        val thinkingConfig = if (savedModel.contains("3.1") && savedThinkingLevel != null) {
+        val thinkingConfig = if (
+            uk.co.mrsheep.halive.core.SystemPromptConfig.supportsThinkingLevel(savedModel) &&
+            savedThinkingLevel != null
+        ) {
             ThinkingConfig(thinkingLevel = savedThinkingLevel!!)
         } else null
         val liveSettings = LiveSessionConfig.getSettings(context)

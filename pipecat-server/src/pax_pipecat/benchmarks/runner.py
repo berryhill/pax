@@ -249,7 +249,7 @@ def export_routing_telemetry_jsonl(
 async def run_local_control_plane_benchmark(
     *,
     provider_id: str = "gemini_live",
-    model: str = "models/gemini-3.1-flash-live-preview",
+    model: str = "models/gemini-4-live",
     turns: int = 10,
     hardware_profile: str = "local-cpu-baseline",
     quantization: str = "n/a",

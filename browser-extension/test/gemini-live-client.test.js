@@ -1,6 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_LIVE_MODEL,
+  LIVE_MODEL_PRESETS,
   GeminiLiveClient,
   base64ToInt16,
   buildLiveSetupPayload,
@@ -45,9 +47,18 @@ class MockWebSocket extends EventTarget {
 }
 MockWebSocket.instances = [];
 
+test('DEFAULT_LIVE_MODEL defaults to gemini-4-live and pins it first in presets', () => {
+  assert.equal(DEFAULT_LIVE_MODEL, 'gemini-4-live');
+  assert.equal(LIVE_MODEL_PRESETS[0], 'gemini-4-live');
+  assert.ok(LIVE_MODEL_PRESETS.includes('gemini-3.1-flash-live-preview'));
+
+  const defaultPayload = buildLiveSetupPayload();
+  assert.equal(defaultPayload.setup.model, 'models/gemini-4-live');
+});
+
 test('buildLiveSetupPayload matches Android Gemini Live wire schema', () => {
   const payload = buildLiveSetupPayload({
-    model: 'gemini-3.1-flash-live-preview',
+    model: 'gemini-4-live',
     voiceName: 'Aoede',
     systemInstruction: 'Speak concisely.',
     tools: [{ functionDeclarations: [{ name: 'browser_status', description: 'Check' }] }],
@@ -55,7 +66,7 @@ test('buildLiveSetupPayload matches Android Gemini Live wire schema', () => {
 
   assert.deepEqual(payload, {
     setup: {
-      model: 'models/gemini-3.1-flash-live-preview',
+      model: 'models/gemini-4-live',
       generationConfig: {
         responseModalities: ['AUDIO'],
         speechConfig: {

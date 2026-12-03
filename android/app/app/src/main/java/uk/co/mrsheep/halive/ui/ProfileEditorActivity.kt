@@ -36,6 +36,7 @@ import uk.co.mrsheep.halive.R
 import uk.co.mrsheep.halive.HAGeminiApp
 import uk.co.mrsheep.halive.core.Profile
 import uk.co.mrsheep.halive.core.ProfileSource
+import uk.co.mrsheep.halive.core.SystemPromptConfig
 import uk.co.mrsheep.halive.core.ToolFilterMode
 import uk.co.mrsheep.halive.services.ProfileTestManager
 import uk.co.mrsheep.halive.ui.adapters.SelectableTool
@@ -220,7 +221,13 @@ class ProfileEditorActivity : AppCompatActivity(), AppLogger {
         voiceInput = findViewById(R.id.voiceInput)
 
         // Setup model dropdown
-        val modelOptions = arrayOf("gemini-3.1-flash-live-preview", "gemini-2.5-flash-native-audio-preview-12-2025", "gemini-2.5-flash-native-audio-preview-09-2025", "gemini-live-2.5-flash-preview")
+        val modelOptions = arrayOf(
+            "gemini-4-live",
+            "gemini-3.1-flash-live-preview",
+            "gemini-2.5-flash-native-audio-preview-12-2025",
+            "gemini-2.5-flash-native-audio-preview-09-2025",
+            "gemini-live-2.5-flash-preview"
+        )
         val modelAdapter = ArrayAdapter(this, android.R.layout.simple_dropdown_item_1line, modelOptions)
         modelInput.setAdapter(modelAdapter)
         modelInput.setText(modelOptions[0], false) // Set default
@@ -234,7 +241,7 @@ class ProfileEditorActivity : AppCompatActivity(), AppLogger {
         thinkingLevelInput.setText("Minimal", false)
 
         modelInput.setOnItemClickListener { _, _, position, _ ->
-            thinkingLevelLayout.visibility = if (modelOptions[position].contains("3.1")) View.VISIBLE else View.GONE
+            thinkingLevelLayout.visibility = if (SystemPromptConfig.supportsThinkingLevel(modelOptions[position])) View.VISIBLE else View.GONE
         }
 
         // Setup voice dropdown
@@ -287,7 +294,7 @@ class ProfileEditorActivity : AppCompatActivity(), AppLogger {
         interruptableSwitch = findViewById(R.id.interruptableSwitch)
 
         // Set initial thinking level visibility based on default model
-        thinkingLevelLayout.visibility = if (modelOptions[0].contains("3.1")) View.VISIBLE else View.GONE
+        thinkingLevelLayout.visibility = if (SystemPromptConfig.supportsThinkingLevel(modelOptions[0])) View.VISIBLE else View.GONE
 
         // Tool Filtering UI
         toolFilterModeGroup = findViewById(R.id.toolFilterModeGroup)
@@ -467,7 +474,7 @@ class ProfileEditorActivity : AppCompatActivity(), AppLogger {
                 autoStartChatCheckbox.isChecked = state.profile.autoStartChat
                 interruptableSwitch.isChecked = state.profile.interruptable
                 // Update thinking level visibility based on loaded model
-                thinkingLevelLayout.visibility = if (state.profile.model.contains("3.1")) View.VISIBLE else View.GONE
+                thinkingLevelLayout.visibility = if (SystemPromptConfig.supportsThinkingLevel(state.profile.model)) View.VISIBLE else View.GONE
 
                 // Store original lastModified for conflict detection
                 originalLastModified = state.profile.lastModified

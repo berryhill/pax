@@ -133,7 +133,7 @@ class ServerConfig(BaseModel):
     port: int = Field(default=8766, ge=1, le=65535)
     default_provider: str = "gemini_live"
     gemini_api_key: str = Field(default="", repr=False)
-    gemini_model: str = "models/gemini-3.1-flash-live-preview"
+    gemini_model: str = "models/gemini-4-live"
     gemini_voice: str = "Kore"
     gemini_language: str = "en-US"
     realtime_venus: VllmOmniEndpointConfig = Field(
@@ -375,7 +375,7 @@ class ServerConfig(BaseModel):
                 os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or ""
             ).strip(),
             gemini_model=os.environ.get(
-                "PAX_PIPECAT_GEMINI_MODEL", "models/gemini-3.1-flash-live-preview"
+                "PAX_PIPECAT_GEMINI_MODEL", "models/gemini-4-live"
             ).strip(),
             gemini_voice=os.environ.get("PAX_PIPECAT_GEMINI_VOICE", "Kore").strip(),
             gemini_language=os.environ.get("PAX_PIPECAT_GEMINI_LANGUAGE", "en-US").strip(),
