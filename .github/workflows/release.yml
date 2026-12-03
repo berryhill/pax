@@ -61,33 +61,16 @@ jobs:
         working-directory: browser-extension
         run: npm test
 
-      - name: Setup JDK 17 for Android
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
-      - name: Run Android unit tests
-        working-directory: android/app
-        run: ./gradlew :app:testNowakeDebugUnitTest
+      - name: Check Lane 1 bridge isolation
+        run: bash scripts/check-lane1-isolation.sh
 
   build-and-release:
-    name: Package extension zip, build APK, and publish GitHub Release
+    name: Package extension zip and publish GitHub Release
     needs: validate-and-test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
-
-      - name: Setup JDK 17 for Android
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
-
-      - name: Setup Gradle
-        uses: gradle/actions/setup-gradle@v4
 
       - name: Package browser extension zip
         env:
@@ -95,30 +78,6 @@ jobs:
         run: |
           mkdir -p dist
           (cd browser-extension/extension && zip -r "${GITHUB_WORKSPACE}/dist/pax-browser-extension-v${VERSION}.zip" .)
-
-      - name: Build Android nowake APK (release when signed, debug fallback)
-        working-directory: android/app
-        env:
-          VERSION: ${{ needs.validate-and-test.outputs.version }}
-          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
-          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
-        run: |
-          if [ -n "${KEYSTORE_BASE64:-}" ] && [ -n "${KEYSTORE_PASSWORD:-}" ] && [ -n "${KEY_ALIAS:-}" ] && [ -n "${KEY_PASSWORD:-}" ]; then
-            KEYSTORE_FILE="${RUNNER_TEMP}/release.keystore"
-            printf '%s' "${KEYSTORE_BASE64}" | base64 --decode > "${KEYSTORE_FILE}"
-            export KEYSTORE_PATH="${KEYSTORE_FILE}"
-            ./gradlew :app:assembleNowakeRelease
-            cp app/build/outputs/apk/nowake/release/app-nowake-release.apk \
-              "${GITHUB_WORKSPACE}/dist/pax-android-nowake-v${VERSION}.apk"
-            rm -f "${KEYSTORE_FILE}"
-          else
-            echo "Signing secrets not configured; building installable nowake debug APK fallback."
-            ./gradlew :app:assembleNowakeDebug
-            cp app/build/outputs/apk/nowake/debug/app-nowake-debug.apk \
-              "${GITHUB_WORKSPACE}/dist/pax-android-nowake-v${VERSION}.apk"
-          fi
 
       - name: Generate SHA256SUMS.txt
         working-directory: dist
@@ -142,13 +101,11 @@ jobs:
           if gh release view "${TAG}" >/dev/null 2>&1; then
             gh release upload "${TAG}" \
               "dist/pax-browser-extension-v${VERSION}.zip" \
-              "dist/pax-android-nowake-v${VERSION}.apk" \
               "dist/SHA256SUMS.txt" \
               --clobber
           else
             gh release create "${TAG}" \
               "dist/pax-browser-extension-v${VERSION}.zip" \
-              "dist/pax-android-nowake-v${VERSION}.apk" \
               "dist/SHA256SUMS.txt" \
               --title "Pax ${TAG}" \
               --generate-notes

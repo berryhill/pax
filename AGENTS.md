@@ -24,10 +24,12 @@ These rules apply to every AI coding agent (`agy`, Hermes, subagents) and contri
 - **Ship end-to-end always (never stop at a local branch):** A code change is not complete until it is verified, committed, pushed, opened as a Pull Request against `main` with a concise summary and exact verification report (`Closes #N` or `Refs #N` when tied to an issue), merged once checks/mergeability are green, synced back to `main`, and the finished worktree is cleaned up.
 - **Verify before committing or reporting completion:**
   - Bridge changes: `cd bridge && uv run pytest tests`
-  - Android changes: `cd android/app && ./gradlew :app:testNowakeDebugUnitTest`
+  - Pipecat server changes: `cd pipecat-server && uv run pytest tests`
   - Browser extension changes: `cd browser-extension && npm test`
-  - Run both bridge and Android tests when touching shared MCP/REST contracts.
-- **Verify live runtime where applicable:** After merging bridge changes to `main`, restart the local bridge service if active and confirm it is healthy; after Android UI/manifest/build changes, confirm `:app:assembleNowakeDebug` succeeds.
+  - Website changes: `cd website && npm run build && npm test`
+  - Version parity & Lane 1 isolation: `./scripts/release.sh --check` and `./scripts/check-lane1-isolation.sh`
+  - The Android mobile client lives in the private companion repo `berryhill/pax-mobile` (typically checked out alongside this repo as `../pax-mobile`); keep `docs/test-vectors/qr-onboarding-v1.json` and shared MCP/REST contracts in sync across both repos.
+- **Verify live runtime where applicable:** After merging bridge changes to `main`, restart the local bridge service if active and confirm it is healthy.
 - **Two-strike stop rule:** If an implementation or deployment approach fails twice on the same blocker, stop stacking workarounds and report the exact root cause plus a concise pivot option.
 - **Commit inside your worktree before finishing.** Never leave half-finished uncommitted edits behind on `main` (and if blocked from merging, push the branch, open a PR documenting the exact blocker, and state clearly what remains).
 - **Never force-push or rewrite shared history (`main`).**
