@@ -22,6 +22,7 @@ from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 
 from pax_pipecat.config import ServerConfig
 from pax_pipecat.delegation.coordinator import SpecialistDelegationCoordinator
+from pax_pipecat.delegation.models import DelegationRequest
 from pax_pipecat.execution.plane import MultiBridgeExecutionPlane
 from pax_pipecat.observability import SessionMetricsCollector
 from pax_pipecat.providers import (
@@ -31,6 +32,7 @@ from pax_pipecat.providers import (
     PrimaryS2SProvider,
     ProviderCapabilities,
     SessionProviderSpec,
+    VllmOmniDuplexLLMService,
     validate_session_request,
 )
 from pax_pipecat.state import (
@@ -178,6 +180,31 @@ def build_session_bundle(
         execution_plane.register_on_llm(llm)
     if delegation_coordinator is not None and validation.effective_tools_enabled:
         delegation_coordinator.register_on_llm(llm, session_id)
+        if isinstance(llm, VllmOmniDuplexLLMService):
+
+            async def _bridge_vllm_delegate(prompt: str, call_id: str | None) -> dict[str, Any]:
+                record = await delegation_coordinator.submit(
+                    DelegationRequest(
+                        session_id=session_id,
+                        prompt=prompt,
+                        task_category="general",
+                        metadata={
+                            "source_provider": active_provider.provider_id,
+                            "call_id": call_id,
+                        },
+                    )
+                )
+                return {
+                    "status": "accepted_async",
+                    "task_id": record.task_id,
+                    "specialist": record.executed_specialist,
+                    "message": (
+                        "Delegated asynchronously to Pax backend; continue conversing naturally "
+                        "and incorporate the result when it arrives."
+                    ),
+                }
+
+            llm.set_delegate_callback(_bridge_vllm_delegate)
 
     use_vad = config.enable_silero_vad if enable_silero_vad is None else enable_silero_vad
     vad_analyzer = SileroVADAnalyzer() if use_vad else None

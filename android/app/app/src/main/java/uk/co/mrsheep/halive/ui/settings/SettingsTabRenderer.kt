@@ -1710,18 +1710,46 @@ class SettingsTabRenderer(
         }
         col.addView(serverUrlInput)
 
-        val providerInput = EditText(context).apply {
-            hint = "Provider ID (optional — blank uses server default)"
-            inputType = InputType.TYPE_CLASS_TEXT
-            setSingleLine(true)
-            setText(currentSettings.providerId)
-            isEnabled = !locked
+        val providerSectionLabel = TextView(context).apply {
+            text = if (locked) {
+                "Primary S2S Model (locked during active session — end call to switch):"
+            } else {
+                "Primary S2S Model (pre-session manual selector · 1 active voice/session):"
+            }
+            textSize = 12f
+            setPadding(0, 6, 0, 2)
         }
-        col.addView(providerInput)
+        col.addView(providerSectionLabel)
+
+        var providerOptions = uk.co.mrsheep.halive.core.Lane2ProviderCatalog.buildSelectorOptions(
+            savedProviderId = currentSettings.providerId
+        )
+        var selectedProviderId = currentSettings.providerId.trim()
+        var updatingProviderUi = false
+        val providerSpinner = Spinner(context).apply {
+            adapter = ArrayAdapter(
+                context,
+                android.R.layout.simple_spinner_dropdown_item,
+                providerOptions.map { it.displayLabel }
+            )
+            isEnabled = !locked
+            val initialIdx = providerOptions.indexOfFirst {
+                it.providerId.equals(selectedProviderId, ignoreCase = true)
+            }.takeIf { it >= 0 } ?: 0
+            setSelection(initialIdx, false)
+        }
+        col.addView(providerSpinner)
 
         val modelVoiceRow = LinearLayout(context).apply { orientation = LinearLayout.HORIZONTAL }
         val modelInput = EditText(context).apply {
-            hint = "Model override (optional)"
+            val activeOpt = providerOptions.firstOrNull {
+                it.providerId.equals(selectedProviderId, ignoreCase = true)
+            }
+            hint = if (!activeOpt?.defaultModel.isNullOrBlank()) {
+                "Model override (default: ${activeOpt?.defaultModel})"
+            } else {
+                "Model override (optional)"
+            }
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             setText(currentSettings.modelName)
@@ -1729,7 +1757,7 @@ class SettingsTabRenderer(
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
         }
         val voiceInput = EditText(context).apply {
-            hint = "Voice (optional)"
+            hint = "Voice (optional — native voice default)"
             inputType = InputType.TYPE_CLASS_TEXT
             setSingleLine(true)
             setText(currentSettings.voiceName)
@@ -1739,6 +1767,45 @@ class SettingsTabRenderer(
         modelVoiceRow.addView(modelInput)
         modelVoiceRow.addView(voiceInput)
         col.addView(modelVoiceRow)
+
+        fun refreshProviderSpinner(discovered: List<uk.co.mrsheep.halive.services.pipecat.PipecatProviderInfo>) {
+            val merged = uk.co.mrsheep.halive.core.Lane2ProviderCatalog.buildSelectorOptions(
+                discovered = discovered.map { Triple(it.providerId, it.displayName, it.configured to it.defaultModel) },
+                savedProviderId = selectedProviderId
+            )
+            providerOptions = merged
+            updatingProviderUi = true
+            try {
+                providerSpinner.adapter = ArrayAdapter(
+                    context,
+                    android.R.layout.simple_spinner_dropdown_item,
+                    merged.map { it.displayLabel }
+                )
+                val idx = merged.indexOfFirst {
+                    it.providerId.equals(selectedProviderId, ignoreCase = true)
+                }.takeIf { it >= 0 } ?: 0
+                providerSpinner.setSelection(idx, false)
+            } finally {
+                updatingProviderUi = false
+            }
+        }
+
+        providerSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (updatingProviderUi || locked) return
+                val chosen = providerOptions.getOrNull(position) ?: return
+                selectedProviderId = chosen.providerId
+                modelInput.hint = if (chosen.defaultModel.isNotBlank()) {
+                    "Model override (default: ${chosen.defaultModel})"
+                } else {
+                    "Model override (optional)"
+                }
+                val updated = LaneConfig.getLane2Settings(context).copy(providerId = chosen.providerId)
+                LaneConfig.saveLane2Settings(context, updated)
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
 
         val fpsValues = listOf(1, 2, 5, 10)
         val fpsRow = LinearLayout(context).apply {
@@ -1801,9 +1868,11 @@ class SettingsTabRenderer(
 
         fun collectSettingsFromInputs(): Lane2Settings {
             val fps = fpsValues.getOrElse(fpsSpinner.selectedItemPosition) { Lane2Settings.DEFAULT_CAMERA_FPS }
+            val chosenProvider = providerOptions.getOrNull(providerSpinner.selectedItemPosition)?.providerId
+                ?: selectedProviderId
             return Lane2Settings(
                 serverUrl = serverUrlInput.text?.toString().orEmpty(),
-                providerId = providerInput.text?.toString().orEmpty(),
+                providerId = chosenProvider,
                 modelName = modelInput.text?.toString().orEmpty(),
                 voiceName = voiceInput.text?.toString().orEmpty(),
                 cameraFps = fps,
@@ -1882,15 +1951,15 @@ class SettingsTabRenderer(
                 val providersRes = client.fetchProviders(draft.normalizedServerUrl)
                 healthRes.onSuccess { health ->
                     val provList = providersRes.getOrDefault(emptyList())
+                    if (provList.isNotEmpty()) {
+                        refreshProviderSpinner(provList)
+                    }
                     val provSummary = if (provList.isEmpty()) {
                         "default=${health.defaultProvider}"
                     } else {
                         provList.joinToString(", ") { p ->
                             "${p.providerId}(${if (p.configured) "ready" else "unconfigured"})"
                         }
-                    }
-                    if (providerInput.text.isNullOrBlank() && health.defaultProvider.isNotBlank()) {
-                        providerInput.setText(health.defaultProvider)
                     }
                     discoveryStatus.text =
                         "OK · Pipecat ${health.pipecatVersion} · Server ${health.serverVersion}\n" +
@@ -1904,6 +1973,18 @@ class SettingsTabRenderer(
             }
         })
         col.addView(btnRow)
+
+        // Opportunistically refresh live provider availability when Lane 2 server is configured
+        if (currentSettings.isConfigured) {
+            scope.launch {
+                val client = PipecatSignalingClient(app.sharedHttpClient)
+                client.fetchProviders(currentSettings.normalizedServerUrl).onSuccess { provList ->
+                    if (provList.isNotEmpty()) {
+                        refreshProviderSpinner(provList)
+                    }
+                }
+            }
+        }
 
         card.addView(col)
         container.addView(card)

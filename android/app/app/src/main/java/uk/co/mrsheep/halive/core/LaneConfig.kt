@@ -64,6 +64,85 @@ data class Lane2Settings(
     }
 }
 
+/**
+ * Display item for the Lane 2 manual pre-session Primary S2S Model Selector.
+ *
+ * Enforces manual pre-session selection (1 active speaking model per session; changing requires
+ * starting a new session; zero automatic switching or phone-side orchestration).
+ */
+data class Lane2ProviderOption(
+    val providerId: String,
+    val displayLabel: String,
+    val defaultModel: String = "",
+    val configured: Boolean? = null
+)
+
+object Lane2ProviderCatalog {
+    const val PROVIDER_SERVER_DEFAULT = ""
+    const val PROVIDER_REALTIME_VENUS = "realtime_venus"
+    const val PROVIDER_MINICPM_O = "minicpm_o"
+    const val PROVIDER_GEMINI_LIVE = "gemini_live"
+
+    val BUILTIN_DEFAULTS: List<Lane2ProviderOption> = listOf(
+        Lane2ProviderOption(
+            providerId = PROVIDER_SERVER_DEFAULT,
+            displayLabel = "Server Default (configured on server)"
+        ),
+        Lane2ProviderOption(
+            providerId = PROVIDER_REALTIME_VENUS,
+            displayLabel = "Realtime-Venus Omni (1st Native S2S)",
+            defaultModel = "inclusionAI/Realtime-Venus-Omni"
+        ),
+        Lane2ProviderOption(
+            providerId = PROVIDER_MINICPM_O,
+            displayLabel = "MiniCPM-o 4.5 (2nd Native S2S)",
+            defaultModel = "openbmb/MiniCPM-o-4_5"
+        ),
+        Lane2ProviderOption(
+            providerId = PROVIDER_GEMINI_LIVE,
+            displayLabel = "Google Gemini Live (Cloud Reference)",
+            defaultModel = "models/gemini-3.1-flash-live-preview"
+        )
+    )
+
+    /**
+     * Merge live `GET /api/v1/providers` discovery metadata with built-in presets and any
+     * saved custom provider ID, preserving stable Venus-first ordering.
+     */
+    fun buildSelectorOptions(
+        discovered: List<Triple<String, String, Pair<Boolean, String>>> = emptyList(),
+        savedProviderId: String = ""
+    ): List<Lane2ProviderOption> {
+        val byId = LinkedHashMap<String, Lane2ProviderOption>()
+        BUILTIN_DEFAULTS.forEach { byId[it.providerId] = it }
+
+        for ((idRaw, displayNameRaw, statusAndModel) in discovered) {
+            val id = idRaw.trim()
+            if (id.isEmpty()) continue
+            val (configured, defaultModel) = statusAndModel
+            val baseName = displayNameRaw.trim().ifEmpty {
+                byId[id]?.displayLabel ?: id
+            }
+            val badge = if (configured) "Ready" else "Not configured"
+            byId[id] = Lane2ProviderOption(
+                providerId = id,
+                displayLabel = "$baseName · $badge",
+                defaultModel = defaultModel.trim().ifEmpty { byId[id]?.defaultModel.orEmpty() },
+                configured = configured
+            )
+        }
+
+        val cleanedSaved = savedProviderId.trim()
+        if (cleanedSaved.isNotEmpty() && !byId.containsKey(cleanedSaved)) {
+            byId[cleanedSaved] = Lane2ProviderOption(
+                providerId = cleanedSaved,
+                displayLabel = "Custom ($cleanedSaved)"
+            )
+        }
+        return byId.values.toList()
+    }
+}
+
 object LaneConfig {
     private const val PREFS_NAME = "pax_lane_config"
     private const val SECURE_PREFS_NAME = "pax_lane_secure_config"
