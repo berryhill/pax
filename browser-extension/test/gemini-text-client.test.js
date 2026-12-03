@@ -1,9 +1,34 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_TEXT_MODEL,
   formatActiveTabContextPrompt,
   runTurnBasedChat,
 } from '../extension/sidepanel/lib/gemini-text-client.js';
+
+test('DEFAULT_TEXT_MODEL defaults to gemini-4-hydrogen', async () => {
+  assert.equal(DEFAULT_TEXT_MODEL, 'gemini-4-hydrogen');
+
+  let calledUrl = '';
+  const result = await runTurnBasedChat({
+    apiKey: 'fake-key',
+    userMessage: 'Hello',
+    fetchImpl: async (url) => {
+      calledUrl = url;
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [{ content: { role: 'model', parts: [{ text: 'Hi from Hydrogen!' }] } }],
+          }),
+      };
+    },
+  });
+
+  assert.match(calledUrl, /\/models\/gemini-4-hydrogen:generateContent\?key=fake-key$/);
+  assert.equal(result.text, 'Hi from Hydrogen!');
+});
 
 test('runTurnBasedChat executes MCP tool-calling loop and returns final answer', async () => {
   const fetchCalls = [];
@@ -166,4 +191,34 @@ test('formatActiveTabContextPrompt formats tab metadata, text excerpt, and compa
   assert.match(prompt, /URL: https:\/\/example\.org\/docs/);
   assert.match(prompt, /Welcome to the documentation\./);
   assert.match(prompt, /#search \| input \| Search docs/);
+});
+
+test('globalThis.fetch receiver guard: McpSseClient and runTurnBasedChat bind fetch to globalThis', async () => {
+  const originalFetch = globalThis.fetch;
+  let observedReceivers = [];
+  globalThis.fetch = async function strictWindowFetch() {
+    if (this !== globalThis) {
+      throw new TypeError("Failed to execute 'fetch' on 'Window': Illegal invocation");
+    }
+    observedReceivers.push(this);
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [{ content: { role: 'model', parts: [{ text: 'Bound OK' }] } }],
+        }),
+    };
+  };
+
+  try {
+    const res = await runTurnBasedChat({
+      apiKey: 'fake-key',
+      userMessage: 'Check fetch binding',
+    });
+    assert.equal(res.text, 'Bound OK');
+    assert.equal(observedReceivers.length, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
 });

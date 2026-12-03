@@ -127,7 +127,17 @@
 
           <div class="field">
             <label for="textModel">Text Chat Model</label>
-            <input id="textModel" type="text" placeholder="gemini-2.5-flash" />
+            <input
+              id="textModel"
+              type="text"
+              list="textModelPresets"
+              value="gemini-4-hydrogen"
+              placeholder="gemini-4-hydrogen"
+            />
+            <datalist id="textModelPresets">
+              <option value="gemini-4-hydrogen"></option>
+              <option value="gemini-2.5-flash"></option>
+            </datalist>
           </div>
 
           <div class="field-row">

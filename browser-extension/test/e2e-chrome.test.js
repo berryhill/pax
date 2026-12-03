@@ -245,3 +245,357 @@ test('E2E: Real Chrome loads Pax MV3 extension, connects to Pax Bridge, and exec
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to gemini-4-hydrogen, and sends text chat with tool calls', async (t) => {
+  const chromeBin = await findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary found on system');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pax-sp-e2e-'));
+  const extDir = path.join(tmpDir, 'extension');
+  const profileDir = path.join(tmpDir, 'profile');
+  await fs.cp(EXTENSION_SRC, extDir, { recursive: true });
+  await fs.mkdir(profileDir, { recursive: true });
+
+  const token = 'sp-e2e-token';
+  let sseRes = null;
+  let receivedToolCallArgs = null;
+  let receivedTurnsPayload = null;
+
+  // Lightweight HTTP MCP SSE + /api/v1/context/turns server matching pax-fleet-bridge
+  const mcpServer = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401);
+      res.end('Unauthorized');
+      return;
+    }
+    const url = new URL(req.url, 'http://127.0.0.1');
+    if (req.method === 'GET' && url.pathname === '/mcp_server/sse') {
+      sseRes = res;
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+      });
+      res.write('event: endpoint\ndata: /mcp_server/messages?session_id=sp-sess-1\n\n');
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/mcp_server/messages') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        const msg = JSON.parse(body);
+        res.writeHead(202);
+        res.end();
+        if (!sseRes || msg.id === undefined) return;
+        let reply = null;
+        if (msg.method === 'initialize') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              protocolVersion: '2024-11-05',
+              serverInfo: { name: 'pax-fleet-bridge', bridge_name: 'e2e-bridge' },
+              instructions: 'Use browser_command when asked.',
+            },
+          };
+        } else if (msg.method === 'tools/list') {
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              tools: [
+                {
+                  name: 'browser_command',
+                  description: 'Run browser command',
+                  inputSchema: {
+                    type: 'object',
+                    properties: {
+                      method: { type: 'string' },
+                      params: { type: 'object', description: 'Method parameters' },
+                    },
+                    required: ['method'],
+                  },
+                },
+              ],
+            },
+          };
+        } else if (msg.method === 'tools/call') {
+          receivedToolCallArgs = msg.params.arguments;
+          reply = {
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: {
+              isError: false,
+              content: [{ type: 'text', text: JSON.stringify({ opened: true }) }],
+            },
+          };
+        }
+        if (reply) {
+          sseRes.write(`event: message\ndata: ${JSON.stringify(reply)}\n\n`);
+        }
+      });
+      return;
+    }
+    if (req.method === 'POST' && url.pathname === '/api/v1/context/turns') {
+      let body = '';
+      req.on('data', (c) => (body += c));
+      req.on('end', () => {
+        receivedTurnsPayload = JSON.parse(body);
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ stored: receivedTurnsPayload.turns.length }));
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => mcpServer.listen(0, '127.0.0.1', resolve));
+  const mcpPort = mcpServer.address().port;
+
+  await fs.writeFile(
+    path.join(extDir, 'config.json'),
+    JSON.stringify(
+      {
+        bridgeUrl: `ws://127.0.0.1:${mcpPort}/ws/extension`,
+        token,
+        autoConnect: false,
+        streamEvents: false,
+      },
+      null,
+      2
+    )
+  );
+
+  const chromeProc = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      '--enable-unsafe-extension-debugging',
+      `--user-data-dir=${profileDir}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+
+  let chromeStderr = '';
+  let cdp = null;
+
+  try {
+    const devtoolsWsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Chrome timeout:\n${chromeStderr}`)), 10000);
+      chromeProc.stderr.on('data', (chunk) => {
+        chromeStderr += chunk.toString('utf8');
+        const m = chromeStderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+    });
+
+    cdp = new WebSocket(devtoolsWsUrl);
+    await new Promise((resolve, reject) => {
+      cdp.addEventListener('open', resolve, { once: true });
+      cdp.addEventListener('error', () => reject(new Error('CDP WS error')), { once: true });
+    });
+
+    let seq = 0;
+    const callCdp = (method, params = {}, sessionId = undefined) =>
+      new Promise((resolve, reject) => {
+        const id = ++seq;
+        const onMsg = (e) => {
+          const msg = JSON.parse(String(e.data));
+          if (msg.id === id) {
+            cdp.removeEventListener('message', onMsg);
+            if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+            else resolve(msg.result);
+          }
+        };
+        cdp.addEventListener('message', onMsg);
+        cdp.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      });
+
+    const loadResp = await callCdp('Extensions.loadUnpacked', { path: extDir });
+    assert.ok(loadResp.id);
+
+    const { targetId } = await callCdp('Target.createTarget', {
+      url: `chrome-extension://${loadResp.id}/sidepanel/sidepanel.html`,
+    });
+    const { sessionId } = await callCdp('Target.attachToTarget', { targetId, flatten: true });
+    await callCdp('Runtime.enable', {}, sessionId);
+
+    // Intercept Gemini API calls via CDP Fetch domain so we test real browser fetch() end-to-end
+    const geminiRequests = [];
+    const runtimeExceptions = [];
+    await callCdp(
+      'Fetch.enable',
+      { patterns: [{ urlPattern: 'https://generativelanguage.googleapis.com/*' }] },
+      sessionId
+    );
+
+    cdp.addEventListener('message', (e) => {
+      const msg = JSON.parse(String(e.data));
+      if (msg.method === 'Runtime.exceptionThrown') {
+        runtimeExceptions.push(msg.params);
+      }
+      if (msg.method === 'Fetch.requestPaused' && msg.sessionId === sessionId) {
+        const { requestId, request } = msg.params;
+        const reqBody = request.postData ? JSON.parse(request.postData) : null;
+        geminiRequests.push({ url: request.url, body: reqBody });
+
+        const respPayload =
+          geminiRequests.length === 1
+            ? {
+                candidates: [
+                  {
+                    content: {
+                      role: 'model',
+                      parts: [
+                        {
+                          functionCall: {
+                            name: 'browser_command',
+                            args: {
+                              method: 'tabs.create',
+                              params: '{"url":"https://example.com"}',
+                            },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                ],
+              }
+            : {
+                candidates: [
+                  {
+                    content: {
+                      role: 'model',
+                      parts: [{ text: 'Opened example.com using Gemini 4 Hydrogen.' }],
+                    },
+                    finishReason: 'STOP',
+                  },
+                ],
+              };
+
+        callCdp(
+          'Fetch.fulfillRequest',
+          {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+            body: Buffer.from(JSON.stringify(respPayload)).toString('base64'),
+          },
+          sessionId
+        ).catch(() => {});
+      }
+    });
+
+    // Wait for Side Panel bootstrap + MCP SSE connection in real Chrome
+    let initialState = null;
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 150));
+      const evalRes = await callCdp(
+        'Runtime.evaluate',
+        {
+          expression: `({
+            textModel: document.getElementById('textModel')?.value,
+            mcpStatus: document.getElementById('mcpStatusText')?.textContent,
+          })`,
+          returnByValue: true,
+        },
+        sessionId
+      );
+      initialState = evalRes.result?.value;
+      if (initialState?.mcpStatus?.startsWith('MCP SSE: connected')) break;
+    }
+
+    assert.equal(initialState.textModel, 'gemini-4-hydrogen');
+    assert.match(initialState.mcpStatus, /MCP SSE: connected \(e2e-bridge\) • 1 tools/);
+    assert.equal(runtimeExceptions.length, 0);
+
+    // Paste API key WITHOUT clicking Save (verifies auto-save on input/send!), type message, press Enter
+    const sendEval = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          const keyEl = document.getElementById('geminiApiKey');
+          keyEl.value = 'e2e-fake-gemini-key';
+          keyEl.dispatchEvent(new Event('input', { bubbles: true }));
+
+          const chatEl = document.getElementById('chatInput');
+          chatEl.value = 'Open example.com please';
+          chatEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+
+          for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const text = document.getElementById('timeline')?.textContent || '';
+            if (text.includes('Opened example.com using Gemini 4 Hydrogen.')) {
+              return {
+                timelineText: text,
+                bannerHidden: document.getElementById('chatBanner')?.classList.contains('hidden'),
+                sendDisabled: document.getElementById('sendBtn')?.disabled,
+              };
+            }
+          }
+          return {
+            timelineText: document.getElementById('timeline')?.textContent || '',
+            banner: document.getElementById('chatBanner')?.textContent || '',
+            bannerHidden: document.getElementById('chatBanner')?.classList.contains('hidden'),
+            sendDisabled: document.getElementById('sendBtn')?.disabled,
+          };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      sessionId
+    );
+
+    const outcome = sendEval.result?.value;
+    assert.match(outcome.timelineText, /Open example\.com please/);
+    assert.match(outcome.timelineText, /browser_command/);
+    assert.match(outcome.timelineText, /Opened example\.com using Gemini 4 Hydrogen\./);
+    assert.equal(outcome.bannerHidden, true);
+    assert.equal(outcome.sendDisabled, false);
+    assert.equal(runtimeExceptions.length, 0);
+
+    // Confirm real Chrome sent requests to gemini-4-hydrogen with valid non-empty schemas
+    assert.equal(geminiRequests.length, 2);
+    assert.match(geminiRequests[0].url, /\/models\/gemini-4-hydrogen:generateContent\?key=e2e-fake-gemini-key$/);
+    const paramsProp =
+      geminiRequests[0].body.tools[0].functionDeclarations[0].parameters.properties.params;
+    assert.equal(paramsProp.type, 'string');
+
+    // Confirm MCP server received coerced object for browser_command.params + synced turns
+    assert.deepEqual(receivedToolCallArgs, {
+      method: 'tabs.create',
+      params: { url: 'https://example.com' },
+    });
+    assert.ok(receivedTurnsPayload?.turns?.length >= 2);
+  } finally {
+    cdp?.close();
+    chromeProc.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        chromeProc.kill('SIGKILL');
+        resolve();
+      }, 3000);
+      chromeProc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    if (sseRes) sseRes.end();
+    await new Promise((resolve) => mcpServer.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

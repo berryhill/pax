@@ -19,6 +19,8 @@ import {
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const CHAT_SETTINGS_STORAGE_KEY = 'paxSidePanelSettings';
+const CHAT_SETTINGS_VERSION = 2;
+const LEGACY_DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
 
 const TEXT_SYSTEM_PROMPT = [
   'You are Pax, a crisp, helpful personal AI assistant running inside the user\'s Chrome Side Panel.',
@@ -106,7 +108,11 @@ let pendingVoiceAfterMicGrant = false;
 let isVoiceMuted = false;
 let isVoiceSpeaking = false;
 
+let chatSettingsDirty = false;
+let chatSettingsAutoSaveTimer = null;
+
 let chatSettings = {
+  settingsVersion: CHAT_SETTINGS_VERSION,
   geminiApiKey: '',
   textModel: DEFAULT_TEXT_MODEL,
   liveModel: DEFAULT_LIVE_MODEL,
@@ -169,6 +175,9 @@ function showBanner(text, { level = 'warn', actionLabel = '', onAction = null } 
 
 function switchTab(name) {
   const isChat = name === 'chat';
+  if (isChat && chatSettingsDirty) {
+    saveChatSettings({ showIndicator: false });
+  }
   els.tabChatBtn.classList.toggle('active', isChat);
   els.tabSettingsBtn.classList.toggle('active', !isChat);
   els.chatTab.classList.toggle('active', isChat);
@@ -277,7 +286,7 @@ function renderTimeline() {
 
     if (msg.role === 'system') {
       const notice = document.createElement('div');
-      notice.className = 'system-notice';
+      notice.className = msg.isError ? 'system-error' : 'system-notice';
       notice.textContent = msg.text;
       els.timeline.appendChild(notice);
       continue;
@@ -309,6 +318,24 @@ function renderTimeline() {
 
     row.append(meta, bubble);
     els.timeline.appendChild(row);
+  }
+
+  if (isGeneratingText) {
+    const thinkingRow = document.createElement('div');
+    thinkingRow.className = 'msg-row msg-row-assistant';
+
+    const meta = document.createElement('div');
+    meta.className = 'msg-meta';
+    const label = document.createElement('span');
+    label.textContent = `Pax • ${chatSettings.textModel || DEFAULT_TEXT_MODEL}`;
+    meta.appendChild(label);
+
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble bubble-assistant bubble-thinking';
+    bubble.textContent = 'Thinking...';
+
+    thinkingRow.append(meta, bubble);
+    els.timeline.appendChild(thinkingRow);
   }
 
   if (nearBottom) {
@@ -579,6 +606,9 @@ function updateVoiceUi() {
 }
 
 async function startVoiceSession() {
+  if (chatSettingsDirty) {
+    await saveChatSettings({ showIndicator: false });
+  }
   if (!chatSettings.geminiApiKey.trim()) {
     showBanner('Add your Gemini API key to start Live voice.', {
       level: 'warn',
@@ -665,6 +695,10 @@ function updateComposerButtons() {
 }
 
 async function handleSendMessage() {
+  if (chatSettingsDirty) {
+    await saveChatSettings({ showIndicator: false });
+  }
+
   const text = els.chatInput.value.trim();
   if (!text) return;
 
@@ -681,6 +715,11 @@ async function handleSendMessage() {
     liveClient.sendText(text);
     await store.save();
     flushTurnsToBridgeMemory([userMsg]);
+    return;
+  }
+
+  if (liveClient.state === 'connecting') {
+    showBanner('Voice session is still connecting — wait a moment or click End.', { level: 'warn' });
     return;
   }
 
@@ -712,6 +751,7 @@ async function handleSendMessage() {
   isGeneratingText = true;
   textAbortController = new AbortController();
   updateComposerButtons();
+  renderTimeline();
 
   try {
     const systemInstruction = await buildSystemPrompt({ voice: false });
@@ -769,13 +809,21 @@ async function handleSendMessage() {
         text: 'Generation stopped.',
       });
     } else {
-      showBanner(`Chat error: ${err?.message || String(err)}`, { level: 'error' });
+      const errMsg = err?.message || String(err);
+      showBanner(`Chat error: ${errMsg}`, { level: 'error' });
+      store.addMessage({
+        role: 'system',
+        mode: 'system',
+        text: `Chat error: ${errMsg}`,
+        isError: true,
+      });
     }
     await store.save();
   } finally {
     isGeneratingText = false;
     textAbortController = null;
     updateComposerButtons();
+    renderTimeline();
   }
 }
 
@@ -788,15 +836,26 @@ function autoResizeInput() {
 // Settings & Bridge Controls (Full Popup Parity)
 // ---------------------------------------------------------------------------
 async function loadChatSettings() {
+  let needsMigrationSave = false;
   try {
     const stored = await chrome.storage.local.get(CHAT_SETTINGS_STORAGE_KEY);
     const saved = stored?.[CHAT_SETTINGS_STORAGE_KEY] || {};
+    const savedVersion = Number(saved.settingsVersion || 0);
+    let textModel =
+      typeof saved.textModel === 'string' && saved.textModel.trim()
+        ? saved.textModel.trim()
+        : DEFAULT_TEXT_MODEL;
+
+    // One-time upgrade from previous default (gemini-2.5-flash) to gemini-4-hydrogen
+    if (savedVersion < CHAT_SETTINGS_VERSION && textModel === LEGACY_DEFAULT_TEXT_MODEL) {
+      textModel = DEFAULT_TEXT_MODEL;
+      needsMigrationSave = true;
+    }
+
     chatSettings = {
+      settingsVersion: CHAT_SETTINGS_VERSION,
       geminiApiKey: typeof saved.geminiApiKey === 'string' ? saved.geminiApiKey : '',
-      textModel:
-        typeof saved.textModel === 'string' && saved.textModel.trim()
-          ? saved.textModel.trim()
-          : DEFAULT_TEXT_MODEL,
+      textModel,
       liveModel:
         typeof saved.liveModel === 'string' && saved.liveModel.trim()
           ? saved.liveModel.trim()
@@ -807,10 +866,15 @@ async function loadChatSettings() {
           : DEFAULT_LIVE_VOICE,
       memorySync: saved.memorySync !== false,
     };
+
+    if (needsMigrationSave) {
+      await chrome.storage.local.set({ [CHAT_SETTINGS_STORAGE_KEY]: chatSettings });
+    }
   } catch {
     // Use defaults
   }
 
+  chatSettingsDirty = false;
   els.geminiApiKey.value = chatSettings.geminiApiKey;
   els.textModel.value = chatSettings.textModel;
   els.voiceName.value = chatSettings.voiceName;
@@ -834,13 +898,20 @@ async function loadChatSettings() {
   }
 }
 
-async function saveChatSettings() {
+async function saveChatSettings({ showIndicator = true } = {}) {
+  if (chatSettingsAutoSaveTimer !== null) {
+    clearTimeout(chatSettingsAutoSaveTimer);
+    chatSettingsAutoSaveTimer = null;
+  }
+  chatSettingsDirty = false;
+
   const selectedLive =
     els.liveModelSelect.value === 'custom'
       ? els.liveModelCustom.value.trim() || DEFAULT_LIVE_MODEL
       : els.liveModelSelect.value;
 
   chatSettings = {
+    settingsVersion: CHAT_SETTINGS_VERSION,
     geminiApiKey: els.geminiApiKey.value.trim(),
     textModel: els.textModel.value.trim() || DEFAULT_TEXT_MODEL,
     liveModel: selectedLive,
@@ -849,13 +920,26 @@ async function saveChatSettings() {
   };
 
   await chrome.storage.local.set({ [CHAT_SETTINGS_STORAGE_KEY]: chatSettings });
-  els.chatSettingsSaved.classList.remove('hidden');
-  setTimeout(() => els.chatSettingsSaved.classList.add('hidden'), 1800);
+  if (showIndicator) {
+    els.chatSettingsSaved.classList.remove('hidden');
+    setTimeout(() => els.chatSettingsSaved.classList.add('hidden'), 1800);
+  }
 
   if (chatSettings.geminiApiKey) {
     showBanner('');
   }
   syncMcpConfigAndConnect();
+}
+
+function scheduleChatSettingsAutoSave() {
+  chatSettingsDirty = true;
+  if (chatSettingsAutoSaveTimer !== null) {
+    clearTimeout(chatSettingsAutoSaveTimer);
+  }
+  chatSettingsAutoSaveTimer = setTimeout(() => {
+    chatSettingsAutoSaveTimer = null;
+    saveChatSettings({ showIndicator: true });
+  }, 250);
 }
 
 function updateDerivedHttpPreview() {
@@ -997,7 +1081,7 @@ els.clearChatBtn.addEventListener('click', async () => {
 
 els.chatInput.addEventListener('input', autoResizeInput);
 els.chatInput.addEventListener('keydown', (evt) => {
-  if (evt.key === 'Enter' && !evt.shiftKey) {
+  if (evt.key === 'Enter' && !evt.shiftKey && !evt.isComposing) {
     evt.preventDefault();
     handleSendMessage();
   }
@@ -1032,10 +1116,18 @@ els.endVoiceBtn.addEventListener('click', () => {
 els.liveModelSelect.addEventListener('change', () => {
   const isCustom = els.liveModelSelect.value === 'custom';
   els.customLiveModelWrap.classList.toggle('hidden', !isCustom);
+  scheduleChatSettingsAutoSave();
 });
 
+for (const input of [els.geminiApiKey, els.textModel, els.liveModelCustom]) {
+  input.addEventListener('input', scheduleChatSettingsAutoSave);
+}
+for (const control of [els.voiceName, els.memorySync]) {
+  control.addEventListener('change', () => saveChatSettings({ showIndicator: true }));
+}
+
 els.saveChatSettingsBtn.addEventListener('click', () => {
-  saveChatSettings();
+  saveChatSettings({ showIndicator: true });
 });
 
 for (const input of [els.bridgeUrl, els.bridgeHttpUrl, els.token, els.autoConnect, els.streamEvents]) {
@@ -1079,32 +1171,57 @@ els.detachAllBtn.addEventListener('click', async () => {
   renderBridgeState(next);
 });
 
-// Connect persistent port to background service worker
-const bgPort = chrome.runtime.connect({ name: 'pax-sidepanel' });
-bgPort.onMessage.addListener((msg) => {
-  if (msg?.type === 'state') {
-    renderBridgeState(msg.state);
-  } else if (msg?.type === 'activeTab') {
-    activeTabMeta = msg.tab || null;
-    renderActiveTabChip();
-  } else if (msg?.type === 'micPermissionGranted' && pendingVoiceAfterMicGrant) {
-    pendingVoiceAfterMicGrant = false;
-    startVoiceSession();
+// Connect persistent port to background service worker with auto-reconnect
+let bgPort = null;
+let bgPortReconnectTimer = null;
+
+function connectBackgroundPort() {
+  if (bgPortReconnectTimer !== null) {
+    clearTimeout(bgPortReconnectTimer);
+    bgPortReconnectTimer = null;
   }
-});
+  try {
+    const port = chrome.runtime.connect({ name: 'pax-sidepanel' });
+    bgPort = port;
+    port.onMessage.addListener((msg) => {
+      if (msg?.type === 'state') {
+        renderBridgeState(msg.state);
+      } else if (msg?.type === 'activeTab') {
+        activeTabMeta = msg.tab || null;
+        renderActiveTabChip();
+      } else if (msg?.type === 'micPermissionGranted' && pendingVoiceAfterMicGrant) {
+        pendingVoiceAfterMicGrant = false;
+        startVoiceSession();
+      }
+    });
+    port.onDisconnect.addListener(() => {
+      if (bgPort === port) {
+        bgPort = null;
+      }
+      bgPortReconnectTimer = setTimeout(connectBackgroundPort, 1000);
+    });
+  } catch {
+    bgPortReconnectTimer = setTimeout(connectBackgroundPort, 1500);
+  }
+}
 
 window.addEventListener('beforeunload', () => {
+  if (bgPortReconnectTimer !== null) {
+    clearTimeout(bgPortReconnectTimer);
+    bgPortReconnectTimer = null;
+  }
   micCapture.stop();
   playbackQueue.close();
   liveClient.close();
   mcpClient.close();
 });
 
-// Bootstrap
+// Bootstrap: load persisted chat settings & timeline before opening background/MCP streams
 (async () => {
   await Promise.all([loadChatSettings(), store.load()]);
   renderTimeline();
   updateVoiceUi();
+  connectBackgroundPort();
   const state = await sendBgAction('getState').catch(() => null);
   if (state) renderBridgeState(state);
   const tabRes = await sendBgAction('getActiveTab').catch(() => null);
