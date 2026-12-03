@@ -566,11 +566,12 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
           for (let i = 0; i < 40; i++) {
             await new Promise((r) => setTimeout(r, 100));
             const text = document.getElementById('timeline')?.textContent || '';
-            if (text.includes('Opened example.com using Gemini 4 Hydrogen.')) {
+            const sendDisabled = document.getElementById('sendBtn')?.disabled;
+            if (text.includes('Opened example.com using Gemini 4 Hydrogen.') && !sendDisabled) {
               return {
                 timelineText: text,
                 bannerHidden: document.getElementById('chatBanner')?.classList.contains('hidden'),
-                sendDisabled: document.getElementById('sendBtn')?.disabled,
+                sendDisabled,
                 dropdownOptions: Array.from(document.getElementById('textModelSelect')?.options || []).map((o) => o.value),
               };
             }
@@ -608,11 +609,14 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
       geminiRequests[0].body.tools[0].functionDeclarations[0].parameters.properties.params;
     assert.equal(paramsProp.type, 'string');
 
-    // Confirm MCP server received coerced object for browser_command.params + synced turns
+    // Confirm MCP server received coerced object for browser_command.params + async turn sync
     assert.deepEqual(receivedToolCallArgs, {
       method: 'tabs.create',
       params: { url: 'https://example.com' },
     });
+    for (let i = 0; i < 20 && !receivedTurnsPayload; i += 1) {
+      await new Promise((r) => setTimeout(r, 50));
+    }
     assert.ok(receivedTurnsPayload?.turns?.length >= 2);
   } finally {
     cdp?.close();
