@@ -4,56 +4,56 @@ const THEME_STORAGE_KEY = 'pax-site-theme';
 
 const ORB_STATES = {
   listening: {
-    label: 'Shared Context · Phone ↔ Desktop Chrome',
-    channel: 'phone voice ↔ desktop chrome tab',
+    label: 'Shared Context · Phone ↔ Laptop Chrome',
+    channel: 'phone voice ↔ laptop bridge #2',
     latency: 'live context',
-    line: '“Hey Pax, look at the tab open on my computer browser — summarize the spec and compare it with what we discussed yesterday.”',
+    line: '“Hey Pax, look at the tab open on my laptop browser — summarize the spec and have my workstation agent draft the update.”',
     nodes: [
       { dot: 'dot-live', text: 'Phone · Voice' },
-      { dot: 'dot-accent', text: 'Desktop · Active Tab' },
-      { dot: 'dot-thought', text: 'Memory · Yesterday' },
+      { dot: 'dot-accent', text: 'Laptop · Bridge #2' },
+      { dot: 'dot-executing', text: 'Workstation · Bridge #1' },
     ],
   },
   speaking: {
     label: 'Agents → You · Proactive Spoken Update',
-    channel: 'coding agent → phone voice',
+    channel: 'workstation bridge #1 → phone voice',
     latency: 'speaking naturally',
-    line: '“Your coding agent finished the updates and ran all checks. Want me to pull up the summary in Chrome on your desktop?”',
+    line: '“Your workstation agent finished the updates and ran all checks. Want me to open the summary tab on your laptop?”',
     nodes: [
-      { dot: 'dot-thought', text: 'Computer · Coding Agent' },
+      { dot: 'dot-executing', text: 'Workstation · Bridge #1' },
       { dot: 'dot-live', text: 'Phone · Speaking' },
-      { dot: 'dot-accent', text: 'Desktop · Chrome' },
+      { dot: 'dot-accent', text: 'Laptop · Bridge #2' },
     ],
   },
   executing: {
-    label: 'You → Agents · Background Delegation',
-    channel: 'phone voice → desktop & research agent',
+    label: 'You → Agents · Multi-Bridge Delegation',
+    channel: 'phone voice → workstation + laptop',
     latency: 'working in background',
-    line: '“Send that article from my desktop tab to my research agent, and tell me here when the breakdown is ready.”',
+    line: '“Pull that article from my laptop tab, send it to my workstation research agent, and tell me here when it is ready.”',
     nodes: [
       { dot: 'dot-live', text: 'Phone · Voice' },
-      { dot: 'dot-accent', text: 'Desktop · Tab Context' },
-      { dot: 'dot-executing', text: 'Computer · Research Agent' },
+      { dot: 'dot-accent', text: 'Laptop · Bridge #2' },
+      { dot: 'dot-executing', text: 'Workstation · Bridge #1' },
     ],
   },
   idle: {
-    label: 'Always Ready · Shared Personal Context',
-    channel: 'all devices & agents connected',
+    label: 'Always Ready · 2 Bridges Connected',
+    channel: 'workstation + laptop paired live',
     latency: 'ready',
-    line: '“Your phone, desktop Chrome, and computers are connected in one private context. Speak or type from anywhere.”',
+    line: '“Your phone, smart glasses, Chrome browser, workstation, and laptop bridges are all connected in one private context.”',
     nodes: [
-      { dot: 'dot-idle', text: 'Phone · Connected' },
-      { dot: 'dot-accent', text: 'Chrome · Side Panel' },
-      { dot: 'dot-live', text: 'Computers & Agents' },
+      { dot: 'dot-idle', text: 'Phone & Wearables' },
+      { dot: 'dot-executing', text: 'Workstation · Bridge #1' },
+      { dot: 'dot-accent', text: 'Laptop · Bridge #2' },
     ],
   },
 };
 
 const DIAGRAM_FLOWS = {
-  all: '<strong>Full Picture:</strong> Pax connects your phone (paired with wearables like smart glasses and gesture rings), your computer browser, and the AI agents on your machines into one shared personal context — working in both directions.',
-  tab: '<strong>Phone ↔ Computer Tab:</strong> Talk to Pax on your phone — or hands-free through paired smart glasses — about the page open in Chrome on your computer, keeping your phone and browser in sync.',
-  outbound: '<strong>You → Your Agents:</strong> Ask from your phone, wearables, or Chrome side panel to kick off coding, research, or web tasks on your computers — while you keep moving without waiting.',
-  inbound: '<strong>Agents → You:</strong> When an agent finishes a task, finds an answer, or needs a decision, it reaches back through Pax and speaks up naturally on your phone, glasses, or browser when you are free.',
+  all: '<strong>Full Picture:</strong> Pax connects your phone (with paired smart glasses &amp; gesture rings) and Chrome browser to simultaneous Pax Bridges — like Bridge #1 on your workstation and Bridge #2 on your laptop — working in both directions.',
+  tab: '<strong>Phone ↔ Laptop Tab:</strong> Talk to Pax on your phone (or smart glasses) about a tab open in Chrome on your laptop — Pax pulls live context through your Laptop Bridge (#2) right into your voice conversation.',
+  bridges: '<strong>2 Bridges Active:</strong> Run Bridge #1 on your always-on desk workstation for heavy coding and research agents, while Bridge #2 stays live on your everyday laptop — both connected to Pax simultaneously.',
+  inbound: '<strong>Updates → You:</strong> Either bridge can reach back through Pax the moment a build finishes, research wraps up, or an agent needs a quick decision — speaking naturally to your phone, glasses, or browser.',
 };
 
 // Theme switcher (defaults to Dark to match Pax mobile & Chrome)

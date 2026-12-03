@@ -1046,7 +1046,7 @@ pre code {
 }
 
 .diagram-frame[data-flow="tab"] .diag-el:not([data-flows~="tab"]),
-.diagram-frame[data-flow="outbound"] .diag-el:not([data-flows~="outbound"]),
+.diagram-frame[data-flow="bridges"] .diag-el:not([data-flows~="bridges"]),
 .diagram-frame[data-flow="inbound"] .diag-el:not([data-flows~="inbound"]) {
   opacity: 0.16;
 }
