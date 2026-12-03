@@ -111,13 +111,46 @@ export function base64ToInt16(base64) {
 }
 
 /**
- * Build the initial Gemini Live `setup` message payload matching Android's proven schema.
+ * Embed recent conversation history into a Gemini Live system instruction so
+ * `gemini-3.1-flash-live-preview` (and 2.5 native audio) immediately knows the
+ * active text thread without sending a post-setup `clientContent` frame that 3.1 rejects.
+ */
+export function appendHistoryToLiveSystemInstruction(systemInstruction, historyTurns = []) {
+  const base = String(systemInstruction || '').trim();
+  const validLines = [];
+
+  for (const turn of Array.isArray(historyTurns) ? historyTurns : []) {
+    if (!turn || !Array.isArray(turn.parts)) continue;
+    const text = turn.parts
+      .filter((p) => p && typeof p.text === 'string' && p.text.trim())
+      .map((p) => p.text.trim())
+      .join(' ')
+      .trim();
+    if (!text) continue;
+    const label = turn.role === 'model' ? 'Pax' : 'User';
+    validLines.push(`${label}: ${text.slice(0, 600)}`);
+  }
+
+  if (validLines.length === 0) return base;
+
+  const historyBlock = [
+    '## Recent Conversation Context (continuing seamlessly from the chat thread)',
+    ...validLines.slice(-16),
+  ].join('\n');
+
+  return base ? `${base}\n\n${historyBlock}` : historyBlock;
+}
+
+/**
+ * Build the initial Gemini Live `setup` message payload matching Android's proven
+ * `GeminiLiveSession.kt` schema for `gemini-3.1-flash-live-preview` & 2.5 native audio.
  */
 export function buildLiveSetupPayload({
   model = DEFAULT_LIVE_MODEL,
   voiceName = DEFAULT_LIVE_VOICE,
   systemInstruction = '',
   tools = [],
+  historyTurns = [],
 } = {}) {
   const cleanModel = String(model || DEFAULT_LIVE_MODEL)
     .trim()
@@ -138,11 +171,22 @@ export function buildLiveSetupPayload({
     },
     inputAudioTranscription: {},
     outputAudioTranscription: {},
+    realtimeInputConfig: {
+      automaticActivityDetection: {
+        disabled: false,
+        startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+        endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+        prefixPaddingMs: 150,
+        silenceDurationMs: 1000,
+      },
+      turnCoverage: 'TURN_INCLUDES_ONLY_ACTIVITY',
+    },
   };
 
-  if (systemInstruction && String(systemInstruction).trim()) {
+  const fullInstruction = appendHistoryToLiveSystemInstruction(systemInstruction, historyTurns);
+  if (fullInstruction) {
     setup.systemInstruction = {
-      parts: [{ text: String(systemInstruction).trim() }],
+      parts: [{ text: fullInstruction }],
     };
   }
 
@@ -275,6 +319,7 @@ export class GeminiLiveClient {
       voiceName,
       systemInstruction,
       tools,
+      historyTurns,
     });
 
     const ws = new this.WebSocketImpl(url);
@@ -348,9 +393,6 @@ export class GeminiLiveClient {
     try {
       await setupCompletePromise;
       this._setState('active');
-      if (Array.isArray(historyTurns) && historyTurns.length > 0) {
-        this.seedHistory(historyTurns);
-      }
       return true;
     } catch (err) {
       this._setState('error');
@@ -417,17 +459,17 @@ export class GeminiLiveClient {
 
   /**
    * Stream a 16 kHz mono 16-bit PCM base64 audio chunk to Gemini Live.
+   * Uses `realtimeInput.audio` (matching Android GeminiLiveSession.kt) so
+   * `gemini-3.1-flash-live-preview` never drops the socket with 1007 on deprecated `mediaChunks`.
    */
   sendAudioPcmBase64(base64Pcm) {
     if (!this.isActive || !base64Pcm) return false;
     return this._sendJson({
       realtimeInput: {
-        mediaChunks: [
-          {
-            mimeType: `audio/pcm;rate=${LIVE_INPUT_SAMPLE_RATE}`,
-            data: base64Pcm,
-          },
-        ],
+        audio: {
+          mimeType: `audio/pcm;rate=${LIVE_INPUT_SAMPLE_RATE}`,
+          data: base64Pcm,
+        },
       },
     });
   }
@@ -442,19 +484,14 @@ export class GeminiLiveClient {
 
   /**
    * Inject typed user text (or spontaneous fleet update) into an active Gemini Live session.
+   * Uses `realtimeInput.text` (matching Android GeminiLiveSession.kt) for Gemini 3.1 compatibility.
    */
   sendText(text) {
     const clean = String(text || '').trim();
     if (!this.isActive || !clean) return false;
     return this._sendJson({
-      clientContent: {
-        turns: [
-          {
-            role: 'user',
-            parts: [{ text: clean }],
-          },
-        ],
-        turnComplete: true,
+      realtimeInput: {
+        text: clean,
       },
     });
   }

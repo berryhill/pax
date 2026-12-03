@@ -10,6 +10,10 @@ import {
   sanitizeSchemaNode,
   syncContextTurns,
 } from '../extension/sidepanel/lib/mcp-client.js';
+import {
+  buildEffectiveGeminiTools,
+  executeLocalBrowserTool,
+} from '../extension/sidepanel/lib/local-browser-tools.js';
 
 test('deriveBridgeHttpUrl converts ws/wss URLs, strips /ws/extension, and honors override', () => {
   assert.equal(
@@ -417,4 +421,40 @@ test('McpSseClient binds default globalThis.fetch to globalThis (prevents Chrome
     client.close();
     globalThis.fetch = originalFetch;
   }
+});
+
+test('buildEffectiveGeminiTools guarantees browser control tools even when MCP has 0 tools and executes locally', async () => {
+  // Even with zero MCP tools (bridge offline), browser_status/browser_inspect/browser_command are present
+  const fallbackTools = buildEffectiveGeminiTools([]);
+  const names = fallbackTools[0].functionDeclarations.map((d) => d.name);
+  assert.ok(names.includes('browser_status'));
+  assert.ok(names.includes('browser_inspect'));
+  assert.ok(names.includes('browser_command'));
+
+  // Does not duplicate when MCP already exposes browser_command
+  const merged = buildEffectiveGeminiTools([
+    { name: 'dispatch_task', description: 'Dispatch', inputSchema: { type: 'object', properties: { prompt: { type: 'string' } } } },
+    { name: 'browser_command', description: 'MCP browser cmd', inputSchema: { type: 'object', properties: { method: { type: 'string' } } } },
+  ]);
+  const mergedNames = merged[0].functionDeclarations.map((d) => d.name);
+  assert.equal(mergedNames.filter((n) => n === 'browser_command').length, 1);
+  assert.ok(mergedNames.includes('dispatch_task'));
+
+  // executeLocalBrowserTool coerces JSON-string params and routes to background executeLocalCommand
+  const calls = [];
+  const res = await executeLocalBrowserTool(
+    'browser_command',
+    { method: 'tabs.create', params: '{"url":"https://example.com","active":true}' },
+    async (action, payload) => {
+      calls.push({ action, payload });
+      return { result: { id: 99, url: 'https://example.com' } };
+    }
+  );
+  assert.equal(res.isError, false);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].action, 'executeLocalCommand');
+  assert.deepEqual(calls[0].payload, {
+    method: 'tabs.create',
+    params: { url: 'https://example.com', active: true },
+  });
 });

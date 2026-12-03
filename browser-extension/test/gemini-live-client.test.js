@@ -68,6 +68,16 @@ test('buildLiveSetupPayload matches Android Gemini Live wire schema', () => {
       },
       inputAudioTranscription: {},
       outputAudioTranscription: {},
+      realtimeInputConfig: {
+        automaticActivityDetection: {
+          disabled: false,
+          startOfSpeechSensitivity: 'START_SENSITIVITY_LOW',
+          endOfSpeechSensitivity: 'END_SENSITIVITY_LOW',
+          prefixPaddingMs: 150,
+          silenceDurationMs: 1000,
+        },
+        turnCoverage: 'TURN_INCLUDES_ONLY_ACTIVITY',
+      },
       systemInstruction: {
         parts: [{ text: 'Speak concisely.' }],
       },
@@ -140,43 +150,33 @@ test('GeminiLiveClient handles setup, history seeding, audio, text injection, ba
   ws.open();
   assert.equal(ws.sent.length, 1);
   assert.equal(ws.sent[0].setup.model, 'models/gemini-3.1-flash-live-preview');
+  // Prior history is embedded cleanly in setup.systemInstruction (Gemini 3.1 safe; no post-setup clientContent 1007)
+  assert.match(ws.sent[0].setup.systemInstruction.parts[0].text, /Previous text question/);
+  assert.match(ws.sent[0].setup.systemInstruction.parts[0].text, /Previous text answer/);
 
   // Deliver setupComplete as a Blob (testing binary WS frame handling)
   ws.receiveJson({ setupComplete: {} }, { asBlob: true });
   await connectPromise;
   assert.equal(client.isActive, true);
+  assert.equal(ws.sent.length, 1);
 
-  // Immediately seeded prior history with turnComplete: false
-  assert.deepEqual(ws.sent[1], {
-    clientContent: {
-      turns: [
-        { role: 'user', parts: [{ text: 'Previous text question' }] },
-        { role: 'model', parts: [{ text: 'Previous text answer' }] },
-      ],
-      turnComplete: false,
-    },
-  });
-
-  // Stream 16kHz PCM audio chunk
+  // Stream 16kHz PCM audio chunk via realtimeInput.audio (Gemini 3.1 compatible, no deprecated mediaChunks)
   const pcmChunk = new Int16Array([0, 1000, -1000, 2000]);
   assert.equal(client.sendAudioPcmInt16(pcmChunk), true);
-  assert.deepEqual(ws.sent[2], {
+  assert.deepEqual(ws.sent[1], {
     realtimeInput: {
-      mediaChunks: [
-        {
-          mimeType: 'audio/pcm;rate=16000',
-          data: int16ToBase64(pcmChunk),
-        },
-      ],
+      audio: {
+        mimeType: 'audio/pcm;rate=16000',
+        data: int16ToBase64(pcmChunk),
+      },
     },
   });
 
-  // Mid-call text injection via clientContent (turnComplete: true)
+  // Mid-call text injection via realtimeInput.text (matching Android GeminiLiveSession.kt)
   assert.equal(client.sendText('Also check tab two'), true);
-  assert.deepEqual(ws.sent[3], {
-    clientContent: {
-      turns: [{ role: 'user', parts: [{ text: 'Also check tab two' }] }],
-      turnComplete: true,
+  assert.deepEqual(ws.sent[2], {
+    realtimeInput: {
+      text: 'Also check tab two',
     },
   });
 

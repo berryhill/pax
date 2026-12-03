@@ -767,6 +767,18 @@ body {
   margin-bottom: 3px;
 }
 
+.label-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.label-row label {
+  margin-bottom: 0;
+}
+
 .field input,
 .field select {
   width: 100%;
