@@ -847,6 +847,7 @@ async function handleSendMessage() {
   updateComposerButtons();
   renderTimeline();
 
+  let turnsToSync = null;
   try {
     await ensureMcpReady();
     const systemInstruction = await buildSystemPrompt({ voice: false });
@@ -895,8 +896,8 @@ async function handleSendMessage() {
       text: result.text || '(Empty response)',
       synced: false,
     });
+    turnsToSync = [userMsg, assistantMsg];
     await store.save();
-    await flushTurnsToBridgeMemory([userMsg, assistantMsg]);
   } catch (err) {
     if (err?.name === 'AbortError') {
       store.addMessage({
@@ -920,6 +921,10 @@ async function handleSendMessage() {
     textAbortController = null;
     updateComposerButtons();
     renderTimeline();
+  }
+
+  if (turnsToSync) {
+    flushTurnsToBridgeMemory(turnsToSync);
   }
 }
 
