@@ -89,6 +89,11 @@ class ServerConfig(BaseModel):
     max_concurrent_delegations: int = Field(default=8, ge=1, le=64)
     max_delegations_per_session: int = Field(default=4, ge=1, le=32)
     routing_telemetry_path: str | None = None
+    state_db_path: str | None = None
+    state_ttl_days: int = Field(default=30, ge=0, le=3650)
+    default_incognito: bool = False
+    retain_visual_summaries: bool = True
+    bridge_sync_enabled: bool = True
     require_auth: bool = False
     allowed_devices: dict[str, str] = Field(default_factory=dict, repr=False)
     signaling_token_secret: str = Field(default="", repr=False)
@@ -227,6 +232,7 @@ class ServerConfig(BaseModel):
                 )
 
         routing_telemetry_path = os.environ.get("PAX_PIPECAT_ROUTING_TELEMETRY_PATH", "").strip() or None
+        state_db_path = os.environ.get("PAX_PIPECAT_STATE_DB_PATH", "").strip() or None
 
         allowed_devices = load_allowed_devices(
             inline_json=os.environ.get("PAX_PIPECAT_ALLOWED_DEVICES_JSON"),
@@ -265,6 +271,11 @@ class ServerConfig(BaseModel):
             max_concurrent_delegations=_env_int("PAX_PIPECAT_MAX_CONCURRENT_DELEGATIONS", 8),
             max_delegations_per_session=_env_int("PAX_PIPECAT_MAX_DELEGATIONS_PER_SESSION", 4),
             routing_telemetry_path=routing_telemetry_path,
+            state_db_path=state_db_path,
+            state_ttl_days=_env_int("PAX_PIPECAT_STATE_TTL_DAYS", 30),
+            default_incognito=_env_bool("PAX_PIPECAT_INCOGNITO", False),
+            retain_visual_summaries=_env_bool("PAX_PIPECAT_RETAIN_VISUAL_SUMMARIES", True),
+            bridge_sync_enabled=_env_bool("PAX_PIPECAT_BRIDGE_SYNC_ENABLED", True),
             require_auth=_env_bool("PAX_PIPECAT_REQUIRE_AUTH", False),
             allowed_devices=allowed_devices,
             signaling_token_secret=os.environ.get("PAX_PIPECAT_SIGNALING_SECRET", "").strip(),
@@ -298,6 +309,11 @@ class ServerConfig(BaseModel):
             "configured_bridges": [b.redacted() for b in self.bridges],
             "configured_specialists": [s.redacted() for s in self.specialists],
             "routing_telemetry_enabled": bool(self.routing_telemetry_path),
+            "state_storage": "sqlite" if self.state_db_path else "memory",
+            "state_ttl_days": self.state_ttl_days,
+            "default_incognito": self.default_incognito,
+            "retain_visual_summaries": self.retain_visual_summaries,
+            "bridge_sync_enabled": self.bridge_sync_enabled,
             "auth_required": self.require_auth,
             "allowed_devices_count": len(self.allowed_devices),
             "turn_ephemeral_enabled": bool(self.turn_urls and self.turn_secret),
