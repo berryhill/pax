@@ -1,6 +1,6 @@
 # Pax — Open-Source Fleet MCP SSE Bridge, Browser Extension & Lane 2 Server
 
-*(Formerly Voicerr.)* Lightweight Python FastAPI **Fleet MCP SSE Bridge**, Chrome MV3 browser automation extension, Lane 2 Pipecat multi-model server, design system, and website for **Pax**. Pairs with the private **Pax Mobile** Android client (`berryhill/pax-mobile`) for native Gemini Live speech-to-speech, on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
+*(Formerly Voicerr.)* Lightweight Python FastAPI **Fleet MCP SSE Bridge**, Chrome MV3 browser automation extension, and Lane 2 Pipecat multi-model server for **Pax**. Pairs with the private **Pax Mobile** Android client (`berryhill/pax-mobile`) for native Gemini Live speech-to-speech, on-device skills, vectorized transcript recall, live multi-agent rooms, and async background dispatch to **Hermes** and **`agy`** with spontaneous spoken completion push-back.
 
 ## Layout
 - `bridge/` — FastAPI + uvicorn MCP SSE server (`pax-fleet-bridge`) exposing `web_search` and `web_fetch` (via upstream stdio DuckDuckGo MCP `ddg-mcp-search@1.1.0` with SSRF guardrails), `manage_skills` (bundled portable `SKILL.md` suite including `browser-control`), `list_agents`, `dispatch_task`, `check_status`, `cancel_task`, live group rooms (`room_manage`, `room_send`), voice memory, WebSocket browser control hub (`/ws/extension`, `/ws/controller`, `/api/v1/browser/*`, and `browser_status`/`browser_inspect`/`browser_command` MCP tools), live `notifications/fleet_update` SSE push-back, and dynamic `fleet_context.md` instructions.
@@ -9,8 +9,7 @@
 - **Mobile client (separate private repo):** The Pax Android client (`nowake` flavor, Lane 1 Gemini Direct + Lane 2 Pipecat WebRTC, Android KeyStore `EncryptedSharedPreferences`, QR onboarding, Meta Wearables capture) lives in the private companion repository `berryhill/pax-mobile`. Keep `docs/test-vectors/qr-onboarding-v1.json` in sync across both repos.
 - `docs/architecture/dual-lane-architecture.md` — Dual-Lane Architecture ADR & Lane 1 protection contract ([Epic #79](https://github.com/berryhill/pax/issues/79)): preserves **Lane 1 (`Gemini Direct`)** untouched while introducing **Lane 2 (`Pipecat Multi-Model`)** as an independent Linux/macOS server-mediated media plane (`pipecat-server/`).
 - `pipecat-server/` — Standalone **Lane 2** Pipecat (`pipecat-ai >= 1.17.0`) PoC media & session server (`SmallWebRTCTransport` audio + `>=1 FPS` camera video, `GeminiLiveLLMService` reference provider, `PipelineWorker` + `WorkerRunner`, latency/usage observability, optional `/client` prebuilt browser UI). Completely isolated from `bridge/` and Lane 1. See [pipecat-server/README.md](pipecat-server/README.md).
-- `design/` — Pax brand identity & design system: shared dark/light design tokens (`tokens/`), SVG logo & wordmark masters (`logos/`), exported PNG icons (`icons/`), Open Graph social preview card (`social/`), and hero artwork (`artwork/`). See [design/README.md](design/README.md).
-- `website/` — Static Vite product website and developer quickstart built directly from `design/`. See [website/README.md](website/README.md).
+- **Website & design system (separate private repo):** The Pax product website and brand design system (`design/`, Vite site) live in the private companion repository `berryhill/pax-website`.
 
 ## Quick Start
 

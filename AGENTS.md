@@ -26,9 +26,9 @@ These rules apply to every AI coding agent (`agy`, Hermes, subagents) and contri
   - Bridge changes: `cd bridge && uv run pytest tests`
   - Pipecat server changes: `cd pipecat-server && uv run pytest tests`
   - Browser extension changes: `cd browser-extension && npm test`
-  - Website changes: `cd website && npm run build && npm test`
   - Version parity & Lane 1 isolation: `./scripts/release.sh --check` and `./scripts/check-lane1-isolation.sh`
   - The Android mobile client lives in the private companion repo `berryhill/pax-mobile` (typically checked out alongside this repo as `../pax-mobile`); keep `docs/test-vectors/qr-onboarding-v1.json` and shared MCP/REST contracts in sync across both repos.
+  - The product website and brand design system live in the private companion repo `berryhill/pax-website` (typically checked out alongside this repo as `../pax-website`, verified via `npm run build && npm test`).
 - **Verify live runtime where applicable:** After merging bridge changes to `main`, restart the local bridge service if active and confirm it is healthy.
 - **Two-strike stop rule:** If an implementation or deployment approach fails twice on the same blocker, stop stacking workarounds and report the exact root cause plus a concise pivot option.
 - **Commit inside your worktree before finishing.** Never leave half-finished uncommitted edits behind on `main` (and if blocked from merging, push the branch, open a PR documenting the exact blocker, and state clearly what remains).
