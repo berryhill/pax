@@ -199,8 +199,80 @@
         <section class="card">
           <div class="card-header">
             <div class="bridge-title-row">
+              <h2>Paired Bridges</h2>
+              <span id="pairedBridgesSummary" class="sub">0 connected</span>
+            </div>
+            <div class="card-header-actions">
+              <button id="reconnectMcpBtn" class="btn-link" type="button">Reconnect All</button>
+              <button id="toggleAddBridgeBtn" class="btn btn-primary btn-sm" type="button">+ Add Bridge</button>
+            </div>
+          </div>
+
+          <div id="mcpStatusText" class="field-hint">MCP SSE: disconnected</div>
+          <div id="pairedBridgesList" class="bridge-list"></div>
+
+          <div id="addBridgePanel" class="add-bridge-panel hidden">
+            <div class="add-bridge-header">
+              <strong id="addBridgeTitle">Add Remote Bridge</strong>
+              <button id="cancelAddBridgeBtn" class="btn-link" type="button">Cancel</button>
+            </div>
+
+            <div class="mode-tabs" id="addBridgeModeTabs">
+              <button id="modePairBtn" class="mode-tab active" type="button">Pair (Ed25519)</button>
+              <button id="modeManualBtn" class="mode-tab" type="button">Manual (Bearer)</button>
+            </div>
+
+            <!-- Ed25519 Pairing Form -->
+            <div id="pairBridgeForm" class="subform">
+              <div class="field">
+                <label for="pairPayloadInput">
+                  Pairing URI or JSON <span class="muted">(from <code>pax-bridge pair</code>)</span>
+                </label>
+                <textarea
+                  id="pairPayloadInput"
+                  rows="3"
+                  placeholder="pax://pair?d=..."
+                  autocomplete="off"
+                ></textarea>
+                <div id="deviceIdentityHint" class="field-hint"></div>
+              </div>
+              <div id="pairFormStatus" class="field-hint hidden"></div>
+              <div class="actions">
+                <button id="completePairBtn" class="btn btn-primary" type="button">Pair &amp; Connect</button>
+              </div>
+            </div>
+
+            <!-- Manual Bearer Form -->
+            <div id="manualBridgeForm" class="subform hidden">
+              <input id="editBridgeId" type="hidden" value="" />
+              <div class="field">
+                <label for="manualBridgeName">Display Name <span class="muted">(optional — auto-fetched from /health)</span></label>
+                <input id="manualBridgeName" type="text" placeholder="e.g. Studio Workstation" autocomplete="off" />
+              </div>
+              <div class="field">
+                <label for="manualBridgeUrl">Bridge HTTP(S) URL <span class="muted">(Tailscale MagicDNS / HTTPS)</span></label>
+                <input id="manualBridgeUrl" type="text" placeholder="https://workstation.tailnet.ts.net:8765" autocomplete="off" />
+                <div id="manualBridgeUrlWarn" class="warn-hint hidden">
+                  Warning: plaintext http:// over a non-loopback host exposes tokens in transit. Prefer https:// (Tailscale Serve/TLS).
+                </div>
+              </div>
+              <div class="field" id="manualBridgeTokenWrap">
+                <label for="manualBridgeToken">Bearer Token <span class="muted">(FLEET_BEARER_TOKEN)</span></label>
+                <input id="manualBridgeToken" type="password" placeholder="Paste FLEET_BEARER_TOKEN" autocomplete="off" />
+              </div>
+              <div id="manualFormStatus" class="field-hint hidden"></div>
+              <div class="actions">
+                <button id="testSaveBridgeBtn" class="btn btn-primary" type="button">Test &amp; Save</button>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <div class="bridge-title-row">
               <span id="bridgeStatusDot" class="dot dot-disconnected"></span>
-              <h2>Pax Bridge</h2>
+              <h2>Local Browser Automation</h2>
               <span id="clientId" class="sub">pax-ext-...</span>
             </div>
             <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
@@ -209,13 +281,13 @@
           <div id="bridgeErrorBanner" class="error-banner hidden"></div>
 
           <div class="field">
-            <label for="bridgeUrl">Bridge WebSocket URL</label>
+            <label for="bridgeUrl">Extension WebSocket URL</label>
             <input id="bridgeUrl" type="text" placeholder="ws://127.0.0.1:8765/ws/extension" />
           </div>
 
           <div class="field">
             <label for="bridgeHttpUrl">
-              Bridge HTTP URL Override <span class="muted">(optional)</span>
+              Local Bridge HTTP URL Override <span class="muted">(optional)</span>
             </label>
             <input id="bridgeHttpUrl" type="text" placeholder="Auto-derived from WebSocket URL" />
             <div id="derivedHttpPreview" class="field-hint"></div>
@@ -241,11 +313,6 @@
             <button id="saveBridgeBtn" class="btn btn-secondary" type="button">Save</button>
             <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Connect</button>
             <button id="reconnectBridgeBtn" class="btn btn-secondary" type="button">Reconnect</button>
-          </div>
-
-          <div class="mcp-status-row">
-            <div id="mcpStatusText" class="muted">MCP SSE: disconnected</div>
-            <button id="reconnectMcpBtn" class="btn-link" type="button">Reconnect MCP</button>
           </div>
         </section>
 

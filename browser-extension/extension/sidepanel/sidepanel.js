@@ -1,8 +1,19 @@
 import {
-  McpSseClient,
   deriveBridgeHttpUrl,
   syncContextTurns,
 } from './lib/mcp-client.js';
+import {
+  BridgeRegistry,
+  isInsecureRemoteUrl,
+  normalizeBridgeHttpUrl,
+  probeBridgeHealth,
+} from './lib/bridge-registry.js';
+import { MultiBridgeMcpManager } from './lib/multi-bridge-mcp.js';
+import {
+  completeBridgePairing,
+  createPaxRequestSigner,
+  getOrCreateDeviceIdentity,
+} from './lib/pax-auth.js';
 import { ConversationStore } from './lib/conversation-store.js';
 import { renderMarkdownSafe } from './lib/markdown.js';
 import {
@@ -96,7 +107,32 @@ const els = {
   saveChatSettingsBtn: document.getElementById('saveChatSettingsBtn'),
   chatSettingsSaved: document.getElementById('chatSettingsSaved'),
 
-  // Bridge settings (full popup parity)
+  // Paired bridges (multi-bridge MCP registry)
+  pairedBridgesSummary: document.getElementById('pairedBridgesSummary'),
+  pairedBridgesList: document.getElementById('pairedBridgesList'),
+  toggleAddBridgeBtn: document.getElementById('toggleAddBridgeBtn'),
+  addBridgePanel: document.getElementById('addBridgePanel'),
+  addBridgeTitle: document.getElementById('addBridgeTitle'),
+  cancelAddBridgeBtn: document.getElementById('cancelAddBridgeBtn'),
+  addBridgeModeTabs: document.getElementById('addBridgeModeTabs'),
+  modePairBtn: document.getElementById('modePairBtn'),
+  modeManualBtn: document.getElementById('modeManualBtn'),
+  pairBridgeForm: document.getElementById('pairBridgeForm'),
+  pairPayloadInput: document.getElementById('pairPayloadInput'),
+  deviceIdentityHint: document.getElementById('deviceIdentityHint'),
+  pairFormStatus: document.getElementById('pairFormStatus'),
+  completePairBtn: document.getElementById('completePairBtn'),
+  manualBridgeForm: document.getElementById('manualBridgeForm'),
+  editBridgeId: document.getElementById('editBridgeId'),
+  manualBridgeName: document.getElementById('manualBridgeName'),
+  manualBridgeUrl: document.getElementById('manualBridgeUrl'),
+  manualBridgeUrlWarn: document.getElementById('manualBridgeUrlWarn'),
+  manualBridgeTokenWrap: document.getElementById('manualBridgeTokenWrap'),
+  manualBridgeToken: document.getElementById('manualBridgeToken'),
+  manualFormStatus: document.getElementById('manualFormStatus'),
+  testSaveBridgeBtn: document.getElementById('testSaveBridgeBtn'),
+
+  // Local browser automation bridge settings (full popup parity)
   bridgeStatusDot: document.getElementById('bridgeStatusDot'),
   bridgeStatusBadge: document.getElementById('bridgeStatusBadge'),
   clientId: document.getElementById('clientId'),
@@ -120,6 +156,8 @@ const els = {
 
 let bridgeState = null;
 let bridgeFormDirty = false;
+let deviceIdentity = null;
+let lastMcpAggregateState = null;
 let activeTabMeta = null;
 let includeActiveTab = false;
 let isGeneratingText = false;
@@ -289,9 +327,10 @@ function renderTimeline() {
       const header = document.createElement('div');
       header.className = 'fleet-card-header';
       const title = document.createElement('span');
+      const bridgePrefix = msg.meta?.bridgeName ? `${msg.meta.bridgeName} • ` : '';
       const agent = msg.meta?.agent || 'fleet';
       const handle = msg.meta?.handle ? ` ${msg.meta.handle}` : '';
-      title.textContent = `Fleet Update • ${agent}${handle}`;
+      title.textContent = `Fleet Update • ${bridgePrefix}${agent}${handle}`;
 
       const badge = document.createElement('span');
       badge.textContent = msg.meta?.status || 'update';
@@ -365,17 +404,39 @@ function renderTimeline() {
   }
 }
 
+async function ensureDeviceIdentity() {
+  if (!deviceIdentity) {
+    deviceIdentity = await getOrCreateDeviceIdentity();
+    if (els.deviceIdentityHint) {
+      els.deviceIdentityHint.textContent = `Extension Device ID: ${deviceIdentity.deviceId}`;
+    }
+  }
+  return deviceIdentity;
+}
+
+function getAuthSignerForBridge(bridge) {
+  if (!bridge || bridge.authMode !== 'ed25519' || !deviceIdentity) return null;
+  return createPaxRequestSigner(deviceIdentity);
+}
+
 async function flushTurnsToBridgeMemory(explicitTurns = null) {
   if (!chatSettings.memorySync) return;
   const turns = explicitTurns || store.getUnsyncedTurns();
   if (!turns || turns.length === 0) return;
 
-  const httpUrl = getEffectiveBridgeHttpUrl();
+  const primary = bridgeRegistry.getPrimaryMemoryBridge();
+  const httpUrl = primary?.httpUrl || getEffectiveBridgeHttpUrl();
   if (!httpUrl) return;
+
+  const authSigner =
+    primary?.authMode === 'ed25519'
+      ? createPaxRequestSigner(await ensureDeviceIdentity())
+      : null;
 
   const res = await syncContextTurns({
     httpUrl,
-    token: getEffectiveBridgeToken(),
+    token: primary ? (primary.authMode === 'bearer' ? primary.token : '') : getEffectiveBridgeToken(),
+    authSigner,
     sessionId: store.sessionId,
     turns,
     enabled: chatSettings.memorySync,
@@ -388,10 +449,22 @@ async function flushTurnsToBridgeMemory(explicitTurns = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Bridge MCP SSE Client
+// Multi-Bridge Registry & MCP Aggregator
 // ---------------------------------------------------------------------------
-const mcpClient = new McpSseClient({
-  onStatusChange: (mcpState) => renderMcpStatus(mcpState),
+const bridgeRegistry = new BridgeRegistry({
+  onChange: () => renderPairedBridgesList(),
+});
+
+const mcpClient = new MultiBridgeMcpManager({
+  authSignerProvider: (bridge) => getAuthSignerForBridge(bridge),
+  onStateChange: (aggState) => {
+    lastMcpAggregateState = aggState;
+    renderMcpStatus(aggState);
+    renderPairedBridgesList();
+  },
+  onBridgeMetadata: (id, meta) => {
+    bridgeRegistry.updateDiscoveredMetadata(id, meta);
+  },
   onFleetUpdate: (update) => {
     store.addMessage({
       role: 'fleet_update',
@@ -402,6 +475,8 @@ const mcpClient = new McpSseClient({
         handle: update.handle,
         status: update.status,
         jobId: update.jobId,
+        bridgeId: update.bridgeId || null,
+        bridgeName: update.bridgeName || null,
         links: update.links,
       },
     });
@@ -413,47 +488,219 @@ const mcpClient = new McpSseClient({
   },
 });
 
-function renderMcpStatus(mcpState) {
-  const status = mcpState?.status || 'disconnected';
-  els.mcpDot.className = `dot dot-${status}`;
-  const toolCount = mcpState?.toolCount || 0;
-  els.mcpPillLabel.textContent = status === 'connected' && toolCount > 0 ? `MCP ${toolCount}` : 'MCP';
-  els.mcpPill.title = mcpState?.lastError
-    ? `MCP SSE (${status}): ${mcpState.lastError}`
-    : `MCP SSE (${status}) — ${toolCount} tools`;
+function renderMcpStatus(aggState) {
+  const state = aggState || mcpClient.getAggregateState();
+  const { status, connectedCount, totalEnabled, toolCount, bridges } = state;
 
-  if (status === 'connected') {
-    const srv = mcpState.serverName ? ` (${mcpState.serverName})` : '';
-    els.mcpStatusText.textContent = `MCP SSE: connected${srv} • ${toolCount} tools`;
-  } else if (status === 'connecting') {
-    els.mcpStatusText.textContent = `MCP SSE: connecting to ${mcpState.httpUrl}...`;
-  } else if (mcpState?.lastError) {
-    els.mcpStatusText.textContent = `MCP SSE: ${mcpState.lastError}`;
+  const dotClass =
+    status === 'connected'
+      ? 'dot-connected'
+      : status === 'partial'
+      ? 'dot-partial'
+      : status === 'connecting'
+      ? 'dot-connecting'
+      : status === 'error'
+      ? 'dot-error'
+      : 'dot-disconnected';
+  els.mcpDot.className = `dot ${dotClass}`;
+
+  if (totalEnabled > 1) {
+    els.mcpPillLabel.textContent = `MCP ${connectedCount}/${totalEnabled}`;
+  } else if (connectedCount === 1 && toolCount > 0) {
+    els.mcpPillLabel.textContent = `MCP ${toolCount}`;
   } else {
-    els.mcpStatusText.textContent = 'MCP SSE: disconnected';
+    els.mcpPillLabel.textContent = 'MCP';
+  }
+
+  const tooltipLines = bridges.map(
+    (b) =>
+      `${b.name}: ${b.status}${b.status === 'connected' ? ` (${b.toolCount} tools)` : ''}${
+        b.lastError ? ` — ${b.lastError}` : ''
+      }`
+  );
+  els.mcpPill.title =
+    tooltipLines.length > 0
+      ? `MCP Fleet (${connectedCount}/${totalEnabled} connected, ${toolCount} tools)\n${tooltipLines.join('\n')}`
+      : 'MCP Fleet: no bridges configured';
+
+  els.pairedBridgesSummary.textContent = `${connectedCount}/${totalEnabled} connected`;
+
+  if (totalEnabled === 0) {
+    els.mcpStatusText.textContent = 'MCP SSE: no bridges configured';
+  } else if (status === 'connected') {
+    els.mcpStatusText.textContent = `MCP Fleet: ${connectedCount}/${totalEnabled} connected • ${toolCount} tools`;
+  } else if (status === 'partial') {
+    els.mcpStatusText.textContent = `MCP Fleet: ${connectedCount}/${totalEnabled} connected (partial outage) • ${toolCount} tools`;
+  } else if (status === 'connecting') {
+    els.mcpStatusText.textContent = `MCP Fleet: connecting (${connectedCount}/${totalEnabled})...`;
+  } else {
+    const firstErr = bridges.find((b) => b.lastError)?.lastError;
+    els.mcpStatusText.textContent = firstErr
+      ? `MCP Fleet: offline (${firstErr})`
+      : 'MCP Fleet: offline';
   }
 }
 
-function syncMcpConfigAndConnect({ forceReconnect = false } = {}) {
-  const httpUrl = getEffectiveBridgeHttpUrl();
-  const token = getEffectiveBridgeToken();
-  const incognito = !chatSettings.memorySync;
-
-  const changed = mcpClient.updateConfig({ httpUrl, token, incognito });
-  if (httpUrl && (forceReconnect || changed || mcpClient.status === 'disconnected')) {
-    mcpClient.connect();
+function renderPairedBridgesList() {
+  const bridges = bridgeRegistry.getBridges();
+  const stateById = new Map();
+  for (const b of lastMcpAggregateState?.bridges || []) {
+    stateById.set(b.id, b);
   }
+
+  els.pairedBridgesList.textContent = '';
+  if (bridges.length === 0) {
+    const empty = document.createElement('div');
+    empty.className = 'muted';
+    empty.textContent = 'No paired bridges yet. Add a remote bridge or configure the local bridge below.';
+    els.pairedBridgesList.appendChild(empty);
+    return;
+  }
+
+  for (const bridge of bridges) {
+    const live = stateById.get(bridge.id);
+    const liveStatus = !bridge.enabled ? 'disconnected' : live?.status || 'disconnected';
+
+    const row = document.createElement('div');
+    row.className = `bridge-row${bridge.enabled ? '' : ' bridge-disabled'}`;
+
+    const top = document.createElement('div');
+    top.className = 'bridge-row-top';
+
+    const ident = document.createElement('div');
+    ident.className = 'bridge-row-ident';
+
+    const dot = document.createElement('span');
+    dot.className = `dot dot-${liveStatus}`;
+    dot.title = live?.lastError ? `${liveStatus}: ${live.lastError}` : liveStatus;
+
+    const nameEl = document.createElement('span');
+    nameEl.className = 'bridge-row-name';
+    nameEl.textContent = bridge.name || bridge.lastSeenBridgeName || bridge.bridgeId;
+
+    ident.append(dot, nameEl);
+
+    const badges = document.createElement('div');
+    badges.className = 'bridge-row-badges';
+
+    const authPill = document.createElement('span');
+    authPill.className = `bridge-pill${bridge.authMode === 'ed25519' ? ' bridge-pill-ed25519' : ''}`;
+    authPill.textContent = bridge.authMode === 'ed25519' ? 'Ed25519' : 'Bearer';
+    badges.appendChild(authPill);
+
+    if (bridge.isPrimaryMemory) {
+      const memPill = document.createElement('span');
+      memPill.className = 'bridge-pill bridge-pill-memory';
+      memPill.title = 'Primary bridge for shared memory turn sync';
+      memPill.textContent = 'Memory';
+      badges.appendChild(memPill);
+    }
+
+    if (live?.status === 'connected') {
+      const toolsPill = document.createElement('span');
+      toolsPill.className = 'bridge-pill';
+      toolsPill.textContent = `${live.toolCount} tools`;
+      badges.appendChild(toolsPill);
+    }
+
+    top.append(ident, badges);
+
+    const urlEl = document.createElement('div');
+    urlEl.className = 'bridge-row-url';
+    urlEl.textContent = bridge.httpUrl;
+
+    row.append(top, urlEl);
+
+    if (bridge.enabled && live?.lastError && live.status !== 'connected') {
+      const errEl = document.createElement('div');
+      errEl.className = 'bridge-row-error';
+      errEl.textContent = live.lastError;
+      row.appendChild(errEl);
+    }
+
+    const actions = document.createElement('div');
+    actions.className = 'bridge-row-actions';
+
+    const toggleLabel = document.createElement('label');
+    toggleLabel.className = 'checkbox';
+    const toggleInput = document.createElement('input');
+    toggleInput.type = 'checkbox';
+    toggleInput.checked = Boolean(bridge.enabled);
+    toggleInput.addEventListener('change', async () => {
+      await bridgeRegistry.setEnabled(bridge.id, toggleInput.checked);
+      await syncMcpConfigAndConnect();
+    });
+    const toggleText = document.createElement('span');
+    toggleText.textContent = bridge.enabled ? 'Enabled' : 'Disabled';
+    toggleLabel.append(toggleInput, toggleText);
+
+    const btns = document.createElement('div');
+    btns.className = 'bridge-row-buttons';
+
+    if (bridge.enabled) {
+      const reconnectBtn = document.createElement('button');
+      reconnectBtn.type = 'button';
+      reconnectBtn.className = 'btn-link';
+      reconnectBtn.textContent = 'Reconnect';
+      reconnectBtn.addEventListener('click', () => {
+        mcpClient.reconnectBridge(bridge.id);
+      });
+      btns.appendChild(reconnectBtn);
+    }
+
+    if (bridges.length > 1 && bridge.enabled && !bridge.isPrimaryMemory) {
+      const memBtn = document.createElement('button');
+      memBtn.type = 'button';
+      memBtn.className = 'btn-link';
+      memBtn.textContent = 'Set Memory';
+      memBtn.title = 'Use this bridge for shared memory turn sync';
+      memBtn.addEventListener('click', async () => {
+        await bridgeRegistry.setPrimaryMemory(bridge.id);
+      });
+      btns.appendChild(memBtn);
+    }
+
+    const editBtn = document.createElement('button');
+    editBtn.type = 'button';
+    editBtn.className = 'btn-link';
+    editBtn.textContent = 'Edit';
+    editBtn.addEventListener('click', () => openEditBridgeForm(bridge));
+    btns.appendChild(editBtn);
+
+    if (!bridge.isLocalPrimary || bridges.length > 1) {
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'btn-link btn-link-danger';
+      removeBtn.textContent = 'Remove';
+      removeBtn.addEventListener('click', async () => {
+        await bridgeRegistry.removeBridge(bridge.id);
+        await syncMcpConfigAndConnect();
+      });
+      btns.appendChild(removeBtn);
+    }
+
+    actions.append(toggleLabel, btns);
+    row.appendChild(actions);
+    els.pairedBridgesList.appendChild(row);
+  }
+}
+
+async function syncMcpConfigAndConnect({ forceReconnect = false } = {}) {
+  const enabled = bridgeRegistry.getEnabledBridges();
+  if (enabled.some((b) => b.authMode === 'ed25519')) {
+    await ensureDeviceIdentity();
+  }
+  const incognito = !chatSettings.memorySync;
+  await mcpClient.syncBridges(enabled, { incognito, forceReconnect });
 }
 
 async function ensureMcpReady(timeoutMs = 3500) {
-  syncMcpConfigAndConnect();
-  if (mcpClient.isConnected || !mcpClient.httpUrl) {
-    return mcpClient.isConnected;
-  }
+  if (mcpClient.isConnected) return true;
+  const enabled = bridgeRegistry.getEnabledBridges();
+  if (enabled.length === 0) return false;
   try {
-    const connectAttempt = mcpClient.connect();
     await Promise.race([
-      connectAttempt,
+      syncMcpConfigAndConnect(),
       new Promise((resolve) => setTimeout(resolve, timeoutMs)),
     ]);
   } catch {
@@ -1239,7 +1486,12 @@ function renderBridgeState(state) {
     }
   }
 
-  syncMcpConfigAndConnect();
+  if (bridgeRegistry.loaded && state.settings) {
+    bridgeRegistry
+      .syncLocalPrimaryFromBridgeSettings(state.settings)
+      .then(() => syncMcpConfigAndConnect())
+      .catch(() => {});
+  }
 }
 
 async function saveBridgeFormSettings() {
@@ -1254,7 +1506,181 @@ async function saveBridgeFormSettings() {
     },
   });
   renderBridgeState(next);
-  syncMcpConfigAndConnect({ forceReconnect: true });
+  if (next?.settings) {
+    await bridgeRegistry.syncLocalPrimaryFromBridgeSettings(next.settings);
+  }
+  await syncMcpConfigAndConnect({ forceReconnect: true });
+}
+
+// ---------------------------------------------------------------------------
+// Paired Bridges Add / Edit / Pair Form Helpers
+// ---------------------------------------------------------------------------
+function setAddBridgeMode(mode) {
+  const isPair = mode === 'pair';
+  els.modePairBtn.classList.toggle('active', isPair);
+  els.modeManualBtn.classList.toggle('active', !isPair);
+  els.pairBridgeForm.classList.toggle('hidden', !isPair);
+  els.manualBridgeForm.classList.toggle('hidden', isPair);
+}
+
+function setFormStatus(el, text, level = 'muted') {
+  if (!el) return;
+  if (!text) {
+    el.textContent = '';
+    el.className = 'field-hint hidden';
+    return;
+  }
+  el.textContent = text;
+  el.className = `field-hint ${level === 'ok' ? 'status-ok' : level === 'err' ? 'status-err' : ''}`;
+}
+
+function updateManualUrlWarning() {
+  const normalized = normalizeBridgeHttpUrl(els.manualBridgeUrl.value.trim());
+  els.manualBridgeUrlWarn.classList.toggle('hidden', !isInsecureRemoteUrl(normalized));
+}
+
+function openAddBridgeForm() {
+  els.addBridgeTitle.textContent = 'Add Remote Bridge';
+  els.addBridgeModeTabs.classList.remove('hidden');
+  els.editBridgeId.value = '';
+  els.manualBridgeName.value = '';
+  els.manualBridgeUrl.value = '';
+  els.manualBridgeToken.value = '';
+  els.manualBridgeTokenWrap.classList.remove('hidden');
+  els.pairPayloadInput.value = '';
+  setFormStatus(els.pairFormStatus, '');
+  setFormStatus(els.manualFormStatus, '');
+  updateManualUrlWarning();
+  setAddBridgeMode('pair');
+  els.addBridgePanel.classList.remove('hidden');
+  ensureDeviceIdentity().catch(() => {});
+}
+
+function openEditBridgeForm(bridge) {
+  els.addBridgeTitle.textContent = `Edit Bridge — ${bridge.name || bridge.bridgeId}`;
+  els.addBridgeModeTabs.classList.add('hidden');
+  els.editBridgeId.value = bridge.id;
+  els.manualBridgeName.value = bridge.name || '';
+  els.manualBridgeUrl.value = bridge.httpUrl || '';
+  els.manualBridgeToken.value = bridge.authMode === 'bearer' ? bridge.token || '' : '';
+  els.manualBridgeTokenWrap.classList.toggle('hidden', bridge.authMode === 'ed25519');
+  setFormStatus(els.manualFormStatus, '');
+  updateManualUrlWarning();
+  setAddBridgeMode('manual');
+  els.addBridgePanel.classList.remove('hidden');
+}
+
+function closeAddBridgeForm() {
+  els.addBridgePanel.classList.add('hidden');
+  els.editBridgeId.value = '';
+  els.manualBridgeToken.value = '';
+  els.pairPayloadInput.value = '';
+  setFormStatus(els.pairFormStatus, '');
+  setFormStatus(els.manualFormStatus, '');
+}
+
+async function handleCompletePairing() {
+  const rawPayload = els.pairPayloadInput.value.trim();
+  if (!rawPayload) {
+    setFormStatus(els.pairFormStatus, 'Paste a pax://pair?d=... URI or JSON payload first.', 'err');
+    return;
+  }
+
+  els.completePairBtn.disabled = true;
+  setFormStatus(els.pairFormStatus, 'Completing Ed25519 mutual pairing...');
+  try {
+    const identity = await ensureDeviceIdentity();
+    const { bridgeEntry, confirmation, bootstrapGeminiApiKey } = await completeBridgePairing({
+      rawPayload,
+      identity,
+    });
+
+    await bridgeRegistry.upsertBridge(bridgeEntry);
+
+    if (bootstrapGeminiApiKey && !chatSettings.geminiApiKey) {
+      els.geminiApiKey.value = bootstrapGeminiApiKey;
+      await saveChatSettings({ showIndicator: false });
+    }
+
+    setFormStatus(
+      els.pairFormStatus,
+      `Paired with ${confirmation.bridgeName || bridgeEntry.name} (${confirmation.bridgeId}). Connecting...`,
+      'ok'
+    );
+    await syncMcpConfigAndConnect({ forceReconnect: false });
+    setTimeout(() => closeAddBridgeForm(), 700);
+  } catch (err) {
+    setFormStatus(els.pairFormStatus, err?.message || String(err), 'err');
+  } finally {
+    els.completePairBtn.disabled = false;
+  }
+}
+
+async function handleTestAndSaveManualBridge() {
+  const editId = els.editBridgeId.value.trim();
+  const existing = editId ? bridgeRegistry.getBridgeById(editId) : null;
+  const rawUrl = els.manualBridgeUrl.value.trim();
+  const httpUrl = normalizeBridgeHttpUrl(rawUrl);
+  if (!httpUrl) {
+    setFormStatus(els.manualFormStatus, 'Enter a valid http:// or https:// Bridge URL.', 'err');
+    return;
+  }
+
+  const authMode = existing?.authMode === 'ed25519' ? 'ed25519' : 'bearer';
+  const token = authMode === 'bearer' ? els.manualBridgeToken.value : '';
+  const manualName = els.manualBridgeName.value.trim();
+
+  els.testSaveBridgeBtn.disabled = true;
+  setFormStatus(els.manualFormStatus, 'Testing bridge /health...');
+  try {
+    const authSigner =
+      authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    const probe = await probeBridgeHealth(httpUrl, { token, authSigner });
+
+    const effectiveName = manualName || probe.bridgeName || existing?.name || new URL(httpUrl).hostname;
+    const effectiveBridgeId = probe.bridgeId || existing?.bridgeId || undefined;
+
+    if (existing) {
+      await bridgeRegistry.updateBridge(existing.id, {
+        name: effectiveName,
+        httpUrl,
+        ...(authMode === 'bearer' ? { token } : {}),
+        ...(probe.bridgeId ? { bridgeId: probe.bridgeId } : {}),
+        ...(probe.bridgeName ? { lastSeenBridgeName: probe.bridgeName } : {}),
+      });
+    } else {
+      await bridgeRegistry.upsertBridge({
+        bridgeId: effectiveBridgeId,
+        name: effectiveName,
+        httpUrl,
+        authMode: 'bearer',
+        token,
+        enabled: true,
+        lastSeenBridgeName: probe.bridgeName || '',
+      });
+    }
+
+    if (probe.ok) {
+      setFormStatus(
+        els.manualFormStatus,
+        `Saved ${effectiveName} (/health OK${probe.agents.length ? `, ${probe.agents.length} agents` : ''}).`,
+        'ok'
+      );
+    } else {
+      setFormStatus(
+        els.manualFormStatus,
+        `Saved ${effectiveName} (health probe warning: ${probe.error}). Will retry MCP connect.`,
+        'err'
+      );
+    }
+
+    await syncMcpConfigAndConnect();
+    setTimeout(() => closeAddBridgeForm(), probe.ok ? 600 : 1400);
+  } catch (err) {
+    setFormStatus(els.manualFormStatus, err?.message || String(err), 'err');
+  } finally {
+    els.testSaveBridgeBtn.disabled = false;
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1364,8 +1790,23 @@ els.reconnectBridgeBtn.addEventListener('click', async () => {
 });
 
 els.reconnectMcpBtn.addEventListener('click', () => {
-  syncMcpConfigAndConnect({ forceReconnect: true });
+  mcpClient.reconnectAll();
 });
+
+els.toggleAddBridgeBtn.addEventListener('click', () => {
+  if (els.addBridgePanel.classList.contains('hidden')) {
+    openAddBridgeForm();
+  } else {
+    closeAddBridgeForm();
+  }
+});
+
+els.cancelAddBridgeBtn.addEventListener('click', () => closeAddBridgeForm());
+els.modePairBtn.addEventListener('click', () => setAddBridgeMode('pair'));
+els.modeManualBtn.addEventListener('click', () => setAddBridgeMode('manual'));
+els.manualBridgeUrl.addEventListener('input', updateManualUrlWarning);
+els.completePairBtn.addEventListener('click', () => handleCompletePairing());
+els.testSaveBridgeBtn.addEventListener('click', () => handleTestAndSaveManualBridge());
 
 els.detachAllBtn.addEventListener('click', async () => {
   const next = await sendBgAction('detachAll');
@@ -1417,14 +1858,17 @@ window.addEventListener('beforeunload', () => {
   mcpClient.close();
 });
 
-// Bootstrap: load persisted chat settings & timeline before opening background/MCP streams
+// Bootstrap: load persisted chat settings, timeline, and multi-bridge registry
 (async () => {
-  await Promise.all([loadChatSettings(), store.load()]);
+  await Promise.all([loadChatSettings(), store.load(), ensureDeviceIdentity().catch(() => null)]);
   renderTimeline();
   updateVoiceUi();
   connectBackgroundPort();
   const state = await sendBgAction('getState').catch(() => null);
+  await bridgeRegistry.load({ legacyBridgeSettings: state?.settings || null });
   if (state) renderBridgeState(state);
+  renderPairedBridgesList();
+  await syncMcpConfigAndConnect();
   const tabRes = await sendBgAction('getActiveTab').catch(() => null);
   if (tabRes?.tab) {
     activeTabMeta = tabRes.tab;
