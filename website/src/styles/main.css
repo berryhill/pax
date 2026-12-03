@@ -1020,6 +1020,84 @@ pre code {
   color: var(--pax-accent);
 }
 
+/* Current Setup Interactive Diagram */
+.diagram-frame {
+  border-radius: var(--pax-radius-xl);
+  border: 1px solid var(--pax-border);
+  background: #0b0f17;
+  overflow: hidden;
+  box-shadow: var(--pax-shadow-card);
+}
+
+.diagram-scroll {
+  overflow-x: auto;
+  padding: 12px;
+}
+
+.setup-svg {
+  display: block;
+  width: 100%;
+  min-width: 820px;
+  height: auto;
+}
+
+.setup-svg .diag-el {
+  transition: opacity 220ms ease;
+}
+
+.diagram-frame[data-flow="tab"] .diag-el:not([data-flows~="tab"]),
+.diagram-frame[data-flow="agents"] .diag-el:not([data-flows~="agents"]),
+.diagram-frame[data-flow="voice"] .diag-el:not([data-flows~="voice"]) {
+  opacity: 0.16;
+}
+
+.diagram-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 18px;
+  flex-wrap: wrap;
+  padding: 16px 22px;
+  border-top: 1px solid #1e293b;
+  background: #131a26;
+  color: #cbd5e1;
+}
+
+.diagram-caption {
+  margin: 0;
+  font-size: 0.88rem;
+  color: #cbd5e1;
+  max-width: 78ch;
+}
+
+.diagram-caption strong {
+  color: #f8fafc;
+}
+
+.diagram-caption code {
+  background: #0f172a;
+  border-color: #263348;
+  color: #5eead4;
+}
+
+.diagram-downloads {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.diagram-downloads .btn-secondary {
+  background: #0f172a;
+  color: #f8fafc;
+  border-color: #263348;
+}
+
+.diagram-downloads .btn-secondary:hover {
+  border-color: #2dd4bf;
+  color: #5eead4;
+}
+
 /* Surfaces & Open Expansion */
 .card-top-row {
   display: flex;

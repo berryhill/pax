@@ -47,6 +47,7 @@ function copyFile(src, dest) {
 
 const appIconSvg = path.join(designDir, 'logos', 'pax-app-icon.svg');
 const ogCardSvg = path.join(designDir, 'social', 'og-card.svg');
+const setupDiagramSvg = path.join(designDir, 'diagrams', 'pax-current-setup.svg');
 const iconsOut = path.join(designDir, 'icons');
 
 const iconSizes = [
@@ -67,6 +68,15 @@ for (const { size, name } of iconSizes) {
 const ogBytes = renderSvgToPng(ogCardSvg, path.join(designDir, 'social', 'og-card.png'), 1200);
 console.log(`Rendered design/social/og-card.png (1200x630, ${ogBytes} bytes)`);
 
+if (fs.existsSync(setupDiagramSvg)) {
+  const diagBytes = renderSvgToPng(
+    setupDiagramSvg,
+    path.join(designDir, 'diagrams', 'pax-current-setup.png'),
+    1600,
+  );
+  console.log(`Rendered design/diagrams/pax-current-setup.png (1600px wide, ${diagBytes} bytes)`);
+}
+
 // Sync website/public assets
 const copies = [
   [path.join(designDir, 'icons', 'favicon.svg'), path.join(websitePublic, 'favicon.svg')],
@@ -83,6 +93,8 @@ const copies = [
   [path.join(designDir, 'logos', 'pax-wordmark-light.svg'), path.join(websitePublic, 'brand', 'pax-wordmark-light.svg')],
   [path.join(designDir, 'logos', 'pax-app-icon.svg'), path.join(websitePublic, 'brand', 'pax-app-icon.svg')],
   [path.join(designDir, 'artwork', 'hero-orb.jpg'), path.join(websitePublic, 'images', 'hero-orb.jpg')],
+  [path.join(designDir, 'diagrams', 'pax-current-setup.svg'), path.join(websitePublic, 'diagrams', 'pax-current-setup.svg')],
+  [path.join(designDir, 'diagrams', 'pax-current-setup.png'), path.join(websitePublic, 'diagrams', 'pax-current-setup.png')],
 ];
 
 for (const [src, dest] of copies) {

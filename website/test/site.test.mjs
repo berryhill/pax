@@ -42,6 +42,8 @@ test('all SVG logo masters, exported PNG icons, artwork, and OG card exist', () 
     'icons/apple-touch-icon.png',
     'social/og-card.svg',
     'social/og-card.png',
+    'diagrams/pax-current-setup.svg',
+    'diagrams/pax-current-setup.png',
     'artwork/hero-orb.jpg',
   ];
 
@@ -70,6 +72,8 @@ test('production Vite build exists and references synced public assets', () => {
     'brand/pax-wordmark-light.svg',
     'brand/pax-app-icon.svg',
     'images/hero-orb.jpg',
+    'diagrams/pax-current-setup.svg',
+    'diagrams/pax-current-setup.png',
   ];
   for (const rel of requiredDistAssets) {
     assert.ok(fs.existsSync(path.join(distDir, rel)), `Missing built asset: dist/${rel}`);
