@@ -194,6 +194,36 @@ function initOrbStage() {
   });
 }
 
+const DIAGRAM_FLOWS = {
+  all: '<strong>Full Setup:</strong> Android &amp; Chrome stay thin clients while per-workstation <code>pax-fleet-bridge</code> instances bridge browser tabs, shared memory, MCP tools, and async <code>agy</code> / <code>Hermes</code> agents in both directions.',
+  tab: '<strong>Phone ↔ Desktop Tab:</strong> Speak on Android → signed Ed25519 MCP SSE call to <code>pax-fleet-bridge</code> → Browser Hub WebSocket (<code>/ws/extension</code>) inspects your live Chrome tab and brings full context right back into your voice conversation.',
+  agents: '<strong>You ↔ Agents (Two-Way):</strong> Dispatch tasks from Android or Chrome through <code>pax-fleet-bridge</code> to <code>agy</code>, <code>Hermes</code>, or live multi-agent rooms — when done, <code>notifications/fleet_update</code> pushes spoken results back to you automatically.',
+  voice: '<strong>Dual-Lane Voice:</strong> Lane 1 connects directly to Gemini Live (<code>BidiGenerateContent</code>) for daily low-latency speech, while optional Lane 2 routes WebRTC audio + video through <code>pipecat-server/</code> (Realtime-Venus Omni / MiniCPM-o) into the same bridge mesh.',
+};
+
+// Interactive Current Setup diagram filter
+function initSetupDiagram() {
+  const frame = document.getElementById('setup-diagram-frame');
+  const captionEl = document.getElementById('diagram-caption');
+  const tabs = document.querySelectorAll('[data-diagram-flow]');
+  if (!frame) return;
+
+  tabs.forEach((tab) => {
+    tab.addEventListener('click', () => {
+      const flow = tab.getAttribute('data-diagram-flow') || 'all';
+      frame.setAttribute('data-flow', flow);
+      if (captionEl && DIAGRAM_FLOWS[flow]) {
+        captionEl.innerHTML = DIAGRAM_FLOWS[flow];
+      }
+      tabs.forEach((item) => {
+        const active = item === tab;
+        item.classList.toggle('is-active', active);
+        item.setAttribute('aria-selected', String(active));
+      });
+    });
+  });
+}
+
 // Architecture filter tabs
 function initLaneTabs() {
   const grid = document.getElementById('lanes-grid');
@@ -276,6 +306,7 @@ function initMobileNav() {
 
 initTheme();
 initOrbStage();
+initSetupDiagram();
 initLaneTabs();
 initQuickstart();
 initSwatches();
