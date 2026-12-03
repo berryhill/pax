@@ -16,7 +16,7 @@
             <div class="status-pills">
               <span class="status-pill" id="mcpPill" title="Pax Bridge MCP SSE status">
                 <span id="mcpDot" class="dot dot-disconnected"></span>
-                <span>MCP</span>
+                <span id="mcpPillLabel">MCP</span>
               </span>
               <span class="status-pill" id="wsPill" title="Browser extension WebSocket status">
                 <span id="wsDot" class="dot dot-disconnected"></span>
@@ -126,18 +126,28 @@
           </div>
 
           <div class="field">
-            <label for="textModel">Text Chat Model</label>
-            <input
-              id="textModel"
-              type="text"
-              list="textModelPresets"
-              value="gemini-4-hydrogen"
-              placeholder="gemini-4-hydrogen"
-            />
-            <datalist id="textModelPresets">
-              <option value="gemini-4-hydrogen"></option>
-              <option value="gemini-2.5-flash"></option>
-            </datalist>
+            <div class="label-row">
+              <label for="textModelSelect">Text Chat Model</label>
+              <button id="refreshTextModelsBtn" class="btn-link" type="button">Refresh list</button>
+            </div>
+            <select id="textModelSelect">
+              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+              <option value="gemini-4-carbon">gemini-4-carbon</option>
+              <option value="gemini-4-argon">gemini-4-argon</option>
+              <option value="gemini-4-neon">gemini-4-neon</option>
+              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+              <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+              <option value="gemini-3.1-pro">gemini-3.1-pro</option>
+              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+              <option value="custom">Custom...</option>
+            </select>
+            <div id="textModelsHint" class="field-hint"></div>
+          </div>
+
+          <div id="customTextModelWrap" class="field hidden">
+            <label for="textModelCustom">Custom Text Model ID</label>
+            <input id="textModelCustom" type="text" placeholder="gemini-4-hydrogen" />
           </div>
 
           <div class="field-row">

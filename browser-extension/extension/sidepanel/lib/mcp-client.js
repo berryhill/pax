@@ -469,7 +469,7 @@ export class McpSseClient {
     token = '',
     incognito = false,
     autoReconnect = true,
-    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.1' },
+    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.2' },
     fetchImpl = null,
     onStatusChange = null,
     onFleetUpdate = null,

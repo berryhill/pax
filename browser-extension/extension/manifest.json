@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Pax Bridge Control",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Persistent Pax Side Panel with turn-based text chat, pure Gemini Live voice, and full Pax Fleet Bridge browser automation.",
   "permissions": [
     "sidePanel",

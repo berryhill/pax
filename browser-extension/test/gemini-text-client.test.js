@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   DEFAULT_TEXT_MODEL,
+  fetchAvailableTextModels,
+  filterAndSortGeminiTextModels,
   formatActiveTabContextPrompt,
   runTurnBasedChat,
 } from '../extension/sidepanel/lib/gemini-text-client.js';
@@ -221,4 +223,60 @@ test('globalThis.fetch receiver guard: McpSseClient and runTurnBasedChat bind fe
   } finally {
     globalThis.fetch = originalFetch;
   }
+});
+
+test('filterAndSortGeminiTextModels keeps Gemini 2.5+ generateContent models and pins gemini-4-hydrogen first', () => {
+  const models = filterAndSortGeminiTextModels([
+    { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-1.5-pro', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-2.5-flash-native-audio-preview-12-2025', supportedGenerationMethods: ['bidiGenerateContent'] },
+    { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-4-carbon', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/gemini-3.1-flash-live-preview', supportedGenerationMethods: ['generateContent'] },
+    { name: 'models/text-embedding-004', supportedGenerationMethods: ['embedContent'] },
+    { name: 'models/gemini-2.5-flash-tts', supportedGenerationMethods: ['generateContent'] },
+  ]);
+
+  assert.deepEqual(
+    models.map((m) => m.id),
+    [
+      'gemini-4-hydrogen',
+      'gemini-4-carbon',
+      'gemini-3.8-flash',
+      'gemini-3.5-flash-lite',
+      'gemini-2.5-flash',
+    ]
+  );
+});
+
+test('fetchAvailableTextModels fetches and filters v1beta/models cleanly', async () => {
+  let calledUrl = '';
+  const res = await fetchAvailableTextModels({
+    apiKey: 'list-key',
+    fetchImpl: async (url) => {
+      calledUrl = url;
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            models: [
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+            ],
+          }),
+      };
+    },
+  });
+
+  assert.match(calledUrl, /\/models\?pageSize=100&key=list-key$/);
+  assert.equal(res.ok, true);
+  assert.deepEqual(
+    res.models.map((m) => m.id),
+    ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
+  );
 });

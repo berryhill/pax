@@ -7,9 +7,16 @@ import { ConversationStore } from './lib/conversation-store.js';
 import { renderMarkdownSafe } from './lib/markdown.js';
 import {
   DEFAULT_TEXT_MODEL,
+  TEXT_MODEL_PRESETS,
+  fetchAvailableTextModels,
   formatActiveTabContextPrompt,
   runTurnBasedChat,
 } from './lib/gemini-text-client.js';
+import {
+  LOCAL_BROWSER_TOOL_NAMES,
+  buildEffectiveGeminiTools,
+  executeLocalBrowserTool,
+} from './lib/local-browser-tools.js';
 import {
   DEFAULT_LIVE_MODEL,
   DEFAULT_LIVE_VOICE,
@@ -19,26 +26,35 @@ import {
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const CHAT_SETTINGS_STORAGE_KEY = 'paxSidePanelSettings';
+const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
 const CHAT_SETTINGS_VERSION = 2;
 const LEGACY_DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
 
 const TEXT_SYSTEM_PROMPT = [
-  'You are Pax, a crisp, helpful personal AI assistant running inside the user\'s Chrome Side Panel.',
-  'You are connected to Pax Fleet Bridge MCP tools (browser automation, fleet agent dispatch, web search, memory, and skills).',
-  'Use MCP tools whenever helpful to inspect pages, interact with the browser, search, or dispatch multi-step tasks to fleet agents.',
-  'Keep responses clear, concise, and formatted cleanly with markdown when appropriate.',
+  'You are Pax, a concise, capable personal AI assistant running inside the user\'s Chrome Side Panel with full parity to Pax on Android.',
+  'You have direct browser control (`browser_status`, `browser_inspect`, `browser_command`) plus Pax Fleet Bridge MCP tools (fleet agents `dispatch_task`/`check_status`/`list_agents`, live rooms `room_manage`/`room_send`, web & Reddit search, skills, and shared memory `remember_fact`/`recall_memory`).',
+  'Browser control rules:',
+  '- ALWAYS use `browser_command` directly when asked to open tabs (`method="tabs.create"`, `params=\'{"url":"https://...","active":true}\'`), navigate (`tabs.navigate`), list/focus/close tabs, click (`dom.click`), type (`dom.type`), evaluate JS (`page.eval`), or take screenshots (`tabs.screenshot`).',
+  '- Use `browser_inspect` to read the active tab text and interactive selectors.',
+  '- Never claim you lack browser control tools — you ALWAYS have them in this extension.',
+  'Fleet rules:',
+  '- For multi-step coding, research, or command execution, call `dispatch_task(agent, prompt)` directly to the requested agent.',
+  '- Keep responses crisp, direct, and cleanly formatted in markdown.',
 ].join('\n');
 
 const VOICE_SYSTEM_PROMPT = [
-  'You are Pax, a concise, natural voice assistant running inside the user\'s Chrome Side Panel with Pax Fleet Bridge MCP tools.',
-  'Speaking style: keep every response crisp, direct, and conversational — designed to be spoken aloud.',
-  'Never read markdown symbols, code fences, brackets, or raw URLs aloud unless asked.',
-  'When a [Fleet update ...] message arrives, summarize the update naturally in one or two brief spoken sentences.',
+  'You are Pax, a concise, natural voice agent running inside the user\'s Chrome Side Panel with full parity to Pax on Android — including direct browser control (`browser_command`, `browser_inspect`, `browser_status`), local MCP tools, memory, and multi-agent fleet capabilities (`dispatch_task`, `check_status`, live rooms).',
+  'Speaking & tool rules:',
+  '- Keep every response crisp, direct, and conversational — designed to be spoken aloud. Never read markdown, code fences, brackets, or raw URLs aloud unless asked.',
+  '- Use `browser_command` immediately when asked to open tabs, navigate, click, type, or inspect pages — never say you lack browser tools.',
+  '- For multi-step coding, research, or command execution, call `dispatch_task(agent, prompt)` directly to the requested agent, confirm briefly, and wait for the automatic fleet update.',
+  '- When a [Fleet update ...] message arrives, summarize it naturally in one or two brief spoken sentences.',
 ].join('\n');
 
 const els = {
   headerOrb: document.getElementById('headerOrb'),
   mcpDot: document.getElementById('mcpDot'),
+  mcpPillLabel: document.getElementById('mcpPillLabel'),
   wsDot: document.getElementById('wsDot'),
   mcpPill: document.getElementById('mcpPill'),
   wsPill: document.getElementById('wsPill'),
@@ -67,7 +83,11 @@ const els = {
 
   // Chat & voice settings
   geminiApiKey: document.getElementById('geminiApiKey'),
-  textModel: document.getElementById('textModel'),
+  textModelSelect: document.getElementById('textModelSelect'),
+  textModelCustom: document.getElementById('textModelCustom'),
+  customTextModelWrap: document.getElementById('customTextModelWrap'),
+  refreshTextModelsBtn: document.getElementById('refreshTextModelsBtn'),
+  textModelsHint: document.getElementById('textModelsHint'),
   liveModelSelect: document.getElementById('liveModelSelect'),
   liveModelCustom: document.getElementById('liveModelCustom'),
   customLiveModelWrap: document.getElementById('customLiveModelWrap'),
@@ -110,6 +130,8 @@ let isVoiceSpeaking = false;
 
 let chatSettingsDirty = false;
 let chatSettingsAutoSaveTimer = null;
+let availableTextModels = TEXT_MODEL_PRESETS.map((id) => ({ id, displayName: id }));
+let lastModelsFetchKey = '';
 
 let chatSettings = {
   settingsVersion: CHAT_SETTINGS_VERSION,
@@ -394,13 +416,15 @@ const mcpClient = new McpSseClient({
 function renderMcpStatus(mcpState) {
   const status = mcpState?.status || 'disconnected';
   els.mcpDot.className = `dot dot-${status}`;
+  const toolCount = mcpState?.toolCount || 0;
+  els.mcpPillLabel.textContent = status === 'connected' && toolCount > 0 ? `MCP ${toolCount}` : 'MCP';
   els.mcpPill.title = mcpState?.lastError
     ? `MCP SSE (${status}): ${mcpState.lastError}`
-    : `MCP SSE (${status}) — ${mcpState?.toolCount || 0} tools`;
+    : `MCP SSE (${status}) — ${toolCount} tools`;
 
   if (status === 'connected') {
     const srv = mcpState.serverName ? ` (${mcpState.serverName})` : '';
-    els.mcpStatusText.textContent = `MCP SSE: connected${srv} • ${mcpState.toolCount} tools`;
+    els.mcpStatusText.textContent = `MCP SSE: connected${srv} • ${toolCount} tools`;
   } else if (status === 'connecting') {
     els.mcpStatusText.textContent = `MCP SSE: connecting to ${mcpState.httpUrl}...`;
   } else if (mcpState?.lastError) {
@@ -419,6 +443,53 @@ function syncMcpConfigAndConnect({ forceReconnect = false } = {}) {
   if (httpUrl && (forceReconnect || changed || mcpClient.status === 'disconnected')) {
     mcpClient.connect();
   }
+}
+
+async function ensureMcpReady(timeoutMs = 3500) {
+  syncMcpConfigAndConnect();
+  if (mcpClient.isConnected || !mcpClient.httpUrl) {
+    return mcpClient.isConnected;
+  }
+  try {
+    const connectAttempt = mcpClient.connect();
+    await Promise.race([
+      connectAttempt,
+      new Promise((resolve) => setTimeout(resolve, timeoutMs)),
+    ]);
+  } catch {
+    // Non-fatal: local browser tools still remain available
+  }
+  return mcpClient.isConnected;
+}
+
+async function executeUnifiedToolCall({ name, args }) {
+  const mcpHasTool =
+    mcpClient.isConnected && mcpClient.tools.some((tool) => tool && tool.name === name);
+
+  if (mcpHasTool) {
+    try {
+      const mcpRes = await mcpClient.callTool(name, args);
+      if (
+        mcpRes.isError &&
+        LOCAL_BROWSER_TOOL_NAMES.has(name) &&
+        /no browser|not connected|offline|timeout/i.test(mcpRes.text || '')
+      ) {
+        return await executeLocalBrowserTool(name, args, sendBgAction);
+      }
+      return mcpRes;
+    } catch (err) {
+      if (LOCAL_BROWSER_TOOL_NAMES.has(name)) {
+        return await executeLocalBrowserTool(name, args, sendBgAction);
+      }
+      throw err;
+    }
+  }
+
+  if (LOCAL_BROWSER_TOOL_NAMES.has(name)) {
+    return await executeLocalBrowserTool(name, args, sendBgAction);
+  }
+
+  return await mcpClient.callTool(name, args);
 }
 
 // ---------------------------------------------------------------------------
@@ -523,7 +594,7 @@ const liveClient = new GeminiLiveClient({
       status: 'running',
     });
     try {
-      const result = await mcpClient.callTool(name, args);
+      const result = await executeUnifiedToolCall({ name, args });
       store.updateMessage(chip.id, {
         status: result.isError ? 'error' : 'done',
         toolResult: result.response,
@@ -543,7 +614,10 @@ const liveClient = new GeminiLiveClient({
     }
   },
   onError: (err) => {
-    showBanner(`Voice error: ${err?.message || String(err)}`, { level: 'error' });
+    const msg = `Voice error: ${err?.message || String(err)}`;
+    showBanner(msg, { level: 'error' });
+    store.addMessage({ role: 'system', mode: 'system', text: msg, isError: true });
+    store.save();
   },
   onClose: ({ code, reason, intentional }) => {
     micCapture.stop();
@@ -556,10 +630,16 @@ const liveClient = new GeminiLiveClient({
     }
     if (!intentional) {
       const detail = reason ? ` (${code}: ${reason})` : ` (code ${code})`;
+      const isErr = code !== 1000;
+      const msg = `Live voice ended${detail}. Returned to text chat.`;
+      if (isErr) {
+        showBanner(msg, { level: 'error' });
+      }
       store.addMessage({
         role: 'system',
         mode: 'system',
-        text: `Live voice ended${detail}. Returned to text chat.`,
+        text: msg,
+        isError: isErr,
       });
       store.save();
     }
@@ -628,26 +708,37 @@ async function startVoiceSession() {
     if (err?.code === 'MIC_PERMISSION_REQUIRED') {
       pendingVoiceAfterMicGrant = true;
       showBanner('Grant microphone access in the opened tab to start voice.', { level: 'warn' });
+      store.addMessage({
+        role: 'system',
+        mode: 'system',
+        text: 'Opening microphone permission tab — allow access to start Live voice automatically.',
+      });
+      store.save();
       chrome.tabs.create({
         url: chrome.runtime.getURL('sidepanel/mic-permission.html'),
         active: true,
       });
       return;
     }
-    showBanner(`Microphone error: ${err?.message || String(err)}`, { level: 'error' });
+    const errMsg = `Microphone error: ${err?.message || String(err)}`;
+    showBanner(errMsg, { level: 'error' });
+    store.addMessage({ role: 'system', mode: 'system', text: errMsg, isError: true });
+    store.save();
     return;
   }
 
   try {
+    await ensureMcpReady();
     const systemInstruction = await buildSystemPrompt({ voice: true });
     const historyTurns = store.toGeminiHistory({ maxTurns: 16 });
+    const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
 
     await liveClient.connect({
       apiKey: chatSettings.geminiApiKey,
       model: chatSettings.liveModel,
       voiceName: chatSettings.voiceName,
       systemInstruction,
-      tools: mcpClient.geminiTools,
+      tools: effectiveTools,
       historyTurns,
     });
 
@@ -661,7 +752,10 @@ async function startVoiceSession() {
   } catch (err) {
     micCapture.stop();
     playbackQueue.interrupt();
-    showBanner(`Could not start Live voice: ${err?.message || String(err)}`, { level: 'error' });
+    const errMsg = `Could not start Live voice: ${err?.message || String(err)}`;
+    showBanner(errMsg, { level: 'error' });
+    store.addMessage({ role: 'system', mode: 'system', text: errMsg, isError: true });
+    store.save();
     updateVoiceUi();
   }
 }
@@ -754,14 +848,16 @@ async function handleSendMessage() {
   renderTimeline();
 
   try {
+    await ensureMcpReady();
     const systemInstruction = await buildSystemPrompt({ voice: false });
+    const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
     const result = await runTurnBasedChat({
       apiKey: chatSettings.geminiApiKey,
       model: chatSettings.textModel,
       systemInstruction,
       history: priorHistory,
       userMessage: text,
-      tools: mcpClient.geminiTools,
+      tools: effectiveTools,
       signal: textAbortController.signal,
       onToolCall: async ({ name, args }) => {
         const chip = store.addMessage({
@@ -772,7 +868,7 @@ async function handleSendMessage() {
           status: 'running',
         });
         try {
-          const toolRes = await mcpClient.callTool(name, args);
+          const toolRes = await executeUnifiedToolCall({ name, args });
           store.updateMessage(chip.id, {
             status: toolRes.isError ? 'error' : 'done',
             toolResult: toolRes.response,
@@ -835,10 +931,88 @@ function autoResizeInput() {
 // ---------------------------------------------------------------------------
 // Settings & Bridge Controls (Full Popup Parity)
 // ---------------------------------------------------------------------------
+function renderTextModelDropdown(selectedModel) {
+  const select = els.textModelSelect;
+  const knownIds = new Set();
+  const options = [];
+
+  for (const item of availableTextModels) {
+    const id = typeof item === 'string' ? item : item?.id;
+    if (!id || knownIds.has(id)) continue;
+    knownIds.add(id);
+    options.push({ id, label: id });
+  }
+
+  for (const preset of TEXT_MODEL_PRESETS) {
+    if (!knownIds.has(preset)) {
+      knownIds.add(preset);
+      options.push({ id: preset, label: preset });
+    }
+  }
+
+  select.textContent = '';
+  for (const opt of options) {
+    const el = document.createElement('option');
+    el.value = opt.id;
+    el.textContent = opt.label;
+    select.appendChild(el);
+  }
+  const customOpt = document.createElement('option');
+  customOpt.value = 'custom';
+  customOpt.textContent = 'Custom...';
+  select.appendChild(customOpt);
+
+  const target = (selectedModel || DEFAULT_TEXT_MODEL).trim() || DEFAULT_TEXT_MODEL;
+  if (knownIds.has(target)) {
+    select.value = target;
+    els.customTextModelWrap.classList.add('hidden');
+  } else {
+    select.value = 'custom';
+    els.textModelCustom.value = target;
+    els.customTextModelWrap.classList.remove('hidden');
+  }
+}
+
+async function refreshAvailableTextModels({ force = false } = {}) {
+  const apiKey = (els.geminiApiKey.value || chatSettings.geminiApiKey || '').trim();
+  if (!apiKey) {
+    els.textModelsHint.textContent = 'Showing Gemini 2.5+ presets (add API key to load live list)';
+    return;
+  }
+  if (!force && lastModelsFetchKey === apiKey) return;
+
+  els.refreshTextModelsBtn.disabled = true;
+  els.textModelsHint.textContent = 'Loading available Gemini 2.5+ models...';
+  try {
+    const res = await fetchAvailableTextModels({ apiKey });
+    if (res.ok && res.models.length > 0) {
+      lastModelsFetchKey = apiKey;
+      availableTextModels = res.models;
+      await chrome.storage.local.set({ [TEXT_MODELS_CACHE_KEY]: res.models }).catch(() => {});
+      renderTextModelDropdown(chatSettings.textModel);
+      els.textModelsHint.textContent = `Loaded ${res.models.length} Gemini 2.5+ models from API`;
+    } else {
+      els.textModelsHint.textContent = res.error
+        ? `Using presets (ListModels: ${res.error})`
+        : 'Using built-in Gemini 2.5+ presets';
+    }
+  } finally {
+    els.refreshTextModelsBtn.disabled = false;
+  }
+}
+
 async function loadChatSettings() {
   let needsMigrationSave = false;
   try {
-    const stored = await chrome.storage.local.get(CHAT_SETTINGS_STORAGE_KEY);
+    const stored = await chrome.storage.local.get([
+      CHAT_SETTINGS_STORAGE_KEY,
+      TEXT_MODELS_CACHE_KEY,
+    ]);
+    const cachedModels = stored?.[TEXT_MODELS_CACHE_KEY];
+    if (Array.isArray(cachedModels) && cachedModels.length > 0) {
+      availableTextModels = cachedModels;
+    }
+
     const saved = stored?.[CHAT_SETTINGS_STORAGE_KEY] || {};
     const savedVersion = Number(saved.settingsVersion || 0);
     let textModel =
@@ -876,7 +1050,7 @@ async function loadChatSettings() {
 
   chatSettingsDirty = false;
   els.geminiApiKey.value = chatSettings.geminiApiKey;
-  els.textModel.value = chatSettings.textModel;
+  renderTextModelDropdown(chatSettings.textModel);
   els.voiceName.value = chatSettings.voiceName;
   els.memorySync.checked = chatSettings.memorySync;
 
@@ -890,11 +1064,14 @@ async function loadChatSettings() {
   }
 
   if (!chatSettings.geminiApiKey) {
+    els.textModelsHint.textContent = 'Showing Gemini 2.5+ presets (add API key to load live list)';
     showBanner('Add your Gemini API key in Bridge / Settings to start chatting or using voice.', {
       level: 'warn',
       actionLabel: 'Configure',
       onAction: () => switchTab('settings'),
     });
+  } else {
+    refreshAvailableTextModels();
   }
 }
 
@@ -905,15 +1082,21 @@ async function saveChatSettings({ showIndicator = true } = {}) {
   }
   chatSettingsDirty = false;
 
+  const selectedText =
+    els.textModelSelect.value === 'custom'
+      ? els.textModelCustom.value.trim() || DEFAULT_TEXT_MODEL
+      : els.textModelSelect.value || DEFAULT_TEXT_MODEL;
+
   const selectedLive =
     els.liveModelSelect.value === 'custom'
       ? els.liveModelCustom.value.trim() || DEFAULT_LIVE_MODEL
       : els.liveModelSelect.value;
 
+  const prevApiKey = chatSettings.geminiApiKey;
   chatSettings = {
     settingsVersion: CHAT_SETTINGS_VERSION,
     geminiApiKey: els.geminiApiKey.value.trim(),
-    textModel: els.textModel.value.trim() || DEFAULT_TEXT_MODEL,
+    textModel: selectedText,
     liveModel: selectedLive,
     voiceName: els.voiceName.value || DEFAULT_LIVE_VOICE,
     memorySync: Boolean(els.memorySync.checked),
@@ -927,6 +1110,9 @@ async function saveChatSettings({ showIndicator = true } = {}) {
 
   if (chatSettings.geminiApiKey) {
     showBanner('');
+    if (chatSettings.geminiApiKey !== prevApiKey) {
+      refreshAvailableTextModels({ force: true });
+    }
   }
   syncMcpConfigAndConnect();
 }
@@ -1113,13 +1299,23 @@ els.endVoiceBtn.addEventListener('click', () => {
   stopVoiceSession();
 });
 
+els.textModelSelect.addEventListener('change', () => {
+  const isCustom = els.textModelSelect.value === 'custom';
+  els.customTextModelWrap.classList.toggle('hidden', !isCustom);
+  saveChatSettings({ showIndicator: true });
+});
+
+els.refreshTextModelsBtn.addEventListener('click', () => {
+  refreshAvailableTextModels({ force: true });
+});
+
 els.liveModelSelect.addEventListener('change', () => {
   const isCustom = els.liveModelSelect.value === 'custom';
   els.customLiveModelWrap.classList.toggle('hidden', !isCustom);
   scheduleChatSettingsAutoSave();
 });
 
-for (const input of [els.geminiApiKey, els.textModel, els.liveModelCustom]) {
+for (const input of [els.geminiApiKey, els.textModelCustom, els.liveModelCustom]) {
   input.addEventListener('input', scheduleChatSettingsAutoSave);
 }
 for (const control of [els.voiceName, els.memorySync]) {

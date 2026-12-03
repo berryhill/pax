@@ -211,6 +211,14 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           maxElements: message.maxElements ?? 35,
           maxTextChars: message.maxTextChars ?? 3500,
         });
+      case 'executeLocalCommand': {
+        const method = String(message.method || '').trim();
+        if (!method) {
+          return { error: 'executeLocalCommand requires a method string' };
+        }
+        const result = await commandRouter.dispatch(method, message.params || {});
+        return { result };
+      }
       case 'micPermissionGranted':
         broadcastToUiPorts({ type: 'micPermissionGranted' });
         return { ok: true };

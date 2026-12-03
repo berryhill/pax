@@ -450,6 +450,31 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
       }
       if (msg.method === 'Fetch.requestPaused' && msg.sessionId === sessionId) {
         const { requestId, request } = msg.params;
+
+        // Handle live ListModels dropdown fetch
+        if (request.method === 'GET' && request.url.includes('/v1beta/models')) {
+          const modelsPayload = {
+            models: [
+              { name: 'models/gemini-2.0-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-2.5-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.5-flash-lite', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-3.8-flash', supportedGenerationMethods: ['generateContent'] },
+              { name: 'models/gemini-4-hydrogen', supportedGenerationMethods: ['generateContent'] },
+            ],
+          };
+          callCdp(
+            'Fetch.fulfillRequest',
+            {
+              requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+              body: Buffer.from(JSON.stringify(modelsPayload)).toString('base64'),
+            },
+            sessionId
+          ).catch(() => {});
+          return;
+        }
+
         const reqBody = request.postData ? JSON.parse(request.postData) : null;
         geminiRequests.push({ url: request.url, body: reqBody });
 
@@ -508,8 +533,9 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
         'Runtime.evaluate',
         {
           expression: `({
-            textModel: document.getElementById('textModel')?.value,
+            textModel: document.getElementById('textModelSelect')?.value,
             mcpStatus: document.getElementById('mcpStatusText')?.textContent,
+            mcpPillLabel: document.getElementById('mcpPillLabel')?.textContent,
           })`,
           returnByValue: true,
         },
@@ -521,6 +547,7 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
 
     assert.equal(initialState.textModel, 'gemini-4-hydrogen');
     assert.match(initialState.mcpStatus, /MCP SSE: connected \(e2e-bridge\) • 1 tools/);
+    assert.equal(initialState.mcpPillLabel, 'MCP 1');
     assert.equal(runtimeExceptions.length, 0);
 
     // Paste API key WITHOUT clicking Save (verifies auto-save on input/send!), type message, press Enter
@@ -544,6 +571,7 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
                 timelineText: text,
                 bannerHidden: document.getElementById('chatBanner')?.classList.contains('hidden'),
                 sendDisabled: document.getElementById('sendBtn')?.disabled,
+                dropdownOptions: Array.from(document.getElementById('textModelSelect')?.options || []).map((o) => o.value),
               };
             }
           }
@@ -567,6 +595,11 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
     assert.equal(outcome.bannerHidden, true);
     assert.equal(outcome.sendDisabled, false);
     assert.equal(runtimeExceptions.length, 0);
+    assert.ok(outcome.dropdownOptions.includes('gemini-4-hydrogen'));
+    assert.ok(outcome.dropdownOptions.includes('gemini-3.8-flash'));
+    assert.ok(outcome.dropdownOptions.includes('gemini-3.5-flash-lite'));
+    assert.ok(outcome.dropdownOptions.includes('gemini-2.5-flash'));
+    assert.equal(outcome.dropdownOptions.includes('gemini-2.0-flash'), false);
 
     // Confirm real Chrome sent requests to gemini-4-hydrogen with valid non-empty schemas
     assert.equal(geminiRequests.length, 2);
