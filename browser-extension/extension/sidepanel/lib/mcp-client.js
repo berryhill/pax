@@ -427,6 +427,7 @@ export async function syncContextTurns({
   token = '',
   authSigner = null,
   sessionId = 'browser-sidepanel',
+  source = 'chrome',
   turns = [],
   enabled = true,
   fetchImpl = globalThis.fetch,
@@ -448,13 +449,18 @@ export async function syncContextTurns({
 
   if (normalizedTurns.length === 0) return { ok: false, skipped: 'empty' };
 
+  const cleanSource = String(source || 'chrome').trim() || 'chrome';
   const url = `${base}/api/v1/context/turns`;
   const bodyStr = JSON.stringify({
     session_id: sessionId,
+    source: cleanSource,
     turns: normalizedTurns,
   });
 
-  const headers = { 'Content-Type': 'application/json' };
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Pax-Client': cleanSource,
+  };
   if (typeof authSigner === 'function') {
     const signed = await authSigner({ method: 'POST', url, body: bodyStr });
     Object.assign(headers, signed);
@@ -490,7 +496,8 @@ export class McpSseClient {
     bridgeName = '',
     incognito = false,
     autoReconnect = true,
-    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.2' },
+    clientSource = 'chrome',
+    clientInfo = { name: 'pax-chrome-sidepanel', version: '0.5.3' },
     fetchImpl = null,
     onStatusChange = null,
     onFleetUpdate = null,
@@ -503,6 +510,7 @@ export class McpSseClient {
     this.bridgeName = String(bridgeName || '');
     this.incognito = Boolean(incognito);
     this.autoReconnect = Boolean(autoReconnect);
+    this.clientSource = String(clientSource || 'chrome').trim() || 'chrome';
     this.clientInfo = clientInfo;
     this.fetchImpl = fetchImpl;
 
@@ -514,6 +522,7 @@ export class McpSseClient {
     this.lastError = null;
     this.authError = false;
     this.endpointPath = null;
+    this.sessionId = null;
     this.instructions = '';
     this.serverInfo = null;
     this.tools = [];
@@ -565,6 +574,9 @@ export class McpSseClient {
     } else if (this.token) {
       headers.Authorization = `Bearer ${this.token}`;
     }
+    if (this.clientSource) {
+      headers['X-Pax-Client'] = this.clientSource;
+    }
     if (this.incognito) {
       headers['x-fleet-incognito'] = '1';
     }
@@ -614,6 +626,7 @@ export class McpSseClient {
   async _connectInternal() {
     this._abortActiveStream();
     this.endpointPath = null;
+    this.sessionId = null;
     this.authError = false;
     this._emitStatus('connecting', null);
 
@@ -683,6 +696,12 @@ export class McpSseClient {
 
     try {
       this.endpointPath = await endpointPromise;
+      try {
+        const parsedEp = new URL(this.endpointPath, 'http://pax.local');
+        this.sessionId = parsedEp.searchParams.get('session_id') || null;
+      } catch {
+        this.sessionId = null;
+      }
 
       const initResult = await this.rpc('initialize', {
         protocolVersion: '2024-11-05',
@@ -757,6 +776,7 @@ export class McpSseClient {
       if (this._abortController === ac) {
         this._abortController = null;
         this.endpointPath = null;
+        this.sessionId = null;
         this._rejectAllPending(new Error('MCP SSE connection closed'));
         if (!this._closed) {
           this._emitStatus('disconnected', 'MCP stream closed; reconnecting...');
@@ -956,6 +976,7 @@ export class McpSseClient {
     this._clearReconnectTimer();
     this._abortActiveStream();
     this.endpointPath = null;
+    this.sessionId = null;
     this._emitStatus('disconnected', null);
   }
 }

@@ -36,7 +36,7 @@ from .device_registry import DeviceRegistry, PairedDevice
 from .identity import load_or_create_bridge_identity
 from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
-from .memory import Memory
+from .memory import DEFAULT_SOURCE, Memory, normalize_source
 from .pairing import (
     error_status_for_code,
     format_protocol_error,
@@ -539,13 +539,19 @@ MEMORY_TOOLS = [
         (
             'recall_memory',
             (
-                'Search bridge voice memory or read turns from the current or prior call. '
-                'Pass session_id="current" with order="asc" to read THIS ongoing call from turn 1 (including the opening monologue), '
-                'or pass query="..." to keyword-search across saved facts and transcripts.'
+                'Search shared Pax memory or read turns from this or another device\'s conversation (phone or chrome). '
+                'Pass session_id="current" with order="asc" to read THIS ongoing session from turn 1, '
+                'source="phone" or source="chrome" to inspect another channel\'s separate conversation, '
+                'or query="..." to keyword-search across all channels and saved facts.'
             ),
             {
                 'query': {'type': 'string', 'description': 'Optional keyword substring filter.'},
-                'session_id': {'type': 'string', 'description': 'Optional session_id, or "current" for THIS active call.'},
+                'session_id': {'type': 'string', 'description': 'Optional session_id, or "current" for THIS active session.'},
+                'source': {
+                    'type': 'string',
+                    'enum': ['all', 'phone', 'chrome'],
+                    'description': 'Optional channel filter: "all" (default, searches both phone and chrome), "phone", or "chrome".',
+                },
                 'order': {'type': 'string', 'enum': ['asc', 'desc'], 'description': 'Chronological order: "asc" (oldest first, best for reading a session from turn 1) or "desc" (newest first).'},
                 'limit': {'type': 'integer', 'description': 'Max records to return (1-80, default 25).'},
             },
@@ -1001,6 +1007,21 @@ async def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> PairedDevic
     )
 
 
+def _resolve_client_source(
+    raw: str | None = None,
+    *,
+    client_name: str | None = None,
+    session_id: str | None = None,
+) -> str:
+    if raw and str(raw).strip():
+        return normalize_source(raw)
+    if client_name and str(client_name).strip():
+        return normalize_source(client_name)
+    if session_id and str(session_id).startswith("browser-"):
+        return "chrome"
+    return DEFAULT_SOURCE
+
+
 def _format_caller_identity(
     device: PairedDevice | None,
     *,
@@ -1037,8 +1058,9 @@ def create_app(
     auth_verifier = BridgeAuthVerifier(cfg=base_cfg, registry=device_registry)
     bridge_display_name = resolve_bridge_name(base_cfg)
     session_incognito: dict[str, bool] = {}
-    pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, str], RoomManager]] = {}
-    warm_sessions: dict[tuple[str, int], tuple[str, float]] = {}
+    session_source: dict[str, str] = {}
+    pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, tuple[str, str] | str], RoomManager]] = {}
+    warm_sessions: dict[tuple[str, int, str], tuple[str, float]] = {}
 
     sessions = SseSessionRegistry()
     skills = SkillRegistry(list(cfg.skill_dirs))
@@ -1101,7 +1123,7 @@ def create_app(
             result.append(entry)
         return result
 
-    def _get_pool(sid: str, private: bool) -> tuple[JobManager, dict[str, str], RoomManager, int]:
+    def _get_pool(sid: str, private: bool) -> tuple[JobManager, dict[str, tuple[str, str] | str], RoomManager, int]:
         eff = current_cfg()
         enabled, epoch = memory.settings(namespace)
         ephemeral = private or not enabled
@@ -1112,19 +1134,76 @@ def create_app(
                 hermes_session=None if ephemeral else f"{eff.hermes_session}-e{epoch}",
                 hermes_doer_session=None if ephemeral else f"{eff.hermes_doer_session}-e{epoch}",
             )
-            origins: dict[str, str] = {}
+            origins: dict[str, tuple[str, str] | str] = {}
+
+            async def _deliver_to_targets(
+                message: dict[str, Any],
+                *,
+                target_sid: str,
+                target_source: str,
+                strict_owner: bool,
+                allow_cross_channel_fallback: bool,
+            ) -> int:
+                if strict_owner:
+                    q = sessions.get(target_sid)
+                    if q is not None:
+                        await q.put(message)
+                        return 1
+                    return 0
+
+                # 1. Deliver strictly to the originating SSE session when it is still live
+                # so concurrent phone and Chrome conversations never interrupt each other.
+                if (
+                    target_sid
+                    and target_sid in session_incognito
+                    and not session_incognito[target_sid]
+                ):
+                    q = sessions.get(target_sid)
+                    if q is not None:
+                        await q.put(message)
+                        return 1
+
+                # 2. Origin disconnected/reconnected: prefer active non-incognito sessions on the same channel
+                delivered = 0
+                same_channel_targets = [
+                    t
+                    for t, is_incog in list(session_incognito.items())
+                    if not is_incog and session_source.get(t, DEFAULT_SOURCE) == target_source
+                ]
+                for t in same_channel_targets:
+                    q = sessions.get(t)
+                    if q is not None:
+                        await q.put(message)
+                        delivered += 1
+                if delivered > 0 or not allow_cross_channel_fallback:
+                    return delivered
+
+                # 3. Last-resort fallback: deliver to any active non-incognito session so completed jobs aren't lost
+                for t, is_incog in list(session_incognito.items()):
+                    if not is_incog:
+                        q = sessions.get(t)
+                        if q is not None:
+                            await q.put(message)
+                            delivered += 1
+                return delivered
 
             async def notify(message: dict[str, Any]) -> None:
                 if memory.settings(namespace)[1] != epoch:
                     return
                 data = message["params"]
-                origin_sid = origins.pop(data["job_id"], "")
+                raw_origin = origins.pop(data["job_id"], ("", DEFAULT_SOURCE))
+                if isinstance(raw_origin, tuple):
+                    origin_sid, origin_source = raw_origin
+                else:
+                    origin_sid = str(raw_origin or "")
+                    origin_source = session_source.get(origin_sid, DEFAULT_SOURCE)
                 if not ephemeral:
                     memory.put(
                         namespace,
                         origin_sid,
                         "agent_summary",
                         f"[Result {data.get('handle', '')} <- {data['agent']}] {data['summary']}".replace("  ", " "),
+                        source=origin_source,
                     )
                     memory.put(
                         namespace,
@@ -1143,21 +1222,23 @@ def create_app(
                             }
                         ),
                         data["job_id"],
+                        source=origin_source,
                     )
                 outgoing_params = dict(data)
                 outgoing_params.setdefault("bridge_id", identity.bridge_id)
                 outgoing_params.setdefault("bridge_name", bridge_display_name)
+                outgoing_params.setdefault("source", origin_source)
                 outgoing_message = {
                     **message,
                     "params": outgoing_params,
                 }
-                delivered_count = 0
-                for target, is_incog in list(session_incognito.items()):
-                    if (ephemeral and target == sid) or (not ephemeral and not is_incog):
-                        target_queue = sessions.get(target)
-                        if target_queue is not None:
-                            await target_queue.put(outgoing_message)
-                            delivered_count += 1
+                delivered_count = await _deliver_to_targets(
+                    outgoing_message,
+                    target_sid=sid if ephemeral else origin_sid,
+                    target_source=origin_source,
+                    strict_owner=ephemeral,
+                    allow_cross_channel_fallback=not ephemeral,
+                )
                 if delivered_count > 0:
                     pool_entry = pools.get(key)
                     if pool_entry is not None:
@@ -1171,8 +1252,10 @@ def create_app(
                 raw_params = dict(message.get("params") or {})
                 is_private_room = bool(raw_params.pop("private", ephemeral))
                 owner_sid = str(raw_params.pop("owner_session_id", sid) or sid)
+                owner_source = session_source.get(owner_sid, DEFAULT_SOURCE)
                 raw_params.setdefault("bridge_id", identity.bridge_id)
                 raw_params.setdefault("bridge_name", bridge_display_name)
+                raw_params.setdefault("source", owner_source)
                 outgoing = {
                     "jsonrpc": "2.0",
                     "method": message.get("method"),
@@ -1189,16 +1272,15 @@ def create_app(
                         owner_sid,
                         "agent_summary",
                         f"[Room {raw_params.get('room_id')} #{raw_params.get('seq')} <- {raw_params.get('speaker')}] {raw_params.get('text', '')}",
+                        source=owner_source,
                     )
-                for target, is_incog in list(session_incognito.items()):
-                    if (ephemeral or is_private_room) and target == owner_sid:
-                        target_queue = sessions.get(target)
-                        if target_queue is not None:
-                            await target_queue.put(outgoing)
-                    elif not ephemeral and not is_private_room and not is_incog:
-                        target_queue = sessions.get(target)
-                        if target_queue is not None:
-                            await target_queue.put(outgoing)
+                await _deliver_to_targets(
+                    outgoing,
+                    target_sid=owner_sid,
+                    target_source=owner_source,
+                    strict_owner=ephemeral or is_private_room,
+                    allow_cross_channel_fallback=False,
+                )
 
             pool_jobs_inst = JobManager(
                 build_default_registry(
@@ -1688,9 +1770,9 @@ def create_app(
 
     @app.get("/api/v1/memory")
     @app.get("/api/v1/memory/export")
-    async def inspect(request: Request, q: str = ""):
+    async def inspect(request: Request, q: str = "", source: str | None = None):
         await verify_bridge_auth(request, cfg)
-        return {"records": memory.rows(namespace, q, limit=-1)}
+        return {"records": memory.rows(namespace, q, limit=-1, source=source)}
 
     @app.delete("/api/v1/memory")
     async def forget(
@@ -1722,6 +1804,12 @@ def create_app(
             raise HTTPException(status_code=422, detail="'turns' must be a list")
 
         session_id = str(body.get("session_id") or "").strip() or "voice"
+        turn_source = _resolve_client_source(
+            str(body.get("source") or "").strip()
+            or request.headers.get("x-pax-client")
+            or session_source.get(session_id),
+            session_id=session_id,
+        )
         stored = 0
         routed_to_room = 0
         enabled, epoch = memory.settings(namespace)
@@ -1754,6 +1842,7 @@ def create_app(
                 f"{tag} {text}",
                 identifier=identifier,
                 created=client_ts,
+                source=turn_source,
             ):
                 stored += 1
             if active_rooms is not None:
@@ -1765,6 +1854,7 @@ def create_app(
                         external_id=identifier,
                         private=False,
                         turn_ts=client_ts,
+                        source=turn_source,
                     )
                     if routed is not None and not routed.get("duplicate"):
                         routed_to_room += 1
@@ -2204,6 +2294,7 @@ def create_app(
         await verify_bridge_auth(request, cfg)
         session_id, queue = sessions.create()
         session_incognito[session_id] = request.headers.get("x-fleet-incognito") == "1"
+        session_source[session_id] = _resolve_client_source(request.headers.get("x-pax-client"))
 
         async def event_stream():
             try:
@@ -2226,6 +2317,7 @@ def create_app(
             finally:
                 sessions.remove(session_id)
                 session_incognito.pop(session_id, None)
+                session_source.pop(session_id, None)
                 for _, _, pool_rooms in list(pools.values()):
                     detached = pool_rooms.on_session_disconnected(session_id)
                     if detached:
@@ -2275,6 +2367,17 @@ def create_app(
             return Response(status_code=202)
 
         private = session_incognito[session_id] or (not memory.settings(namespace)[0])
+        if method == "initialize" and isinstance(params, dict):
+            hdr_client = request.headers.get("x-pax-client")
+            client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            inferred = _resolve_client_source(
+                hdr_client,
+                client_name=str(client_info.get("name") or ""),
+                session_id=session_id,
+            )
+            if hdr_client or session_source.get(session_id, DEFAULT_SOURCE) == DEFAULT_SOURCE:
+                session_source[session_id] = inferred
+        current_source = session_source.get(session_id, DEFAULT_SOURCE)
         scoped_jobs, origins, scoped_rooms, epoch = _get_pool(session_id, private)
         response_payload = await _handle_rpc_request(
             msg_id,
@@ -2299,6 +2402,7 @@ def create_app(
             on_config_change=_apply_live_config,
             updater=bridge_updater,
             caller=_format_caller_identity(device, transport="mcp", session_id=session_id),
+            session_source=current_source,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -2317,9 +2421,9 @@ async def _handle_rpc_request(
     memory: Memory,
     namespace: str,
     private: bool,
-    origins: dict[str, str],
+    origins: dict[str, tuple[str, str] | str],
     epoch: int = 0,
-    warm_sessions: dict[tuple[str, int], tuple[str, float]] | None = None,
+    warm_sessions: dict[tuple[str, int, str], tuple[str, float]] | None = None,
     rooms: RoomManager | None = None,
     agy_bin: str = "agy",
     browser_hub: BrowserHub | None = None,
@@ -2329,9 +2433,11 @@ async def _handle_rpc_request(
     on_config_change: Any | None = None,
     updater: BridgeUpdater | None = None,
     caller: str = "",
+    session_source: str = DEFAULT_SOURCE,
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
+    current_source = normalize_source(session_source)
     if method == "initialize":
         agents_list = jobs.list_agents()
         base_instructions = _load_fleet_instructions()
@@ -2365,14 +2471,25 @@ async def _handle_rpc_request(
                 instructions += "\n\n" + session_board
             if undelivered_ids:
                 memory.mark_sessions_delivered(namespace, undelivered_ids)
-            if brief := memory.briefing(namespace, max_chars=1600, max_entry_chars=240):
+            if brief := memory.briefing(
+                namespace,
+                max_chars=1600,
+                max_entry_chars=240,
+                source=current_source,
+            ):
                 instructions += "\n\n" + brief
-        logger.info("MCP initialize (session=%s, instructions=%d chars)", session_id[:8], len(instructions))
+        logger.info(
+            "MCP initialize (session=%s, source=%s, instructions=%d chars)",
+            session_id[:8],
+            current_source,
+            len(instructions),
+        )
         server_info: dict[str, Any] = dict(SERVER_INFO)
         if bridge_id:
             server_info["bridge_id"] = bridge_id
         if bridge_name:
             server_info["bridge_name"] = bridge_name
+        server_info["channel"] = current_source
         server_info["agents"] = [
             a["name"] for a in agents_list if a.get("available") and not a.get("gateway_only")
         ]
@@ -2444,12 +2561,24 @@ async def _handle_rpc_request(
         if not isinstance(arguments, dict):
             arguments = {}
         if tool_name == "remember_fact" and not private and str(arguments.get("content", "")).strip():
-            result_obj, is_error = {"id": memory.put(namespace, session_id, "fact", str(arguments["content"]))}, False
+            result_obj, is_error = {
+                "id": memory.put(
+                    namespace,
+                    session_id,
+                    "fact",
+                    str(arguments["content"]),
+                    source=current_source,
+                )
+            }, False
         elif tool_name == "recall_memory" and not private:
             raw_sid = str(arguments.get("session_id") or "").strip()
             target_sid: str | None = None
             if raw_sid:
                 target_sid = session_id if raw_sid.lower() in ("current", "this", "active", "now") else raw_sid
+            raw_source = str(arguments.get("source") or "").strip().lower()
+            target_source: str | None = (
+                None if raw_source in ("", "all", "*") else normalize_source(raw_source)
+            )
             raw_order = str(arguments.get("order") or "").strip().lower()
             if raw_order not in ("asc", "desc"):
                 raw_order = "asc" if target_sid is not None else "desc"
@@ -2462,11 +2591,13 @@ async def _handle_rpc_request(
                 namespace,
                 str(arguments.get("query", "")),
                 session_id=target_sid,
+                source=target_source,
                 order=raw_order,
                 limit=rec_limit,
             )
             result_obj, is_error = {
                 "session_id": target_sid,
+                "source": target_source or "all",
                 "order": raw_order,
                 "count": len(records),
                 "records": records,
@@ -2566,16 +2697,20 @@ async def _handle_rpc_request(
                     effective_agent, effective_session_key = jobs.resolve_effective_session(requested_agent)
                 except KeyError:
                     effective_agent, effective_session_key = None, None
-                warm = warm_sessions.get((namespace, epoch))
+                warm = warm_sessions.get((namespace, epoch, current_source))
                 if (
                     effective_agent == "hermes"
                     and effective_session_key is not None
                     and warm is not None
                     and warm[0] == effective_session_key
                 ):
-                    brief = memory.delta_briefing(namespace, since=warm[1])
+                    brief = memory.delta_briefing(
+                        namespace,
+                        since=warm[1],
+                        source=current_source,
+                    )
                 else:
-                    brief = memory.briefing(namespace)
+                    brief = memory.briefing(namespace, source=current_source)
                 if brief:
                     arguments = {**arguments, "prompt": original + "\n\n" + brief}
             result_obj, is_error = await _execute_tool_call(
@@ -2585,20 +2720,25 @@ async def _handle_rpc_request(
                 skills,
                 rooms=rooms,
                 session_id=session_id,
+                session_source=current_source,
                 private=private,
                 agy_bin=agy_bin,
             )
             if tool_name == "dispatch_task" and not is_error and not private:
-                origins[result_obj["job_id"]] = session_id
+                origins[result_obj["job_id"]] = (session_id, current_source)
                 handle_tag = f" {result_obj['handle']}" if result_obj.get("handle") else ""
                 memory.put(
                     namespace,
                     session_id,
                     "dispatch_prompt",
                     f"[Dispatch{handle_tag} -> {result_obj['agent']}] {original}",
+                    source=current_source,
                 )
                 if effective_agent == "hermes" and effective_session_key is not None:
-                    warm_sessions[(namespace, epoch)] = (effective_session_key, time.time())
+                    warm_sessions[(namespace, epoch, current_source)] = (
+                        effective_session_key,
+                        time.time(),
+                    )
             if tool_name == "check_status" and not private:
                 jid = arguments.get("job_id")
                 sess_ref = arguments.get("session")
@@ -2892,6 +3032,7 @@ async def _execute_tool_call(
     skills: SkillRegistry,
     rooms: RoomManager | None = None,
     session_id: str = "",
+    session_source: str = DEFAULT_SOURCE,
     private: bool = False,
     agy_bin: str = "agy",
 ) -> tuple[dict[str, Any], bool]:
@@ -3095,6 +3236,7 @@ async def _execute_tool_call(
                 return (
                     rooms.create_room(
                         owner_session_id=session_id or "mcp",
+                        owner_source=session_source,
                         private=private,
                         agents=agent_list,
                         title=str(arguments.get("title") or ""),

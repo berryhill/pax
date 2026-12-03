@@ -180,12 +180,14 @@ test('sanitizeMcpToolsForGemini strips unsupported keys, resolves $ref/anyOf, an
 test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update, and turn sync', async () => {
   const expectedToken = 'test-bridge-secret';
   const receivedAuthHeaders = [];
+  const receivedClientHeaders = [];
   const receivedRpcMethods = [];
   let receivedTurnsBody = null;
   let sseRes = null;
 
   const server = http.createServer((req, res) => {
     receivedAuthHeaders.push(req.headers.authorization || '');
+    receivedClientHeaders.push(req.headers['x-pax-client'] || '');
     if (req.headers.authorization !== `Bearer ${expectedToken}`) {
       res.writeHead(401, { 'Content-Type': 'application/json' });
       res.end(JSON.stringify({ detail: 'Unauthorized' }));
@@ -312,6 +314,7 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     const ok = await client.connect();
     assert.equal(ok, true);
     assert.equal(client.isConnected, true);
+    assert.equal(client.sessionId, 'sess-42');
     assert.equal(client.instructions, 'Use browser_inspect for active tab inspection.');
     assert.equal(client.tools.length, 2);
     assert.equal(client.geminiTools[0].functionDeclarations[0].name, 'browser_status');
@@ -362,7 +365,8 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     const syncRes = await syncContextTurns({
       httpUrl: baseUrl,
       token: expectedToken,
-      sessionId: 'browser-sess-1',
+      sessionId: client.sessionId,
+      source: 'chrome',
       turns: [
         { id: 't1', role: 'user', text: 'Check the PR', ts: 1700000000000 },
         { id: 't2', role: 'assistant', text: 'Checking now.', ts: 1700000001000 },
@@ -371,7 +375,8 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     });
     assert.equal(syncRes.ok, true);
     assert.equal(syncRes.stored, 2);
-    assert.equal(receivedTurnsBody.session_id, 'browser-sess-1');
+    assert.equal(receivedTurnsBody.session_id, 'sess-42');
+    assert.equal(receivedTurnsBody.source, 'chrome');
     assert.equal(receivedTurnsBody.turns.length, 2);
     assert.equal(receivedTurnsBody.turns[0].ts, 1700000000);
 
@@ -385,10 +390,12 @@ test('McpSseClient performs SSE handshake, Bearer auth, tools/call, fleet_update
     assert.equal(skipped.ok, false);
     assert.equal(skipped.skipped, 'disabled');
 
-    // Every request carried Bearer auth
+    // Every request carried Bearer auth + X-Pax-Client: chrome
     assert.ok(receivedAuthHeaders.every((h) => h === `Bearer ${expectedToken}`));
+    assert.ok(receivedClientHeaders.every((h) => h === 'chrome'));
   } finally {
     client.close();
+    assert.equal(client.sessionId, null);
     if (sseRes) sseRes.end();
     await new Promise((resolve) => server.close(resolve));
   }
