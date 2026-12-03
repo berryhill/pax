@@ -1,0 +1,39 @@
+# [EXPERIMENTAL / VALIDATE] Config D — Realtime-Venus Omni 2-GPU Stage-Split Profile
+# Adapted from vllm-omni's `minicpmo_4_5_2gpu.yaml` for Vast.ai Fast Voice Box (2x RTX 5060 Ti 16 GB, sm_120).
+# IMPORTANT: 2 x 16 GB are two independent VRAM pools (NOT 32 GB unified memory).
+# Validate whether BF16 Thinker fits inside GPU 0 (16 GB) under sustained 1 FPS video, or apply FP8/INT4 Thinker quantization.
+
+model_stage_name: realtime_venus_omni
+pipeline_mode: full_duplex
+
+stage_args:
+  - stage_id: 0
+    name: thinker
+    runtime:
+      devices: "0"
+      max_batch_size: 2
+    engine_args:
+      gpu_memory_utilization: 0.88
+      max_num_seqs: 2
+      trust_remote_code: true
+      dtype: bfloat16
+  - stage_id: 1
+    name: talker
+    runtime:
+      devices: "1"
+      max_batch_size: 2
+    engine_args:
+      gpu_memory_utilization: 0.55
+      max_num_seqs: 2
+      trust_remote_code: true
+      dtype: float16
+  - stage_id: 2
+    name: code2wav
+    runtime:
+      devices: "1"
+      max_batch_size: 2
+    engine_args:
+      gpu_memory_utilization: 0.35
+      max_num_seqs: 2
+      trust_remote_code: true
+      dtype: float16

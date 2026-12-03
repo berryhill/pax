@@ -13,7 +13,7 @@ from typing import Any, Callable
 
 import pipecat
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
     ConnectionMode,
@@ -69,6 +69,7 @@ from pax_pipecat.state import (
     SessionAccessError,
     SessionRecoveryBundle,
 )
+from pax_pipecat.topology import TopologyProbeEngine
 
 logger = logging.getLogger(__name__)
 logging.getLogger("pax_pipecat").addFilter(SecretRedactingLogFilter())
@@ -196,6 +197,7 @@ def create_app(
     delegation_coordinator: SpecialistDelegationCoordinator | None = None,
     state_repository: Lane2SessionStateRepository | None = None,
     bridge_sync_client: BridgeMemorySyncClient | None = None,
+    topology_probe: TopologyProbeEngine | None = None,
     webrtc_handler: SmallWebRTCRequestHandler | None = None,
     session_factory: Callable[..., SessionBundle] = build_session_bundle,
 ) -> FastAPI:
@@ -325,6 +327,16 @@ def create_app(
             enabled=cfg.bridge_sync_enabled,
         )
     )
+    topology = (
+        topology_probe
+        if topology_probe is not None
+        else TopologyProbeEngine(
+            cfg,
+            providers=providers,
+            bridges=bridges,
+            delegations=delegations,
+        )
+    )
 
     def _persist_delegation_record(record: DelegationTaskRecord) -> None:
         try:
@@ -415,6 +427,11 @@ def create_app(
             except Exception as exc:
                 logger.warning("Error closing BridgeMemorySyncClient: %s", exc)
             try:
+                if topology_probe is None:
+                    await topology.close()
+            except Exception as exc:
+                logger.warning("Error closing TopologyProbeEngine: %s", exc)
+            try:
                 if state_repository is None:
                     state_repo.close()
             except Exception as exc:
@@ -464,6 +481,16 @@ def create_app(
             "bridge_sync": bridge_sync.status_summary(),
             **cfg.safe_summary(),
         }
+
+    @app.get("/health/ready")
+    async def health_ready() -> JSONResponse:
+        report = await topology.inspect()
+        status_code = 200 if report.get("ready") else 503
+        return JSONResponse(content=report, status_code=status_code)
+
+    @app.get("/api/v1/topology")
+    async def get_topology() -> dict[str, Any]:
+        return await topology.inspect()
 
     @app.get("/api/v1/bridges")
     async def list_bridges() -> dict[str, Any]:
@@ -931,6 +958,7 @@ def create_app(
     app.state.delegations = delegations
     app.state.state_repo = state_repo
     app.state.bridge_sync = bridge_sync
+    app.state.topology = topology
     app.state.registry = registry
     app.state.runner = runner
     app.state.webrtc_handler = handler
