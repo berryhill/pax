@@ -404,9 +404,11 @@ export async function decodePairingUri(raw) {
   if (text.startsWith('{')) {
     jsonStr = text;
   } else {
+    // Strip embedded newlines/indentation introduced by terminal line-wrapping on copy/paste
+    const compactUri = text.replace(/\s+/g, '');
     let parsed;
     try {
-      parsed = new URL(text);
+      parsed = new URL(compactUri);
     } catch {
       throw new PaxProtocolError('MALFORMED_PAYLOAD', 'Invalid pairing URI.');
     }

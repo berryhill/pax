@@ -1580,7 +1580,30 @@ function renderBridgeState(state) {
   }
 }
 
+function looksLikePairingUri(raw) {
+  return typeof raw === 'string' && /^pax:\/\/pair\b/i.test(raw.replace(/\s+/g, ''));
+}
+
+function redirectPastedPairingUri(rawUri) {
+  openAddBridgeForm();
+  setAddBridgeMode('pair');
+  els.pairPayloadInput.value = rawUri.replace(/\s+/g, '');
+  setFormStatus(
+    els.pairFormStatus,
+    'Detected a pax://pair URI — click Pair & Connect here (Bearer Token is only for static FLEET_BEARER_TOKEN).',
+    'ok'
+  );
+  els.addBridgePanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+}
+
 async function saveBridgeFormSettings() {
+  if (looksLikePairingUri(els.token.value)) {
+    const pastedUri = els.token.value;
+    els.token.value = bridgeState?.settings?.token || '';
+    bridgeFormDirty = false;
+    redirectPastedPairingUri(pastedUri);
+    return;
+  }
   bridgeFormDirty = false;
   const next = await sendBgAction('updateSettings', {
     settings: {
@@ -1731,6 +1754,13 @@ async function handleCompletePairing() {
 }
 
 async function handleTestAndSaveManualBridge() {
+  if (looksLikePairingUri(els.manualBridgeToken.value) || looksLikePairingUri(els.manualBridgeUrl.value)) {
+    const pastedUri = looksLikePairingUri(els.manualBridgeToken.value)
+      ? els.manualBridgeToken.value
+      : els.manualBridgeUrl.value;
+    redirectPastedPairingUri(pastedUri);
+    return;
+  }
   const editId = els.editBridgeId.value.trim();
   const existing = editId ? bridgeRegistry.getBridgeById(editId) : null;
   const rawUrl = els.manualBridgeUrl.value.trim();
