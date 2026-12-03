@@ -1,0 +1,623 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Pax — Voice-First Multimodal Interface for Your Machine Fleet</title>
+    <meta
+      name="description"
+      content="Real-time speech-to-speech voice on Android and Chrome, paired over zero-trust Ed25519 QR onboarding to per-workstation MCP bridges and async agy & Hermes agents."
+    />
+    <meta name="theme-color" content="#0B0F17" />
+
+    <!-- Icons -->
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="icon" type="image/png" sizes="32x32" href="./favicon-32.png" />
+    <link rel="apple-touch-icon" sizes="180x180" href="./apple-touch-icon.png" />
+
+    <!-- Open Graph / Social -->
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Pax — Talk to your entire machine fleet." />
+    <meta
+      property="og:description"
+      content="Open-source real-time multimodal voice on Android & Chrome with Ed25519 multi-machine MCP bridges, hybrid browser control, and async agent dispatch."
+    />
+    <meta property="og:image" content="./og-card.png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="630" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Pax — Talk to your entire machine fleet." />
+    <meta
+      name="twitter:description"
+      content="Real-time speech-to-speech voice on Android & Chrome backed by zero-trust Ed25519 multi-machine MCP bridges."
+    />
+    <meta name="twitter:image" content="./og-card.png" />
+
+    <!-- Typography (fast swap with clean system fallbacks) -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@600;700;800&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <a class="skip-link" href="#main-content">Skip to content</a>
+
+    <!-- Navigation -->
+    <header class="site-header">
+      <div class="container header-inner">
+        <a href="#top" class="brand-link" aria-label="Pax Home">
+          <img
+            src="./brand/pax-wordmark-dark.svg"
+            alt="Pax"
+            class="brand-wordmark brand-wordmark-dark"
+            width="112"
+            height="42"
+          />
+          <img
+            src="./brand/pax-wordmark-light.svg"
+            alt="Pax"
+            class="brand-wordmark brand-wordmark-light"
+            width="112"
+            height="42"
+          />
+        </a>
+
+        <nav class="main-nav" aria-label="Primary navigation">
+          <a href="#surfaces">Surfaces</a>
+          <a href="#architecture">Dual-Lane</a>
+          <a href="#onboarding">Ed25519 QR</a>
+          <a href="#quickstart">Quickstart</a>
+          <a href="#brand">Brand</a>
+        </nav>
+
+        <div class="header-actions">
+          <button
+            type="button"
+            class="icon-btn"
+            id="theme-toggle"
+            aria-label="Toggle dark and light theme"
+            aria-pressed="false"
+            title="Switch theme"
+          >
+            <svg class="icon-sun" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4"></circle>
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"></path>
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+          </button>
+
+          <a
+            href="https://github.com/berryhill/pax"
+            class="btn btn-secondary btn-sm"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true">
+              <path d="M12 .5C5.65.5.5 5.65.5 12c0 5.08 3.29 9.39 7.86 10.91.58.11.79-.25.79-.56 0-.28-.01-1.02-.02-2-3.2.7-3.88-1.54-3.88-1.54-.52-1.33-1.28-1.68-1.28-1.68-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.03 1.77 2.71 1.26 3.37.96.1-.75.4-1.26.73-1.55-2.55-.29-5.24-1.28-5.24-5.68 0-1.25.45-2.28 1.19-3.08-.12-.29-.52-1.46.11-3.04 0 0 .97-.31 3.17 1.18a11 11 0 0 1 5.78 0c2.2-1.49 3.17-1.18 3.17-1.18.63 1.58.23 2.75.11 3.04.74.8 1.19 1.83 1.19 3.08 0 4.41-2.69 5.39-5.26 5.67.41.36.78 1.07.78 2.15 0 1.55-.01 2.8-.01 3.18 0 .31.21.68.8.56A11.51 11.51 0 0 0 23.5 12C23.5 5.65 18.35.5 12 .5Z"></path>
+            </svg>
+            <span>GitHub</span>
+          </a>
+
+          <button
+            type="button"
+            class="icon-btn mobile-menu-btn"
+            id="mobile-menu-toggle"
+            aria-label="Open navigation menu"
+            aria-expanded="false"
+          >
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+              <path d="M4 7h16M4 12h16M4 17h16"></path>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <nav class="mobile-nav" id="mobile-nav" aria-label="Mobile navigation" hidden>
+        <a href="#surfaces">Surfaces</a>
+        <a href="#architecture">Dual-Lane</a>
+        <a href="#onboarding">Ed25519 QR</a>
+        <a href="#quickstart">Quickstart</a>
+        <a href="#brand">Brand Assets</a>
+        <a href="https://github.com/berryhill/pax" target="_blank" rel="noopener noreferrer">GitHub Repository</a>
+      </nav>
+    </header>
+
+    <main id="main-content">
+      <!-- Hero -->
+      <section class="hero" id="top">
+        <div class="hero-ambient" aria-hidden="true"></div>
+        <div class="container hero-grid">
+          <div class="hero-copy">
+            <div class="eyebrow-pill">
+              <span class="status-dot dot-live" aria-hidden="true"></span>
+              <span>v0.5.0 · Open Source (MIT)</span>
+            </div>
+
+            <h1>
+              Talk to your entire <span class="text-gradient">machine fleet.</span>
+            </h1>
+
+            <p class="hero-lead">
+              Pax is a real-time multimodal voice interface for Android and Chrome. Speak naturally
+              over native speech-to-speech, pair any workstation with a single Ed25519 QR scan, and
+              dispatch background work to <code>agy</code> and <code>Hermes</code> with spontaneous
+              spoken push-back.
+            </p>
+
+            <div class="hero-cta">
+              <a href="#quickstart" class="btn btn-primary">
+                <span>Run in 3 Minutes</span>
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M5 12h14M13 5l7 7-7 7"></path>
+                </svg>
+              </a>
+              <a href="#architecture" class="btn btn-secondary">Explore Architecture</a>
+            </div>
+
+            <dl class="hero-metrics">
+              <div class="metric-item">
+                <dt>Voice Transport</dt>
+                <dd>Dual-Lane S2S</dd>
+              </div>
+              <div class="metric-item">
+                <dt>Fleet Auth</dt>
+                <dd>Mutual Ed25519</dd>
+              </div>
+              <div class="metric-item">
+                <dt>Client Footprint</dt>
+                <dd>Zero Local Runtime</dd>
+              </div>
+            </dl>
+          </div>
+
+          <!-- Interactive Voice Orb & Live Fleet Stage -->
+          <div class="hero-stage" data-orb-state="listening">
+            <div class="stage-chrome">
+              <div class="stage-topbar">
+                <div class="stage-status">
+                  <span class="orb-indicator" id="stage-orb-dot" aria-hidden="true"></span>
+                  <span class="stage-state-label" id="stage-state-label">Listening · Lane 1 Gemini Direct</span>
+                </div>
+                <span class="mono-badge">2 bridges live</span>
+              </div>
+
+              <div class="orb-vessel">
+                <div class="orb-halo" aria-hidden="true"></div>
+                <div class="orb-ring orb-ring-outer" aria-hidden="true"></div>
+                <div class="orb-ring orb-ring-inner" aria-hidden="true"></div>
+                <img
+                  src="./images/hero-orb.jpg"
+                  alt="Luminous obsidian optical voice orb representing Pax real-time speech-to-speech audio"
+                  class="orb-artwork"
+                  width="420"
+                  height="420"
+                />
+                <div class="orb-wave" aria-hidden="true">
+                  <span></span><span></span><span></span><span></span><span></span>
+                </div>
+              </div>
+
+              <!-- Interactive State Switcher -->
+              <div class="orb-controls" role="group" aria-label="Preview Pax voice states">
+                <button type="button" class="state-chip is-active" data-set-orb="listening">
+                  <span class="chip-dot dot-live"></span>Listening
+                </button>
+                <button type="button" class="state-chip" data-set-orb="speaking">
+                  <span class="chip-dot dot-thought"></span>Speaking
+                </button>
+                <button type="button" class="state-chip" data-set-orb="executing">
+                  <span class="chip-dot dot-executing"></span>Dispatching
+                </button>
+                <button type="button" class="state-chip" data-set-orb="idle">
+                  <span class="chip-dot dot-idle"></span>Ready
+                </button>
+              </div>
+
+              <!-- Live Telemetry Preview Card -->
+              <div class="telemetry-card" aria-live="polite">
+                <div class="telemetry-head">
+                  <span class="mono-tag" id="telemetry-channel">voice · turn-aware queue</span>
+                  <span class="mono-time" id="telemetry-latency">barge-in ready</span>
+                </div>
+                <p class="telemetry-line" id="telemetry-line">
+                  “Kick off the test suite on workstation-1 and inspect the open PR diff in Chrome.”
+                </p>
+                <div class="telemetry-nodes">
+                  <div class="node-pill">
+                    <span class="status-dot dot-live"></span>
+                    <span>workstation-1 · agy</span>
+                  </div>
+                  <div class="node-pill">
+                    <span class="status-dot dot-accent"></span>
+                    <span>workstation-2 · hermes</span>
+                  </div>
+                  <div class="node-pill">
+                    <span class="status-dot dot-thought"></span>
+                    <span>chrome · mv3 hub</span>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Architectural Thesis Strip -->
+      <section class="thesis-strip" aria-label="Core architectural principle">
+        <div class="container thesis-card">
+          <span class="mono-label">CORE BOUNDARY</span>
+          <p>
+            <strong>Pax is a real-time multimodal conversational interface — not another autonomous agent framework.</strong>
+            Android and Chrome stay thin, low-latency voice clients. Planning, coding, and tool execution stay on your own machines via <code>pax-fleet-bridge</code>.
+          </p>
+        </div>
+      </section>
+
+      <!-- Three Surfaces -->
+      <section class="section" id="surfaces">
+        <div class="container">
+          <div class="section-header">
+            <span class="mono-label">THREE SURFACES · ONE FLEET</span>
+            <h2>Voice in your pocket, side panel in Chrome, bridges on every box.</h2>
+            <p>
+              Each layer does one job cleanly and talks over open MCP SSE, WebSockets, and signed Ed25519 HTTP.
+            </p>
+          </div>
+
+          <div class="surface-grid">
+            <!-- Android -->
+            <article class="card surface-card">
+              <div class="card-icon icon-live" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="6" y="2" width="12" height="20" rx="3"></rect>
+                  <path d="M10 18h4"></path>
+                  <circle cx="12" cy="10" r="2.2"></circle>
+                </svg>
+              </div>
+              <div class="card-meta">android/ · nowake flavor</div>
+              <h3>Pax Android Client</h3>
+              <p>
+                Native Gemini Live speech-to-speech with hardware acoustic echo cancellation, tuned VAD,
+                instant barge-in, and a turn-aware <code>sendTextWhenIdle()</code> queue so background updates
+                never interrupt active speech.
+              </p>
+              <ul class="feature-list">
+                <li>KeyStore <code>EncryptedSharedPreferences</code> for API &amp; Ed25519 keys</li>
+                <li>On-device vectorized SQLite phone transcript recall</li>
+                <li>Simultaneous multi-bridge pairing across workstations</li>
+              </ul>
+            </article>
+
+            <!-- Chrome Extension -->
+            <article class="card surface-card">
+              <div class="card-icon icon-thought" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="16" rx="2.5"></rect>
+                  <path d="M15 4v16M3 9h12"></path>
+                </svg>
+              </div>
+              <div class="card-meta">browser-extension/ · Chrome MV3</div>
+              <h3>Chrome Side Panel &amp; Hub</h3>
+              <p>
+                Zero-build Manifest V3 extension combining a voice and text Side Panel with hybrid
+                browser automation — accessible from voice sessions, CLI, REST, or fleet agents.
+              </p>
+              <ul class="feature-list">
+                <li>Zero-banner DOM, tab, cookie &amp; snapshot APIs by default</li>
+                <li>Full <code>chrome.debugger</code> CDP when trusted input or eval is needed</li>
+                <li>Multi-bridge MCP tool routing directly from the side panel</li>
+              </ul>
+            </article>
+
+            <!-- Fleet Bridge -->
+            <article class="card surface-card">
+              <div class="card-icon icon-accent" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="18" height="6" rx="2"></rect>
+                  <rect x="3" y="14" width="18" height="6" rx="2"></rect>
+                  <circle cx="7" cy="7" r="1"></circle>
+                  <circle cx="7" cy="17" r="1"></circle>
+                </svg>
+              </div>
+              <div class="card-meta">bridge/ · FastAPI + MCP SSE</div>
+              <h3>Per-Workstation Fleet Bridge</h3>
+              <p>
+                Lightweight Python FastAPI MCP SSE server running on each Linux or macOS machine.
+                Exposes async agent dispatch, live multi-agent rooms, bundled <code>SKILL.md</code> skills,
+                and web search with SSRF guardrails.
+              </p>
+              <ul class="feature-list">
+                <li><code>dispatch_task</code>, <code>check_status</code>, <code>cancel_task</code> to agy &amp; Hermes</li>
+                <li>Spontaneous <code>notifications/fleet_update</code> spoken push-back</li>
+                <li>Live multi-agent rooms (<code>room_manage</code>, <code>room_send</code>)</li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Dual-Lane Architecture -->
+      <section class="section section-alt" id="architecture">
+        <div class="container">
+          <div class="section-header section-header-row">
+            <div>
+              <span class="mono-label">DUAL-LANE ARCHITECTURE</span>
+              <h2>Protected production baseline. Experimental multi-model freedom.</h2>
+              <p>
+                Pax maintains two independent conversational lanes so local speech-to-speech research
+                never compromises daily Gemini Live reliability.
+              </p>
+            </div>
+            <div class="segmented-control" role="tablist" aria-label="Architecture lane filter">
+              <button type="button" role="tab" class="seg-btn is-active" aria-selected="true" data-lane-tab="both">Both Lanes</button>
+              <button type="button" role="tab" class="seg-btn" aria-selected="false" data-lane-tab="lane1">Lane 1 Direct</button>
+              <button type="button" role="tab" class="seg-btn" aria-selected="false" data-lane-tab="lane2">Lane 2 Pipecat</button>
+            </div>
+          </div>
+
+          <div class="lanes-grid" id="lanes-grid" data-lane-filter="both">
+            <article class="card lane-card lane-card-1">
+              <div class="lane-header">
+                <span class="lane-pill pill-live">LANE 1 · DEFAULT PRODUCTION</span>
+                <span class="mono-dim">Direct WebSocket</span>
+              </div>
+              <h3>Gemini Direct</h3>
+              <p>
+                Direct Android-to-Gemini Live WebSocket (<code>BidiGenerateContent</code>) paired straight
+                to your distributed <code>pax-fleet-bridge</code> MCP SSE servers. Permanently isolated
+                from Pipecat, GPU infrastructure, or experimental model routing.
+              </p>
+              <div class="flow-chain" aria-label="Lane 1 data flow">
+                <span>Android Client</span>
+                <span class="flow-arrow" aria-hidden="true">→</span>
+                <span>Gemini Live API</span>
+                <span class="flow-arrow" aria-hidden="true">↔</span>
+                <span>Multi-Bridge MCP SSE</span>
+              </div>
+              <ul class="spec-list">
+                <li><strong>Zero server media hop:</strong> phone connects straight to Gemini Live</li>
+                <li><strong>BYOK encrypted storage:</strong> single key reused across all paired machines</li>
+                <li><strong>Non-blocking tools:</strong> live voice stays responsive while agents run</li>
+              </ul>
+            </article>
+
+            <article class="card lane-card lane-card-2">
+              <div class="lane-header">
+                <span class="lane-pill pill-thought">LANE 2 · EXPERIMENTAL</span>
+                <span class="mono-dim">WebRTC · pipecat-server/</span>
+              </div>
+              <h3>Pipecat Multi-Model</h3>
+              <p>
+                Server-mediated <code>pipecat-ai</code> WebRTC media plane enabling manual pre-session
+                selection across open native speech-to-speech models — while reusing the exact same
+                Pax Fleet Bridge, Hermes, and <code>agy</code> execution plane.
+              </p>
+              <div class="flow-chain" aria-label="Lane 2 data flow">
+                <span>WebRTC Audio + Video</span>
+                <span class="flow-arrow" aria-hidden="true">→</span>
+                <span>Pipecat + vLLM-Omni</span>
+                <span class="flow-arrow" aria-hidden="true">→</span>
+                <span>Existing Fleet Bridges</span>
+              </div>
+              <ul class="spec-list">
+                <li><strong>Dual S2S providers:</strong> Realtime-Venus Omni, MiniCPM-o 4.5, or Gemini Live</li>
+                <li><strong>Continuous perception:</strong> WebRTC audio plus ≥ 1 FPS camera streaming</li>
+                <li><strong>Recoverable state:</strong> session recovery, secret redaction &amp; telemetry</li>
+              </ul>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Ed25519 QR Onboarding -->
+      <section class="section" id="onboarding">
+        <div class="container">
+          <div class="section-header">
+            <span class="mono-label">ZERO-TRUST MULTI-MACHINE PAIRING</span>
+            <h2>Scan once. No static bearer tokens to paste.</h2>
+            <p>
+              Every workstation generates its own Ed25519 identity and paired-device SQLite registry.
+              Add a second or third box in seconds — or revoke a lost phone immediately.
+            </p>
+          </div>
+
+          <div class="steps-grid">
+            <article class="card step-card">
+              <div class="step-num">01</div>
+              <h3>Mint a 5-minute QR</h3>
+              <p>
+                On any workstation running <code>pax-fleet-bridge</code>, generate a single-use
+                <code>pax://pair</code> QR code embedding the bridge URL, ephemeral nonce, and public key.
+                Never contains a Gemini API key.
+              </p>
+              <pre class="mini-code"><code>uv run pax-bridge pair \
+  --url https://box.example.ts.net:8765 \
+  --name workstation-1</code></pre>
+            </article>
+
+            <article class="card step-card">
+              <div class="step-num">02</div>
+              <h3>Mutual Ed25519 Handshake</h3>
+              <p>
+                Scan in Pax Android. Your phone generates a persistent Ed25519 keypair inside
+                Android KeyStore <code>EncryptedSharedPreferences</code>, verifies the bridge's
+                signature against the QR pubkey to prevent MITM, and registers automatically.
+              </p>
+              <pre class="mini-code"><code>POST /pair/complete
+✓ Bridge signature verified
+✓ AGY + Hermes profiles synced</code></pre>
+            </article>
+
+            <article class="card step-card">
+              <div class="step-num">03</div>
+              <h3>Simultaneous Multi-Bridge</h3>
+              <p>
+                Add additional workstations from <strong>Settings → Paired Machines → Add Machine</strong>.
+                Pax connects to all enabled bridges concurrently and supports instant per-device revocation.
+              </p>
+              <pre class="mini-code"><code>uv run pax-bridge devices list
+uv run pax-bridge devices revoke &lt;id&gt;</code></pre>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- Developer Quickstart -->
+      <section class="section section-alt" id="quickstart">
+        <div class="container">
+          <div class="section-header">
+            <span class="mono-label">DEVELOPER QUICKSTART</span>
+            <h2>From clean checkout to live voice dispatch.</h2>
+            <p>
+              Self-hosted on your own Linux or macOS workstations and Android device. Copy any step directly.
+            </p>
+          </div>
+
+          <div class="terminal-shell">
+            <div class="terminal-tabs" role="tablist" aria-label="Quickstart setup steps">
+              <button type="button" role="tab" class="term-tab is-active" aria-selected="true" data-qs-tab="bridge">1. Fleet Bridge</button>
+              <button type="button" role="tab" class="term-tab" aria-selected="false" data-qs-tab="android">2. Android APK</button>
+              <button type="button" role="tab" class="term-tab" aria-selected="false" data-qs-tab="pair">3. QR Pairing</button>
+              <button type="button" role="tab" class="term-tab" aria-selected="false" data-qs-tab="chrome">4. Chrome MV3</button>
+              <button type="button" role="tab" class="term-tab" aria-selected="false" data-qs-tab="lane2">5. Lane 2 Pipecat</button>
+            </div>
+
+            <div class="terminal-body">
+              <div class="terminal-toolbar">
+                <span class="terminal-hint" id="qs-hint">Run a per-workstation FastAPI MCP SSE bridge (Linux / macOS)</span>
+                <button type="button" class="copy-btn" id="qs-copy-btn">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="9" y="9" width="13" height="13" rx="2"></rect>
+                    <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"></path>
+                  </svg>
+                  <span>Copy</span>
+                </button>
+              </div>
+              <pre class="terminal-pre"><code id="qs-code">git clone https://github.com/berryhill/pax.git
+cd pax/bridge
+cp fleet_context.example.md fleet_context.md
+./start.sh
+
+# Verify bridge identity &amp; Ed25519 status
+curl http://127.0.0.1:8765/health</code></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Brand & Design System Showcase -->
+      <section class="section" id="brand">
+        <div class="container">
+          <div class="section-header">
+            <span class="mono-label">DESIGN SYSTEM · DESIGN/</span>
+            <h2>Calm nocturnal precision, open to inspect.</h2>
+            <p>
+              All SVG logo masters, exported PNG icons, Open Graph artwork, and shared color tokens live in
+              <code>design/</code> and stay synced with Android Pax v3 and the Chrome Side Panel.
+            </p>
+          </div>
+
+          <div class="brand-grid">
+            <div class="card brand-tile brand-tile-dark">
+              <span class="tile-caption">Dark Lockup</span>
+              <img src="./brand/pax-wordmark-dark.svg" alt="Pax dark-surface wordmark" width="192" height="72" />
+            </div>
+
+            <div class="card brand-tile brand-tile-light">
+              <span class="tile-caption tile-caption-dark">Light Lockup</span>
+              <img src="./brand/pax-wordmark-light.svg" alt="Pax light-surface wordmark" width="192" height="72" />
+            </div>
+
+            <div class="card brand-tile brand-tile-icon">
+              <span class="tile-caption">App Icon Master</span>
+              <img src="./brand/pax-app-icon.svg" alt="Pax rounded square app icon" width="88" height="88" />
+            </div>
+
+            <div class="card brand-swatches">
+              <div class="swatches-head">
+                <span class="tile-caption">Shared Voice &amp; Surface Tokens</span>
+                <span class="mono-dim">Click to copy hex</span>
+              </div>
+              <div class="swatch-row">
+                <button type="button" class="swatch" data-copy-hex="#0B0F17">
+                  <span class="swatch-chip" style="background:#0B0F17"></span>
+                  <span class="swatch-name">Canvas</span>
+                  <code>#0B0F17</code>
+                </button>
+                <button type="button" class="swatch" data-copy-hex="#131A26">
+                  <span class="swatch-chip" style="background:#131A26"></span>
+                  <span class="swatch-name">Surface</span>
+                  <code>#131A26</code>
+                </button>
+                <button type="button" class="swatch" data-copy-hex="#2DD4BF">
+                  <span class="swatch-chip" style="background:#2DD4BF"></span>
+                  <span class="swatch-name">Pax Teal</span>
+                  <code>#2DD4BF</code>
+                </button>
+                <button type="button" class="swatch" data-copy-hex="#34D399">
+                  <span class="swatch-chip" style="background:#34D399"></span>
+                  <span class="swatch-name">Listening</span>
+                  <code>#34D399</code>
+                </button>
+                <button type="button" class="swatch" data-copy-hex="#A78BFA">
+                  <span class="swatch-chip" style="background:#A78BFA"></span>
+                  <span class="swatch-name">Speaking</span>
+                  <code>#A78BFA</code>
+                </button>
+                <button type="button" class="swatch" data-copy-hex="#FBBF24">
+                  <span class="swatch-chip" style="background:#FBBF24"></span>
+                  <span class="swatch-name">Dispatch</span>
+                  <code>#FBBF24</code>
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Footer -->
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <img
+            src="./brand/pax-mark.svg"
+            alt="Pax"
+            class="footer-mark brand-wordmark-dark"
+            width="28"
+            height="28"
+          />
+          <img
+            src="./brand/pax-mark-light.svg"
+            alt="Pax"
+            class="footer-mark brand-wordmark-light"
+            width="28"
+            height="28"
+          />
+          <div>
+            <strong>Pax</strong>
+            <p class="footer-note">
+              MIT License · Android client forked from
+              <a href="https://github.com/mrsheepuk/ha-live" target="_blank" rel="noopener noreferrer">mrsheepuk/ha-live</a>.
+            </p>
+          </div>
+        </div>
+
+        <div class="footer-links">
+          <a href="https://github.com/berryhill/pax" target="_blank" rel="noopener noreferrer">GitHub</a>
+          <a href="https://github.com/berryhill/pax/blob/main/docs/architecture/dual-lane-architecture.md" target="_blank" rel="noopener noreferrer">Dual-Lane ADR</a>
+          <a href="https://github.com/berryhill/pax/blob/main/docs/qr-onboarding-protocol.md" target="_blank" rel="noopener noreferrer">QR Protocol</a>
+          <a href="https://github.com/berryhill/pax/tree/main/design" target="_blank" rel="noopener noreferrer">Design Assets</a>
+        </div>
+      </div>
+    </footer>
+
+    <div class="toast" id="copy-toast" role="status" aria-live="polite" hidden></div>
+
+    <script type="module" src="/src/main.js"></script>
+  </body>
+</html>

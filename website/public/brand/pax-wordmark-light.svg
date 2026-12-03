@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 96" width="256" height="96" fill="none" role="img" aria-label="Pax Wordmark (Light Surface)">
+  <defs>
+    <linearGradient id="wm-orbit-light" x1="16" y1="16" x2="112" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0891B2" />
+      <stop offset="55%" stop-color="#0D9488" />
+      <stop offset="100%" stop-color="#7C3AED" />
+    </linearGradient>
+    <linearGradient id="wm-core-light" x1="56" y1="46" x2="72" y2="62" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#14B8A6" />
+      <stop offset="100%" stop-color="#10B981" />
+    </linearGradient>
+  </defs>
+
+  <!-- Mark -->
+  <g transform="translate(8 8) scale(0.625)">
+    <path
+      d="M 77.5 114.2 A 52 52 0 1 1 114.2 77.5"
+      stroke="url(#wm-orbit-light)"
+      stroke-width="6"
+      stroke-linecap="round"
+    />
+    <circle cx="100.8" cy="100.8" r="5.8" fill="#7C3AED" />
+    <path
+      d="M 45 93 L 45 35 L 64 35 A 19 19 0 0 1 64 73 L 57 73"
+      stroke="#0F172A"
+      stroke-width="11"
+      stroke-linecap="round"
+      stroke-linejoin="round"
+    />
+    <circle cx="64" cy="54" r="6.8" fill="url(#wm-core-light)" />
+  </g>
+
+  <!-- Geometric Wordmark: Pax -->
+  <g stroke="#0F172A" stroke-width="6.8" stroke-linecap="round" stroke-linejoin="round">
+    <!-- P -->
+    <path d="M 114 68 L 114 28 L 131 28 A 11.5 11.5 0 0 1 131 51 L 114 51" />
+    <!-- a -->
+    <circle cx="165.5" cy="54.5" r="13.5" />
+    <path d="M 179 41 L 179 68" />
+    <!-- x -->
+    <path d="M 196 42 L 219 68" />
+    <path d="M 219 42 L 196 68" />
+  </g>
+</svg>
