@@ -564,6 +564,29 @@ body {
 .context-bar {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.context-chip-chatgpt {
+  background: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.45);
+  color: #d1fae5;
+  flex-shrink: 0;
+}
+
+.context-chip-chatgpt:hover:not(:disabled) {
+  border-color: rgba(52, 211, 153, 0.8);
+  background: rgba(16, 185, 129, 0.24);
+}
+
+.context-chip-chatgpt:disabled {
+  opacity: 0.6;
+  cursor: wait;
+}
+
+.context-chip-chatgpt .chip-dot {
+  background: #34d399;
 }
 
 .context-chip {

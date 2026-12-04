@@ -11,6 +11,7 @@ from typing import Sequence
 
 import uvicorn
 
+from .chatgpt_archive import ChatGptArchive, parse_chatgpt_export
 from .config import BridgeConfig, resolve_default_data_dir
 from .device_registry import DeviceRegistry
 from .identity import load_or_create_bridge_identity
@@ -246,6 +247,62 @@ def _cmd_update(config: BridgeConfig, args: argparse.Namespace) -> int:
     return 1
 
 
+def _cmd_import_chatgpt(config: BridgeConfig, args: argparse.Namespace) -> int:
+    try:
+        conversations = parse_chatgpt_export(
+            args.path,
+            include_thoughts=bool(args.include_thoughts),
+        )
+    except (FileNotFoundError, ValueError, json.JSONDecodeError) as exc:
+        print(f"Import failed: {exc}", file=sys.stderr)
+        return 1
+
+    total_messages = sum(len(c["turns"]) for c in conversations)
+    if args.dry_run:
+        payload = {
+            "dry_run": True,
+            "path": str(Path(args.path).expanduser()),
+            "conversations_parsed": len(conversations),
+            "messages_parsed": total_messages,
+        }
+        if args.json:
+            print(json.dumps(payload, indent=2))
+        else:
+            print(
+                f"Dry run: parsed {len(conversations)} ChatGPT conversations "
+                f"({total_messages} messages) from {args.path}."
+            )
+        return 0
+
+    data_dir = _resolve_data_dir(config)
+    archive = ChatGptArchive(data_dir)
+    try:
+        result = archive.upsert_conversations(
+            conversations,
+            default_origin="export",
+            force=bool(args.force),
+        )
+        status = archive.status()
+    finally:
+        archive.close()
+
+    payload = {
+        "dry_run": False,
+        "path": str(Path(args.path).expanduser()),
+        **result,
+        "status": status,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+    else:
+        print(
+            f"Imported ChatGPT archive into {data_dir / 'chatgpt_archive.sqlite3'}: "
+            f"{result['imported']} new, {result['updated']} updated, {result['skipped']} unchanged "
+            f"({status['conversation_count']} total conversations, {status['message_count']} messages)."
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pax-bridge",
@@ -352,6 +409,35 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output update check/apply result as JSON.",
     )
 
+    import_chatgpt_parser = subparsers.add_parser(
+        "import-chatgpt",
+        help="Import an official OpenAI ChatGPT data export (.zip or conversations.json) into the local bridge archive.",
+    )
+    import_chatgpt_parser.add_argument(
+        "path",
+        help="Path to ChatGPT export .zip or conversations.json file.",
+    )
+    import_chatgpt_parser.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Parse and count conversations without writing to the archive database.",
+    )
+    import_chatgpt_parser.add_argument(
+        "--include-thoughts",
+        action="store_true",
+        help="Include reasoning/thought blocks when present in the export.",
+    )
+    import_chatgpt_parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Re-index existing conversations even when timestamps and turn counts are unchanged.",
+    )
+    import_chatgpt_parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Output import summary as JSON.",
+    )
+
     return parser
 
 
@@ -376,6 +462,8 @@ def main(argv: Sequence[str] | None = None) -> None:
             code = 2
     elif args.command == "update":
         code = _cmd_update(config, args)
+    elif args.command == "import-chatgpt":
+        code = _cmd_import_chatgpt(config, args)
     else:
         parser.error(f"Unknown command: {args.command}")
         code = 2

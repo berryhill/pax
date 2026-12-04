@@ -1,7 +1,12 @@
 import {
   deriveBridgeHttpUrl,
+  syncChatGptThread,
   syncContextTurns,
 } from './lib/mcp-client.js';
+import {
+  isChatGptConversationUrl,
+  normalizeExtractedChatGptThread,
+} from '../lib/chatgpt-extractor.js';
 import {
   BridgeRegistry,
   LOCAL_PRIMARY_ID,
@@ -97,6 +102,8 @@ const els = {
 
   includeTabBtn: document.getElementById('includeTabBtn'),
   activeTabLabel: document.getElementById('activeTabLabel'),
+  syncChatGptBtn: document.getElementById('syncChatGptBtn'),
+  syncChatGptLabel: document.getElementById('syncChatGptLabel'),
   chatInput: document.getElementById('chatInput'),
   voiceBtn: document.getElementById('voiceBtn'),
   stopGenBtn: document.getElementById('stopGenBtn'),
@@ -810,6 +817,94 @@ function renderActiveTabChip() {
   els.includeTabBtn.classList.toggle('active', includeActiveTab);
   els.includeTabBtn.setAttribute('aria-pressed', String(includeActiveTab));
   els.activeTabLabel.textContent = formatShortTabLabel(activeTabMeta);
+  if (els.syncChatGptBtn) {
+    const onChatGpt = isChatGptConversationUrl(activeTabMeta?.url);
+    els.syncChatGptBtn.classList.toggle('hidden', !onChatGpt);
+  }
+}
+
+async function handleSyncChatGptClick() {
+  if (!els.syncChatGptBtn || els.syncChatGptBtn.disabled) return;
+
+  let targetBridge = bridgeRegistry.getPrimaryMemoryBridge();
+  if (targetBridge && !mcpClient.isBridgeConnected(targetBridge.id)) {
+    const connectedFallback = bridgeRegistry
+      .getEnabledBridges()
+      .find((b) => mcpClient.isBridgeConnected(b.id));
+    if (connectedFallback) {
+      targetBridge = connectedFallback;
+    }
+  }
+  const httpUrl = targetBridge?.httpUrl || getEffectiveBridgeHttpUrl();
+  if (!httpUrl) {
+    showBanner('Pair a Pax Bridge in Settings to save ChatGPT conversations locally.', {
+      level: 'warn',
+      actionLabel: 'Settings',
+      onAction: () => switchTab('settings'),
+    });
+    return;
+  }
+
+  els.syncChatGptBtn.disabled = true;
+  if (els.syncChatGptLabel) els.syncChatGptLabel.textContent = 'Syncing...';
+  try {
+    const extractedRes = await sendBgAction('extractChatGptThread');
+    if (extractedRes?.error) {
+      showBanner(extractedRes.error, { level: 'warn' });
+      return;
+    }
+
+    const conversation = normalizeExtractedChatGptThread(extractedRes?.extracted, {
+      tabUrl: extractedRes?.tab?.url || activeTabMeta?.url || '',
+      tabTitle: extractedRes?.tab?.title || activeTabMeta?.title || '',
+    });
+
+    const authSigner =
+      targetBridge?.authMode === 'ed25519'
+        ? createPaxRequestSigner(await ensureDeviceIdentity())
+        : null;
+    const token = targetBridge
+      ? targetBridge.authMode === 'bearer'
+        ? targetBridge.token
+        : ''
+      : getEffectiveBridgeToken();
+
+    const res = await syncChatGptThread({
+      httpUrl,
+      token,
+      authSigner,
+      conversation,
+    });
+    if (!res.ok) {
+      showBanner(`ChatGPT sync failed: ${res.error || 'Bridge error'}`, {
+        level: 'error',
+        actionLabel: 'Settings',
+        onAction: () => switchTab('settings'),
+      });
+      return;
+    }
+
+    const verb = res.updated > 0 ? 'Updated' : res.skipped > 0 ? 'Already synced' : 'Synced';
+    const shortTitle =
+      conversation.title.length > 48
+        ? `${conversation.title.slice(0, 45).trim()}...`
+        : conversation.title;
+    showBanner(
+      `${verb} "${shortTitle}" (${conversation.turns.length} turns) to Pax archive.`,
+      { level: 'info' }
+    );
+  } catch (err) {
+    showBanner(`ChatGPT sync failed: ${err?.message || String(err)}`, {
+      level: 'error',
+    });
+  } finally {
+    els.syncChatGptBtn.disabled = false;
+    if (els.syncChatGptLabel) els.syncChatGptLabel.textContent = 'Sync ChatGPT';
+  }
+}
+
+if (els.syncChatGptBtn) {
+  els.syncChatGptBtn.addEventListener('click', handleSyncChatGptClick);
 }
 
 els.includeTabBtn.addEventListener('click', async () => {
