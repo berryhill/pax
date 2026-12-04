@@ -15,6 +15,13 @@ from .chatgpt_archive import ChatGptArchive, parse_chatgpt_export
 from .config import BridgeConfig, resolve_default_data_dir
 from .device_registry import DeviceRegistry
 from .identity import load_or_create_bridge_identity
+from .oauth import (
+    DEFAULT_APPROVAL_TTL_SEC,
+    DEFAULT_OAUTH_SCOPES,
+    OAuthStore,
+    parse_scope_list,
+    resolve_oauth_public_url,
+)
 from .pairing import (
     create_pairing_session,
     resolve_bridge_name,
@@ -303,6 +310,93 @@ def _cmd_import_chatgpt(config: BridgeConfig, args: argparse.Namespace) -> int:
     return 0
 
 
+def _open_oauth_store(config: BridgeConfig) -> OAuthStore:
+    import hashlib
+
+    data_dir = _resolve_data_dir(config)
+    identity = load_or_create_bridge_identity(data_dir)
+    return OAuthStore(
+        data_dir,
+        signing_secret=hashlib.sha256(b"pax-oauth-csrf-v1:" + identity.seed).digest(),
+        access_ttl_sec=config.oauth_access_ttl_sec,
+        refresh_ttl_sec=config.oauth_refresh_ttl_sec,
+    )
+
+
+def _cmd_oauth_connect(config: BridgeConfig, args: argparse.Namespace) -> int:
+    scopes = parse_scope_list(args.scopes, default=DEFAULT_OAUTH_SCOPES)
+    store = _open_oauth_store(config)
+    try:
+        minted = store.mint_approval_code(
+            scopes=scopes,
+            label=args.label,
+            ttl_sec=args.ttl,
+        )
+    finally:
+        store.close()
+
+    try:
+        public_url = resolve_oauth_public_url(config)
+    except ValueError:
+        public_url = ""
+    mcp_url = f"{public_url}/mcp" if public_url else "(set FLEET_OAUTH_PUBLIC_URL=https://...)"
+    payload = {
+        **minted,
+        "mcp_url": mcp_url,
+        "oauth_enabled": config.oauth_enabled,
+    }
+    if args.json:
+        print(json.dumps(payload, indent=2))
+        return 0
+
+    print("\nPax Bridge OAuth 2.1 Approval Code (single-use):")
+    print(f"  Approval Code : {minted['approval_code']}")
+    print(f"  Allowed Scopes: {', '.join(minted['scopes'])}")
+    print(f"  Expires In    : {minted['ttl_sec']}s")
+    print(f"  MCP Endpoint  : {mcp_url}")
+    if not config.oauth_enabled:
+        print("  Note          : Set FLEET_OAUTH_ENABLED=1 and FLEET_OAUTH_PUBLIC_URL=https://... and restart the bridge.")
+    print("\nEnter this approval code on the bridge consent page when ChatGPT connects.\n")
+    return 0
+
+
+def _cmd_oauth_list(config: BridgeConfig, args: argparse.Namespace) -> int:
+    store = _open_oauth_store(config)
+    try:
+        tokens = store.list_tokens(active_only=bool(args.active_only))
+    finally:
+        store.close()
+
+    if args.json:
+        print(json.dumps({"tokens": tokens}, indent=2))
+        return 0
+
+    if not tokens:
+        print("No OAuth connector tokens issued.")
+        return 0
+
+    print(f"{'TOKEN ID':<22} {'STATUS':<9} {'SCOPES':<24} {'CLIENT'}")
+    print("-" * 80)
+    for tok in tokens:
+        scopes_str = ",".join(tok["scopes"])
+        print(f"{tok['token_id']:<22} {tok['status']:<9} {scopes_str:<24} {tok['client_name']}")
+    return 0
+
+
+def _cmd_oauth_revoke(config: BridgeConfig, args: argparse.Namespace) -> int:
+    store = _open_oauth_store(config)
+    try:
+        count = store.revoke(args.identifier)
+    finally:
+        store.close()
+
+    if count == 0:
+        print(f"No active OAuth token matched '{args.identifier}'.", file=sys.stderr)
+        return 1
+    print(f"Revoked {count} OAuth token(s) matching '{args.identifier}'.")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pax-bridge",
@@ -438,6 +532,45 @@ def build_parser() -> argparse.ArgumentParser:
         help="Output import summary as JSON.",
     )
 
+    oauth_parser = subparsers.add_parser(
+        "oauth",
+        help="Manage self-hosted OAuth 2.1 MCP connectors (connect, list, revoke).",
+    )
+    oauth_sub = oauth_parser.add_subparsers(dest="oauth_command", required=True)
+
+    oauth_connect = oauth_sub.add_parser(
+        "connect",
+        help="Mint a single-use approval code for authorizing ChatGPT or another remote MCP client.",
+    )
+    oauth_connect.add_argument(
+        "--scopes",
+        default="pax:read,pax:write",
+        help="Comma- or space-separated scopes to authorize (pax:read, pax:write, pax:agents).",
+    )
+    oauth_connect.add_argument(
+        "--label",
+        default="chatgpt",
+        help="Optional label for this connection approval (default: chatgpt).",
+    )
+    oauth_connect.add_argument(
+        "--ttl",
+        type=int,
+        default=DEFAULT_APPROVAL_TTL_SEC,
+        help=f"Approval code TTL in seconds (default: {DEFAULT_APPROVAL_TTL_SEC}).",
+    )
+    oauth_connect.add_argument(
+        "--json",
+        action="store_true",
+        help="Output approval code metadata as JSON.",
+    )
+
+    oauth_list = oauth_sub.add_parser("list", help="List OAuth connector tokens.")
+    oauth_list.add_argument("--active-only", action="store_true", help="Show only active tokens.")
+    oauth_list.add_argument("--json", action="store_true", help="Output token list as JSON.")
+
+    oauth_revoke = oauth_sub.add_parser("revoke", help="Revoke an OAuth token or client immediately.")
+    oauth_revoke.add_argument("identifier", help="token_id, client_id, or raw token to revoke.")
+
     return parser
 
 
@@ -464,6 +597,16 @@ def main(argv: Sequence[str] | None = None) -> None:
         code = _cmd_update(config, args)
     elif args.command == "import-chatgpt":
         code = _cmd_import_chatgpt(config, args)
+    elif args.command == "oauth":
+        if args.oauth_command == "connect":
+            code = _cmd_oauth_connect(config, args)
+        elif args.oauth_command == "list":
+            code = _cmd_oauth_list(config, args)
+        elif args.oauth_command == "revoke":
+            code = _cmd_oauth_revoke(config, args)
+        else:
+            parser.error(f"Unknown oauth subcommand: {args.oauth_command}")
+            code = 2
     else:
         parser.error(f"Unknown command: {args.command}")
         code = 2

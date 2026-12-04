@@ -359,6 +359,12 @@ class BridgeConfig:
     voice_preview_model: str = "gemini-2.5-flash-preview-tts"
     voice_preview_text: str = ""
     update_channel: str = "main"
+    oauth_enabled: bool = False
+    oauth_public_url: str = ""
+    oauth_access_ttl_sec: int = 3600
+    oauth_refresh_ttl_sec: int = 2592000
+    oauth_allow_dcr: bool = True
+    oauth_allow_cimd: bool = True
     extra_env_paths: tuple[str, ...] = field(default_factory=tuple)
 
     @classmethod
@@ -456,6 +462,34 @@ class BridgeConfig:
         else:
             allow_legacy_bearer = bool(bearer_token)
 
+        raw_oauth_enabled = (
+            os.environ.get("FLEET_OAUTH_ENABLED")
+            or os.environ.get("PAX_OAUTH_ENABLED")
+            or "0"
+        ).strip().lower()
+        oauth_enabled = raw_oauth_enabled in ("1", "true", "yes")
+        oauth_public_url = (
+            os.environ.get("FLEET_OAUTH_PUBLIC_URL")
+            or os.environ.get("PAX_OAUTH_PUBLIC_URL")
+            or ""
+        ).strip()
+        oauth_access_ttl_sec = max(
+            300, min(86400, int(os.environ.get("FLEET_OAUTH_ACCESS_TTL_SEC", "3600")))
+        )
+        oauth_refresh_ttl_sec = max(
+            3600, min(7776000, int(os.environ.get("FLEET_OAUTH_REFRESH_TTL_SEC", "2592000")))
+        )
+        oauth_allow_dcr = os.environ.get("FLEET_OAUTH_ALLOW_DCR", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+        oauth_allow_cimd = os.environ.get("FLEET_OAUTH_ALLOW_CIMD", "1").strip().lower() in (
+            "1",
+            "true",
+            "yes",
+        )
+
         return cls(
             host=os.environ.get("FLEET_BRIDGE_HOST", default_host),
             port=int(os.environ.get("FLEET_BRIDGE_PORT", "8765")),
@@ -520,6 +554,12 @@ class BridgeConfig:
             or "gemini-2.5-flash-preview-tts",
             voice_preview_text=os.environ.get("FLEET_VOICE_PREVIEW_TEXT", "").strip(),
             update_channel=update_channel,
+            oauth_enabled=oauth_enabled,
+            oauth_public_url=oauth_public_url,
+            oauth_access_ttl_sec=oauth_access_ttl_sec,
+            oauth_refresh_ttl_sec=oauth_refresh_ttl_sec,
+            oauth_allow_dcr=oauth_allow_dcr,
+            oauth_allow_cimd=oauth_allow_cimd,
         )
 
 

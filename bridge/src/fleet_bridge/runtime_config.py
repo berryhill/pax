@@ -42,6 +42,13 @@ TIER_0_KEYS: frozenset[str] = frozenset(
         "skill_dirs",
         "mcp_servers_file",
         "fleet_agents_file",
+        "public_url",
+        "oauth_enabled",
+        "oauth_public_url",
+        "oauth_access_ttl_sec",
+        "oauth_refresh_ttl_sec",
+        "oauth_allow_dcr",
+        "oauth_allow_cimd",
     }
 )
 
