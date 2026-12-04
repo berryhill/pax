@@ -485,6 +485,60 @@ export async function syncContextTurns({
 }
 
 /**
+ * Push a normalized ChatGPT thread to Pax Bridge's chunked archive ingestion endpoint
+ * (`POST /api/v1/imports/chatgpt/batch`).
+ */
+export async function syncChatGptThread({
+  httpUrl,
+  token = '',
+  authSigner = null,
+  conversation,
+  fetchImpl = globalThis.fetch,
+}) {
+  const base = String(httpUrl || '').replace(/\/+$/, '');
+  if (!base) return { ok: false, error: 'No paired Pax Bridge URL configured.' };
+  if (!conversation || !conversation.conversation_id || !Array.isArray(conversation.turns) || conversation.turns.length === 0) {
+    return { ok: false, error: 'Conversation payload is empty.' };
+  }
+
+  const url = `${base}/api/v1/imports/chatgpt/batch`;
+  const bodyStr = JSON.stringify({
+    origin: 'chrome',
+    conversations: [conversation],
+  });
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'X-Pax-Client': 'chrome',
+  };
+  if (typeof authSigner === 'function') {
+    const signed = await authSigner({ method: 'POST', url, body: bodyStr });
+    Object.assign(headers, signed);
+  } else if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+
+  try {
+    const res = await invokeFetch(fetchImpl, url, {
+      method: 'POST',
+      headers,
+      body: bodyStr,
+    });
+    const body = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      return {
+        ok: false,
+        status: res.status,
+        error: body?.detail || body?.error?.message || `HTTP ${res.status}`,
+      };
+    }
+    return { ok: true, status: res.status, ...body };
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+}
+
+/**
  * Browser-side MCP SSE client for Pax Fleet Bridge (`/mcp_server/sse` + `/mcp_server/messages`).
  */
 export class McpSseClient {

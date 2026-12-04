@@ -26,6 +26,7 @@ from .adapters import (
 )
 from .auth import BridgeAuthVerifier, is_loopback_host
 from .browser_hub import BrowserHub, BrowserHubError
+from .chatgpt_archive import ChatGptArchive, MAX_BATCH_CONVERSATIONS
 from .config import (
     BridgeConfig,
     TERMUX_DEPRECATION_WARNING,
@@ -539,9 +540,9 @@ MEMORY_TOOLS = [
         (
             'recall_memory',
             (
-                'Search shared Pax memory or read turns from this or another device\'s conversation (phone or chrome). '
+                'Search shared Pax memory or read turns from this or another device\'s conversation (phone, chrome, or chatgpt). '
                 'Pass session_id="current" with order="asc" to read THIS ongoing session from turn 1, '
-                'source="phone" or source="chrome" to inspect another channel\'s separate conversation, '
+                'source="phone", source="chrome", or source="chatgpt" to inspect another channel\'s separate conversation, '
                 'or query="..." to keyword-search across all channels and saved facts.'
             ),
             {
@@ -549,8 +550,8 @@ MEMORY_TOOLS = [
                 'session_id': {'type': 'string', 'description': 'Optional session_id, or "current" for THIS active session.'},
                 'source': {
                     'type': 'string',
-                    'enum': ['all', 'phone', 'chrome'],
-                    'description': 'Optional channel filter: "all" (default, searches both phone and chrome), "phone", or "chrome".',
+                    'enum': ['all', 'phone', 'chrome', 'chatgpt'],
+                    'description': 'Optional channel filter: "all" (default), "phone", "chrome", or "chatgpt".',
                 },
                 'order': {'type': 'string', 'enum': ['asc', 'desc'], 'description': 'Chronological order: "asc" (oldest first, best for reading a session from turn 1) or "desc" (newest first).'},
                 'limit': {'type': 'integer', 'description': 'Max records to return (1-80, default 25).'},
@@ -564,6 +565,85 @@ MEMORY_TOOLS = [
             [],
         ),
     ]
+]
+
+CHATGPT_ARCHIVE_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "search_chatgpt_history",
+        "description": (
+            "BM25 full-text search across the user's locally imported ChatGPT conversation archive "
+            "(OpenAI data exports and Chrome-synced threads). Returns ranked conversation matches "
+            "with titles, dates, turn indices, and highlighted snippets. Follow up with "
+            "get_chatgpt_conversation(conversation_id=...) to read full turns."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search keywords or phrase (leave empty to list most recent archived conversations).",
+                },
+                "title": {
+                    "type": "string",
+                    "description": "Optional case-insensitive title substring filter.",
+                },
+                "gizmo_id": {
+                    "type": "string",
+                    "description": "Optional Custom GPT / Project gizmo_id filter.",
+                },
+                "after": {
+                    "type": "string",
+                    "description": "Optional lower bound date/timestamp (ISO YYYY-MM-DD or Unix seconds).",
+                },
+                "before": {
+                    "type": "string",
+                    "description": "Optional upper bound date/timestamp (ISO YYYY-MM-DD or Unix seconds).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max matches to return (1-50, default 12).",
+                },
+            },
+            "required": [],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "get_chatgpt_conversation",
+        "description": (
+            "Read paginated chronological turns from a specific imported ChatGPT conversation "
+            "using its conversation_id from search_chatgpt_history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "conversation_id": {
+                    "type": "string",
+                    "description": "ChatGPT conversation_id to fetch.",
+                },
+                "offset": {
+                    "type": "integer",
+                    "description": "Turn offset for pagination (default 0).",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max turns to return (1-200, default 50).",
+                },
+            },
+            "required": ["conversation_id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
 ]
 
 WEB_TOOLS: list[dict[str, Any]] = [
@@ -1053,6 +1133,7 @@ def create_app(
 
     cfg = current_cfg()
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
+    chatgpt_archive = ChatGptArchive(data_dir)
     identity = load_or_create_bridge_identity(data_dir)
     device_registry = DeviceRegistry(data_dir)
     auth_verifier = BridgeAuthVerifier(cfg=base_cfg, registry=device_registry)
@@ -1380,6 +1461,7 @@ def create_app(
             await mcp_proxy.shutdown()
             await auth_verifier.shutdown()
             device_registry.close()
+            chatgpt_archive.close()
             memory.db.close()
 
     app = FastAPI(title="Pax Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
@@ -1402,6 +1484,7 @@ def create_app(
     app.state.mcp_proxy = mcp_proxy
     app.state.browser_hub = browser_hub
     app.state.memory = memory
+    app.state.chatgpt_archive = chatgpt_archive
     app.state.voice_previews = voice_previews
     app.state.captures_dir = captures_dir
     app.state.updater = bridge_updater
@@ -1784,6 +1867,103 @@ def create_app(
         await verify_bridge_auth(request, cfg)
         memory.forget(namespace, id, since, session_id)
         return {"forgotten": True}
+
+    @app.post("/api/v1/imports/chatgpt/batch")
+    async def import_chatgpt_batch(request: Request) -> JSONResponse:
+        await verify_bridge_auth(request, current_cfg())
+        raw_body = await request.body()
+        if len(raw_body) > 10 * 1024 * 1024:
+            raise HTTPException(
+                status_code=413,
+                detail="Batch payload exceeds 10 MiB limit; split into smaller conversation chunks.",
+            )
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="Payload must be a JSON object")
+
+        raw_conversations = body.get("conversations")
+        if not isinstance(raw_conversations, list) or not raw_conversations:
+            raise HTTPException(
+                status_code=422,
+                detail="'conversations' must be a non-empty list of conversation objects",
+            )
+        if len(raw_conversations) > MAX_BATCH_CONVERSATIONS:
+            raise HTTPException(
+                status_code=422,
+                detail=f"Batch exceeds maximum of {MAX_BATCH_CONVERSATIONS} conversations per request",
+            )
+
+        hdr_client = (request.headers.get("x-pax-client") or "").strip().lower()
+        body_origin = str(body.get("origin") or "").strip().lower()
+        if body_origin:
+            default_origin = body_origin
+        elif "chrome" in hdr_client or "browser" in hdr_client or "extension" in hdr_client:
+            default_origin = "chrome"
+        elif "android" in hdr_client or "ios" in hdr_client or "mobile" in hdr_client:
+            default_origin = "mobile"
+        else:
+            default_origin = "api"
+
+        force = bool(body.get("force", False))
+        try:
+            result = chatgpt_archive.upsert_conversations(
+                raw_conversations,
+                default_origin=default_origin,
+                force=force,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        return JSONResponse({**result, "status": chatgpt_archive.status()})
+
+    @app.get("/api/v1/imports/chatgpt/status")
+    async def chatgpt_import_status(request: Request):
+        await verify_bridge_auth(request, current_cfg())
+        return chatgpt_archive.status()
+
+    @app.get("/api/v1/imports/chatgpt/conversations")
+    async def list_chatgpt_archive_conversations(
+        request: Request,
+        q: str = "",
+        gizmo_id: str | None = None,
+        limit: int = Query(25, ge=1, le=100),
+        offset: int = Query(0, ge=0),
+    ):
+        await verify_bridge_auth(request, current_cfg())
+        return chatgpt_archive.list_conversations(
+            query=q,
+            gizmo_id=gizmo_id,
+            limit=limit,
+            offset=offset,
+        )
+
+    @app.get("/api/v1/imports/chatgpt/conversations/{conversation_id}")
+    async def get_chatgpt_archive_conversation(
+        request: Request,
+        conversation_id: str,
+        offset: int = Query(0, ge=0),
+        limit: int = Query(50, ge=1, le=200),
+    ):
+        await verify_bridge_auth(request, current_cfg())
+        conv = chatgpt_archive.get_conversation(conversation_id, offset=offset, limit=limit)
+        if conv is None:
+            raise HTTPException(status_code=404, detail="ChatGPT conversation not found")
+        return conv
+
+    @app.delete("/api/v1/imports/chatgpt")
+    async def delete_chatgpt_archive(
+        request: Request,
+        conversation_id: str | None = None,
+    ):
+        await verify_bridge_auth(request, current_cfg())
+        if conversation_id:
+            deleted = chatgpt_archive.delete_conversation(conversation_id)
+            return {"deleted": deleted, "conversation_id": conversation_id}
+        return chatgpt_archive.clear()
 
     @app.post("/api/v1/context/turns")
     async def ingest_context_turns(request: Request) -> Response:
@@ -2403,6 +2583,7 @@ def create_app(
             updater=bridge_updater,
             caller=_format_caller_identity(device, transport="mcp", session_id=session_id),
             session_source=current_source,
+            chatgpt_archive=chatgpt_archive,
         )
         await queue.put(response_payload)
         return Response(status_code=202)
@@ -2434,6 +2615,7 @@ async def _handle_rpc_request(
     updater: BridgeUpdater | None = None,
     caller: str = "",
     session_source: str = DEFAULT_SOURCE,
+    chatgpt_archive: ChatGptArchive | None = None,
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
@@ -2478,6 +2660,14 @@ async def _handle_rpc_request(
                 source=current_source,
             ):
                 instructions += "\n\n" + brief
+            if chatgpt_archive is not None:
+                archive_stat = chatgpt_archive.status()
+                if archive_stat["conversation_count"] > 0:
+                    instructions += (
+                        f"\n\nChatGPT archive: {archive_stat['conversation_count']} imported "
+                        f"conversations ({archive_stat['message_count']} messages) searchable "
+                        f"via search_chatgpt_history and get_chatgpt_conversation."
+                    )
         logger.info(
             "MCP initialize (session=%s, source=%s, instructions=%d chars)",
             session_id[:8],
@@ -2548,10 +2738,11 @@ async def _handle_rpc_request(
         tools_payload.extend(REDDIT_TOOLS)
         if browser_hub is not None:
             tools_payload.extend(BROWSER_TOOLS)
+        archive_tools = CHATGPT_ARCHIVE_TOOLS if (not private and chatgpt_archive is not None) else []
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {"tools": tools_payload + ([] if private else MEMORY_TOOLS)},
+            "result": {"tools": tools_payload + ([] if private else MEMORY_TOOLS) + archive_tools},
         }
 
     if method == "tools/call":
@@ -2605,6 +2796,45 @@ async def _handle_rpc_request(
         elif tool_name == "forget_memory" and not private:
             memory.forget(namespace, arguments.get("id"), arguments.get("since"), arguments.get("session_id"))
             result_obj, is_error = {"forgotten": True}, False
+        elif tool_name == "search_chatgpt_history" and not private and chatgpt_archive is not None:
+            raw_limit = arguments.get("limit")
+            try:
+                search_limit = max(1, min(50, int(raw_limit))) if raw_limit is not None else 12
+            except (TypeError, ValueError):
+                search_limit = 12
+            try:
+                matches = chatgpt_archive.search(
+                    str(arguments.get("query") or ""),
+                    title=str(arguments["title"]) if arguments.get("title") else None,
+                    gizmo_id=str(arguments["gizmo_id"]) if arguments.get("gizmo_id") else None,
+                    after=arguments.get("after"),
+                    before=arguments.get("before"),
+                    limit=search_limit,
+                )
+                result_obj, is_error = {
+                    "query": str(arguments.get("query") or ""),
+                    "count": len(matches),
+                    "results": matches,
+                }, False
+            except ValueError as exc:
+                result_obj, is_error = {"error": str(exc)}, True
+        elif tool_name == "get_chatgpt_conversation" and not private and chatgpt_archive is not None:
+            conv_id = str(arguments.get("conversation_id") or "").strip()
+            raw_offset = arguments.get("offset")
+            raw_limit = arguments.get("limit")
+            try:
+                conv_offset = max(0, int(raw_offset)) if raw_offset is not None else 0
+            except (TypeError, ValueError):
+                conv_offset = 0
+            try:
+                conv_limit = max(1, min(200, int(raw_limit))) if raw_limit is not None else 50
+            except (TypeError, ValueError):
+                conv_limit = 50
+            conv = chatgpt_archive.get_conversation(conv_id, offset=conv_offset, limit=conv_limit)
+            if conv is None:
+                result_obj, is_error = {"error": f"ChatGPT conversation not found: {conv_id}"}, True
+            else:
+                result_obj, is_error = conv, False
         elif tool_name == "web_search":
             raw_max = arguments.get("max_results")
             try:

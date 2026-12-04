@@ -10,9 +10,9 @@
   "scripts": {
     "bridge:mock": "node bridge/server.js",
     "cli": "node bridge/cli.js",
-    "test": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/pax-auth.test.js test/multi-bridge-mcp.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js",
+    "test": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/pax-auth.test.js test/multi-bridge-mcp.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js test/chatgpt-sync.test.js",
     "test:e2e": "node --test test/e2e-chrome.test.js",
     "test:e2e:pax": "node --test test/e2e-pax-bridge.test.js",
-    "test:all": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/pax-auth.test.js test/multi-bridge-mcp.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js test/e2e-chrome.test.js test/e2e-pax-bridge.test.js"
+    "test:all": "node --test test/ws-server.test.js test/bridge.test.js test/command-router.test.js test/sidepanel-manifest.test.js test/mcp-client.test.js test/pax-auth.test.js test/multi-bridge-mcp.test.js test/gemini-text-client.test.js test/gemini-live-client.test.js test/conversation-and-markdown.test.js test/chatgpt-sync.test.js test/e2e-chrome.test.js test/e2e-pax-bridge.test.js"
   }
 }

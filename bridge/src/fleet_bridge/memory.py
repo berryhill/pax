@@ -25,6 +25,11 @@ _SOURCE_ALIASES: dict[str, str] = {
     "browser": "chrome",
     "extension": "chrome",
     "sidepanel": "chrome",
+    "chatgpt": "chatgpt",
+    "chatgpt-web": "chatgpt",
+    "chatgpt_web": "chatgpt",
+    "openai": "chatgpt",
+    "openai-mcp": "chatgpt",
 }
 
 
@@ -34,6 +39,8 @@ def normalize_source(raw: str | None, *, default: str = DEFAULT_SOURCE) -> str:
         return default
     if val in _SOURCE_ALIASES:
         return _SOURCE_ALIASES[val]
+    if "chatgpt" in val or "openai" in val:
+        return "chatgpt"
     if "chrome" in val or "browser" in val or "sidepanel" in val:
         return "chrome"
     if "android" in val or "phone" in val or "mobile" in val:
@@ -118,6 +125,7 @@ class Memory:
             """PRAGMA journal_mode=WAL;
             PRAGMA foreign_keys=ON;
             PRAGMA secure_delete=ON;
+            PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS schema_migrations(version INTEGER PRIMARY KEY);
             CREATE TABLE IF NOT EXISTS users(
                 user_id TEXT PRIMARY KEY,

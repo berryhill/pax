@@ -1,5 +1,9 @@
 import { CdpManager } from './lib/cdp-manager.js';
 import { BridgeClient } from './lib/bridge-client.js';
+import {
+  extractChatGptTurnsFromPage,
+  isChatGptConversationUrl,
+} from './lib/chatgpt-extractor.js';
 import { EventForwarder } from './lib/event-forwarder.js';
 import { createCommandRouter } from './lib/command-router.js';
 
@@ -211,6 +215,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
           maxElements: message.maxElements ?? 35,
           maxTextChars: message.maxTextChars ?? 3500,
         });
+      case 'extractChatGptThread': {
+        const tab = await getActiveTabMetadata();
+        if (!tab || !isChatGptConversationUrl(tab.url)) {
+          return { error: 'Open a ChatGPT conversation tab (/c/...) before syncing.' };
+        }
+        const results = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          world: 'ISOLATED',
+          func: extractChatGptTurnsFromPage,
+        });
+        const extracted = results?.[0]?.result || null;
+        if (!extracted) {
+          return { error: 'Could not read turns from the active ChatGPT tab.' };
+        }
+        return { tab, extracted };
+      }
       case 'executeLocalCommand': {
         const method = String(message.method || '').trim();
         if (!method) {
