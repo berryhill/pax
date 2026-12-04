@@ -245,9 +245,24 @@ class BridgeAuthVerifier:
                 )
 
             # 1b. Local loopback dev/test mode when no static bearer token is configured.
+            # Fail closed whenever reverse-proxy forwarding headers are present (e.g. Tailscale
+            # Funnel / cloudflared / nginx arriving from 127.0.0.1) or OAuth public mode is enabled.
             peer_host = request.client.host if request.client else None
+            has_forwarding_headers = any(
+                (request.headers.get(h) or "").strip()
+                for h in (
+                    "x-forwarded-for",
+                    "x-forwarded-proto",
+                    "x-forwarded-host",
+                    "forwarded",
+                    "x-real-ip",
+                    "cf-connecting-ip",
+                )
+            )
             if (
                 not self.cfg.bearer_token
+                and not self.cfg.oauth_enabled
+                and not has_forwarding_headers
                 and is_loopback_host(self.cfg.host)
                 and is_loopback_host(peer_host)
             ):

@@ -15,8 +15,10 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import parse_qs, urlparse
+
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
 
 from . import REPO_ROOT, get_bridge_version
 from .adapters import (
@@ -38,6 +40,20 @@ from .identity import load_or_create_bridge_identity
 from .jobs import JobManager, WorkdirConflictError
 from .mcp_proxy import McpProxyManager
 from .memory import DEFAULT_SOURCE, Memory, normalize_source
+from .oauth import (
+    DEFAULT_OAUTH_SCOPES,
+    OAUTH_SCOPES,
+    OAuthError,
+    OAuthStore,
+    OAuthTokenPrincipal,
+    allowed_tools_for_scopes,
+    append_query_params,
+    build_authorization_server_metadata,
+    build_protected_resource_metadata,
+    parse_scope_list,
+    render_consent_html,
+    resolve_oauth_public_url,
+)
 from .pairing import (
     error_status_for_code,
     format_protocol_error,
@@ -65,6 +81,8 @@ from .voices import (
 logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = "2024-11-05"
+STREAMABLE_DEFAULT_PROTOCOL_VERSION = "2025-06-18"
+SUPPORTED_MCP_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 SERVER_INFO = {"name": "pax-fleet-bridge", "version": get_bridge_version()}
 BRIDGE_ROOT = Path(__file__).resolve().parents[2]
 FLEET_CONTEXT_PATH = BRIDGE_ROOT / "fleet_context.md"
@@ -646,6 +664,133 @@ CHATGPT_ARCHIVE_TOOLS: list[dict[str, Any]] = [
     },
 ]
 
+CHATGPT_CONNECTOR_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "search",
+        "description": (
+            "Search the user's personal Pax memory, saved facts, and imported ChatGPT archive. "
+            "Returns ranked items with id, title, text snippet, and url; follow up with fetch(id) "
+            "to retrieve full details."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Search query across Pax memory, facts, and archived ChatGPT threads.",
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max results to return (1-20, default 10).",
+                },
+            },
+            "required": ["query"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "fetch",
+        "description": (
+            "Fetch the full content of a Pax memory record, saved fact, or archived ChatGPT "
+            "conversation using an id returned by search."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": "Item identifier returned by search (e.g. 'fact:<id>', 'mem:<id>', or 'chatgpt:<conversation_id>').",
+                },
+            },
+            "required": ["id"],
+        },
+        "annotations": {
+            "readOnlyHint": True,
+            "destructiveHint": False,
+            "idempotentHint": True,
+            "openWorldHint": False,
+        },
+    },
+    {
+        "name": "log_chatgpt_summary",
+        "description": (
+            "Save a concise summary or decision from the current ChatGPT conversation into Pax "
+            "shared memory (tagged source='chatgpt') so Pax on phone, glasses, and Chrome can recall it."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "title": {
+                    "type": "string",
+                    "description": "Short topic title for this summary.",
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "Concise summary of key decisions, conclusions, or next steps.",
+                },
+            },
+            "required": ["title", "summary"],
+        },
+        "annotations": {
+            "readOnlyHint": False,
+            "destructiveHint": False,
+            "idempotentHint": False,
+            "openWorldHint": False,
+        },
+    },
+]
+
+_TOOL_ANNOTATION_DEFAULTS: dict[str, dict[str, bool]] = {
+    "list_agents": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "list_sessions": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "check_status": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "get_bridge_config": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "check_bridge_updates": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "browser_status": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "browser_inspect": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "recall_memory": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "web_search": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "web_fetch": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "reddit_search": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "reddit_browse": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "reddit_fetch_post": {"readOnlyHint": True, "destructiveHint": False, "idempotentHint": True, "openWorldHint": True},
+    "remember_fact": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "dispatch_task": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "manage_skills": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "room_manage": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "room_send": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "update_bridge_config": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
+    "manage_fleet_agents": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    "forget_memory": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "cancel_task": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "reset_bridge_config": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": True, "openWorldHint": False},
+    "update_bridge": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": True},
+    "browser_command": {"readOnlyHint": False, "destructiveHint": True, "idempotentHint": False, "openWorldHint": False},
+}
+
+
+def _with_tool_annotations(tool: dict[str, Any]) -> dict[str, Any]:
+    if "annotations" in tool:
+        return tool
+    defaults = _TOOL_ANNOTATION_DEFAULTS.get(
+        tool.get("name", ""),
+        {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": False, "openWorldHint": False},
+    )
+    copy = dict(tool)
+    copy["annotations"] = dict(defaults)
+    return copy
+
+
+def _negotiate_protocol_version(requested: Any, *, default_version: str = PROTOCOL_VERSION) -> str:
+    if isinstance(requested, str) and requested.strip() in SUPPORTED_MCP_PROTOCOL_VERSIONS:
+        return requested.strip()
+    return default_version
+
 WEB_TOOLS: list[dict[str, Any]] = [
     {
         "name": "web_search",
@@ -1079,7 +1224,17 @@ async def verify_bridge_auth(request: Request, cfg: BridgeConfig) -> PairedDevic
         raise ProtocolError(ErrorCode.AUTH_HEADERS_MISSING, "Missing X-Pax-* authentication headers.")
 
     peer_host = request.client.host if request.client else None
-    if not cfg.bearer_token and _is_loopback_host(cfg.host) and _is_loopback_host(peer_host):
+    has_fwd = any(
+        (request.headers.get(h) or "").strip()
+        for h in ("x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "forwarded", "x-real-ip", "cf-connecting-ip")
+    )
+    if (
+        not cfg.bearer_token
+        and not cfg.oauth_enabled
+        and not has_fwd
+        and _is_loopback_host(cfg.host)
+        and _is_loopback_host(peer_host)
+    ):
         return None
     raise ProtocolError(
         ErrorCode.AUTH_HEADERS_MISSING,
@@ -1119,6 +1274,7 @@ def create_app(
     config: BridgeConfig | None = None,
     *,
     updater: BridgeUpdater | None = None,
+    oauth_store: OAuthStore | None = None,
 ) -> FastAPI:
     base_cfg = config or BridgeConfig.from_env()
     namespace = base_cfg.context_namespace
@@ -1135,11 +1291,18 @@ def create_app(
     memory = Memory(data_dir, memory_chars=cfg.memory_chars)
     chatgpt_archive = ChatGptArchive(data_dir)
     identity = load_or_create_bridge_identity(data_dir)
+    oauth = oauth_store or OAuthStore(
+        data_dir,
+        signing_secret=hashlib.sha256(b"pax-oauth-csrf-v1:" + identity.seed).digest(),
+        access_ttl_sec=base_cfg.oauth_access_ttl_sec,
+        refresh_ttl_sec=base_cfg.oauth_refresh_ttl_sec,
+    )
     device_registry = DeviceRegistry(data_dir)
     auth_verifier = BridgeAuthVerifier(cfg=base_cfg, registry=device_registry)
     bridge_display_name = resolve_bridge_name(base_cfg)
     session_incognito: dict[str, bool] = {}
     session_source: dict[str, str] = {}
+    streamable_sessions: dict[str, dict[str, Any]] = {}
     pools: dict[tuple[str, int, str | None], tuple[JobManager, dict[str, tuple[str, str] | str], RoomManager]] = {}
     warm_sessions: dict[tuple[str, int, str], tuple[str, float]] = {}
 
@@ -1429,6 +1592,7 @@ def create_app(
                 await asyncio.sleep(3600)
                 memory.sweep()
                 device_registry.prune_expired_tokens()
+                oauth.prune_expired()
 
         cleaner = asyncio.create_task(sweep())
         if cfg.termux_mode or is_termux():
@@ -1461,10 +1625,37 @@ def create_app(
             await mcp_proxy.shutdown()
             await auth_verifier.shutdown()
             device_registry.close()
+            if oauth_store is None:
+                oauth.close()
             chatgpt_archive.close()
             memory.db.close()
 
     app = FastAPI(title="Pax Fleet MCP SSE Bridge", version=SERVER_INFO["version"], lifespan=lifespan)
+
+    @app.middleware("http")
+    async def mcp_oauth_cors_middleware(request: Request, call_next):
+        path = request.url.path
+        is_public_mcp_surface = (
+            path == "/mcp"
+            or path.startswith("/.well-known/")
+            or path.startswith("/oauth/")
+        )
+        if not is_public_mcp_surface:
+            return await call_next(request)
+
+        cors_headers = {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Allow-Methods": "GET, POST, DELETE, OPTIONS",
+            "Access-Control-Allow-Headers": "Authorization, Content-Type, Accept, Mcp-Session-Id, Mcp-Protocol-Version, X-Pax-Client",
+            "Access-Control-Expose-Headers": "Mcp-Session-Id, WWW-Authenticate",
+        }
+        if request.method == "OPTIONS":
+            return Response(status_code=204, headers=cors_headers)
+
+        response = await call_next(request)
+        for k, v in cors_headers.items():
+            response.headers.setdefault(k, v)
+        return response
 
     @app.exception_handler(ProtocolError)
     async def handle_protocol_error(_request: Request, exc: ProtocolError) -> JSONResponse:
@@ -1485,6 +1676,7 @@ def create_app(
     app.state.browser_hub = browser_hub
     app.state.memory = memory
     app.state.chatgpt_archive = chatgpt_archive
+    app.state.oauth_store = oauth
     app.state.voice_previews = voice_previews
     app.state.captures_dir = captures_dir
     app.state.updater = bridge_updater
@@ -2588,6 +2780,449 @@ def create_app(
         await queue.put(response_payload)
         return Response(status_code=202)
 
+    def _require_oauth_issuer() -> str:
+        c = current_cfg()
+        if not c.oauth_enabled:
+            raise HTTPException(status_code=404, detail="OAuth 2.1 MCP connector is disabled on this bridge.")
+        try:
+            issuer = resolve_oauth_public_url(c)
+        except ValueError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        if not issuer:
+            raise HTTPException(
+                status_code=503,
+                detail="FLEET_OAUTH_PUBLIC_URL (or https:// FLEET_PUBLIC_URL) must be configured for OAuth.",
+            )
+        return issuer
+
+    async def _parse_form_or_json(request: Request) -> tuple[dict[str, str], dict[str, list[str]]]:
+        raw = await request.body()
+        ctype = (request.headers.get("content-type") or "").lower()
+        if "application/json" in ctype:
+            try:
+                parsed = json.loads(raw.decode("utf-8") or "{}")
+            except Exception as exc:
+                raise OAuthError("invalid_request", f"Invalid JSON body: {exc}", 400) from exc
+            if not isinstance(parsed, dict):
+                raise OAuthError("invalid_request", "JSON body must be an object.", 400)
+            multi: dict[str, list[str]] = {}
+            single: dict[str, str] = {}
+            for k, v in parsed.items():
+                if isinstance(v, list):
+                    vals = [str(item) for item in v]
+                    multi[str(k)] = vals
+                    single[str(k)] = vals[0] if vals else ""
+                elif v is not None:
+                    s = str(v)
+                    multi[str(k)] = [s]
+                    single[str(k)] = s
+            return single, multi
+        qs = parse_qs(raw.decode("utf-8", errors="replace"), keep_blank_values=True)
+        single = {k: (v[0] if v else "") for k, v in qs.items()}
+        return single, qs
+
+    @app.get("/.well-known/oauth-protected-resource")
+    @app.get("/.well-known/oauth-protected-resource/mcp")
+    async def oauth_protected_resource_metadata() -> JSONResponse:
+        issuer = _require_oauth_issuer()
+        return JSONResponse(
+            build_protected_resource_metadata(issuer),
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    @app.get("/.well-known/oauth-authorization-server")
+    async def oauth_authorization_server_metadata() -> JSONResponse:
+        issuer = _require_oauth_issuer()
+        c = current_cfg()
+        return JSONResponse(
+            build_authorization_server_metadata(
+                issuer,
+                allow_dcr=c.oauth_allow_dcr,
+                allow_cimd=c.oauth_allow_cimd,
+            ),
+            headers={"Cache-Control": "public, max-age=300"},
+        )
+
+    @app.post("/oauth/register")
+    async def oauth_register(request: Request) -> JSONResponse:
+        _require_oauth_issuer()
+        if not current_cfg().oauth_allow_dcr:
+            raise HTTPException(status_code=404, detail="Dynamic client registration is disabled.")
+        try:
+            body = await request.json()
+        except Exception as exc:
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": f"Invalid JSON: {exc}"},
+                status_code=400,
+            )
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"error": "invalid_client_metadata", "error_description": "Payload must be a JSON object."},
+                status_code=400,
+            )
+        client_ip = (
+            (request.headers.get("x-forwarded-for") or "").split(",")[0].strip()
+            or (request.client.host if request.client else "unknown")
+        )
+        try:
+            client = oauth.register_dcr_client(body, client_ip=client_ip)
+        except OAuthError as exc:
+            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+        return JSONResponse(
+            {
+                "client_id": client.client_id,
+                "client_name": client.client_name,
+                "redirect_uris": list(client.redirect_uris),
+                "grant_types": ["authorization_code", "refresh_token"],
+                "response_types": ["code"],
+                "token_endpoint_auth_method": "none",
+            },
+            status_code=201,
+            headers={"Cache-Control": "no-store"},
+        )
+
+    async def _validate_authorize_request(params: dict[str, str], issuer: str) -> tuple[Any, dict[str, str], tuple[str, ...]]:
+        response_type = (params.get("response_type") or "").strip()
+        if response_type != "code":
+            raise OAuthError("unsupported_response_type", "Only response_type=code is supported.", 400)
+        client_id = (params.get("client_id") or "").strip()
+        redirect_uri = (params.get("redirect_uri") or "").strip()
+        code_challenge = (params.get("code_challenge") or "").strip()
+        code_challenge_method = (params.get("code_challenge_method") or "").strip()
+        state = (params.get("state") or "").strip()
+        canonical_resource = f"{issuer.rstrip('/')}/mcp"
+        raw_resource = (params.get("resource") or "").strip()
+        if raw_resource and raw_resource.rstrip("/") != canonical_resource:
+            raise OAuthError("invalid_target", "Requested resource does not match this bridge's /mcp endpoint.", 400)
+        resource = canonical_resource
+
+        client = await oauth.resolve_client(client_id, allow_cimd=current_cfg().oauth_allow_cimd)
+        if redirect_uri not in client.redirect_uris:
+            raise OAuthError("invalid_redirect_uri", "redirect_uri is not registered for this client.", 400)
+        if code_challenge_method != "S256" or not code_challenge:
+            raise OAuthError("invalid_request", "PKCE S256 (code_challenge + code_challenge_method=S256) is required.", 400)
+
+        requested_scopes = parse_scope_list(params.get("scope"), default=DEFAULT_OAUTH_SCOPES)
+        canonical_fields = {
+            "response_type": "code",
+            "client_id": client.client_id,
+            "redirect_uri": redirect_uri,
+            "code_challenge": code_challenge,
+            "code_challenge_method": "S256",
+            "state": state,
+            "resource": resource,
+        }
+        return client, canonical_fields, requested_scopes
+
+    _CONSENT_HEADERS = {
+        "Cache-Control": "no-store",
+        "Pragma": "no-cache",
+        "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'",
+        "X-Frame-Options": "DENY",
+    }
+
+    @app.get("/oauth/authorize")
+    async def oauth_authorize_get(request: Request) -> Response:
+        issuer = _require_oauth_issuer()
+        params = {k: v for k, v in request.query_params.items()}
+        try:
+            client, fields, requested_scopes = await _validate_authorize_request(params, issuer)
+        except OAuthError as exc:
+            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+        csrf = oauth.sign_consent_csrf(fields)
+        redirect_host = urlparse(fields["redirect_uri"]).netloc
+        page = render_consent_html(
+            bridge_name=bridge_display_name,
+            client_name=client.client_name,
+            redirect_host=redirect_host,
+            requested_scopes=requested_scopes,
+            csrf_token=csrf,
+            form_fields=fields,
+        )
+        return HTMLResponse(page, headers=_CONSENT_HEADERS)
+
+    @app.post("/oauth/authorize")
+    async def oauth_authorize_post(request: Request) -> Response:
+        issuer = _require_oauth_issuer()
+        try:
+            single, multi = await _parse_form_or_json(request)
+            client, fields, _ = await _validate_authorize_request(single, issuer)
+        except OAuthError as exc:
+            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+
+        if not oauth.verify_consent_csrf(single.get("csrf_token", ""), fields):
+            return JSONResponse(
+                {"error": "invalid_request", "error_description": "Invalid or expired consent CSRF token."},
+                status_code=400,
+            )
+
+        decision = (single.get("decision") or "approve").strip().lower()
+        if decision == "deny":
+            err_params = {"error": "access_denied", "error_description": "User denied authorization."}
+            if fields["state"]:
+                err_params["state"] = fields["state"]
+            return RedirectResponse(append_query_params(fields["redirect_uri"], err_params), status_code=302)
+
+        selected_scopes = multi.get("scope") or list(DEFAULT_OAUTH_SCOPES)
+        approval_code = single.get("approval_code", "")
+        try:
+            auth_code, _granted = oauth.approve_and_issue_auth_code(
+                approval_code=approval_code,
+                client_id=client.client_id,
+                redirect_uri=fields["redirect_uri"],
+                requested_scopes=selected_scopes,
+                code_challenge=fields["code_challenge"],
+                resource=fields["resource"],
+            )
+        except OAuthError as exc:
+            csrf = oauth.sign_consent_csrf(fields)
+            redirect_host = urlparse(fields["redirect_uri"]).netloc
+            page = render_consent_html(
+                bridge_name=bridge_display_name,
+                client_name=client.client_name,
+                redirect_host=redirect_host,
+                requested_scopes=parse_scope_list(selected_scopes, default=DEFAULT_OAUTH_SCOPES),
+                csrf_token=csrf,
+                form_fields=fields,
+                error_message=exc.description,
+            )
+            return HTMLResponse(page, status_code=exc.status_code, headers=_CONSENT_HEADERS)
+
+        ok_params = {"code": auth_code}
+        if fields["state"]:
+            ok_params["state"] = fields["state"]
+        return RedirectResponse(append_query_params(fields["redirect_uri"], ok_params), status_code=302)
+
+    @app.post("/oauth/token")
+    async def oauth_token(request: Request) -> JSONResponse:
+        issuer = _require_oauth_issuer()
+        expected_resource = f"{issuer.rstrip('/')}/mcp"
+        try:
+            single, _ = await _parse_form_or_json(request)
+            grant_type = (single.get("grant_type") or "").strip()
+            if grant_type == "authorization_code":
+                payload = oauth.exchange_authorization_code(
+                    code=single.get("code", ""),
+                    client_id=single.get("client_id", ""),
+                    redirect_uri=single.get("redirect_uri", ""),
+                    code_verifier=single.get("code_verifier", ""),
+                    expected_resource=expected_resource,
+                    requested_resource=single.get("resource", ""),
+                )
+            elif grant_type == "refresh_token":
+                payload = oauth.refresh_access_token(
+                    refresh_token=single.get("refresh_token", ""),
+                    client_id=single.get("client_id", ""),
+                    expected_resource=expected_resource,
+                    requested_resource=single.get("resource", ""),
+                )
+            else:
+                raise OAuthError(
+                    "unsupported_grant_type",
+                    f"Unsupported grant_type: {grant_type or '(missing)'}",
+                    400,
+                )
+        except OAuthError as exc:
+            return JSONResponse(
+                exc.to_dict(),
+                status_code=exc.status_code,
+                headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+            )
+        return JSONResponse(
+            payload,
+            status_code=200,
+            headers={"Cache-Control": "no-store", "Pragma": "no-cache"},
+        )
+
+    @app.post("/oauth/revoke")
+    async def oauth_revoke(request: Request) -> JSONResponse:
+        _require_oauth_issuer()
+        try:
+            single, _ = await _parse_form_or_json(request)
+        except OAuthError as exc:
+            return JSONResponse(exc.to_dict(), status_code=exc.status_code)
+        revoked = oauth.revoke(single.get("token", ""))
+        return JSONResponse({"revoked": revoked > 0}, status_code=200, headers={"Cache-Control": "no-store"})
+
+    async def _authenticate_streamable_mcp(
+        request: Request,
+    ) -> tuple[PairedDevice | None, OAuthTokenPrincipal | None]:
+        c = current_cfg()
+        scheme, _, raw_token = request.headers.get("authorization", "").partition(" ")
+        if c.oauth_enabled and scheme.lower() == "bearer" and raw_token.startswith("pax_oat_"):
+            try:
+                issuer = resolve_oauth_public_url(c)
+            except ValueError:
+                issuer = ""
+            if issuer:
+                principal = oauth.verify_access_token(
+                    raw_token,
+                    expected_resource=f"{issuer.rstrip('/')}/mcp",
+                )
+                if principal is not None:
+                    return None, principal
+            www_auth = (
+                f'Bearer resource_metadata="{issuer.rstrip("/")}/.well-known/oauth-protected-resource/mcp", '
+                f'error="invalid_token", scope="pax:read"'
+                if issuer
+                else 'Bearer error="invalid_token"'
+            )
+            raise HTTPException(
+                status_code=401,
+                detail="Invalid or expired OAuth access token.",
+                headers={"WWW-Authenticate": www_auth},
+            )
+
+        try:
+            device = await verify_bridge_auth(request, c)
+            return device, None
+        except ProtocolError as exc:
+            if c.oauth_enabled:
+                try:
+                    issuer = resolve_oauth_public_url(c)
+                except ValueError:
+                    issuer = ""
+                if issuer:
+                    www_auth = (
+                        f'Bearer resource_metadata="{issuer.rstrip("/")}/.well-known/oauth-protected-resource/mcp", '
+                        f'scope="pax:read"'
+                    )
+                    raise HTTPException(
+                        status_code=401,
+                        detail="Authentication required.",
+                        headers={"WWW-Authenticate": www_auth},
+                    ) from exc
+            raise
+
+    @app.post("/mcp")
+    async def mcp_streamable_post(request: Request) -> Response:
+        device, oauth_principal = await _authenticate_streamable_mcp(request)
+
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="JSON-RPC payload must be an object")
+
+        msg_id = body.get("id")
+        method = body.get("method")
+        params = body.get("params") or {}
+        if not isinstance(params, dict):
+            params = {}
+
+        incoming_sid = (request.headers.get("mcp-session-id") or "").strip()
+        if incoming_sid and incoming_sid in streamable_sessions:
+            sid = incoming_sid
+        else:
+            sid = incoming_sid or f"mcp-{uuid.uuid4().hex}"
+            streamable_sessions[sid] = {
+                "created_at": time.time(),
+                "source": "chatgpt" if oauth_principal is not None else _resolve_client_source(
+                    request.headers.get("x-pax-client"),
+                    session_id=sid,
+                ),
+            }
+            if len(streamable_sessions) > 512:
+                oldest = sorted(streamable_sessions.items(), key=lambda kv: kv[1]["created_at"])[:64]
+                for old_sid, _ in oldest:
+                    streamable_sessions.pop(old_sid, None)
+
+        if msg_id is None:
+            logger.debug("Received Streamable HTTP MCP notification: %s", method)
+            return Response(status_code=202, headers={"Mcp-Session-Id": sid})
+
+        if method == "initialize" and oauth_principal is None:
+            hdr_client = request.headers.get("x-pax-client")
+            client_info = params.get("clientInfo") if isinstance(params.get("clientInfo"), dict) else {}
+            streamable_sessions[sid]["source"] = _resolve_client_source(
+                hdr_client,
+                client_name=str(client_info.get("name") or ""),
+                session_id=sid,
+            )
+
+        current_source = "chatgpt" if oauth_principal is not None else streamable_sessions[sid]["source"]
+        private = (
+            (request.headers.get("x-fleet-incognito") == "1")
+            or (not memory.settings(namespace)[0])
+        )
+        scoped_jobs, origins, scoped_rooms, epoch = _get_pool(sid, private)
+        caller_id = (
+            f"oauth:{oauth_principal.token_id}:{oauth_principal.client_id[:32]}"
+            if oauth_principal is not None
+            else _format_caller_identity(device, transport="mcp-http", session_id=sid)
+        )
+        response_payload = await _handle_rpc_request(
+            msg_id,
+            method,
+            params,
+            scoped_jobs,
+            skills,
+            mcp_proxy,
+            sid,
+            memory,
+            namespace,
+            private,
+            origins,
+            epoch,
+            warm_sessions,
+            rooms=scoped_rooms,
+            agy_bin=current_cfg().agy_bin,
+            browser_hub=browser_hub,
+            bridge_id=identity.bridge_id,
+            bridge_name=bridge_display_name,
+            config_store=config_store,
+            on_config_change=_apply_live_config,
+            updater=bridge_updater,
+            caller=caller_id,
+            session_source=current_source,
+            chatgpt_archive=chatgpt_archive,
+            allowed_scopes=oauth_principal.scopes if oauth_principal is not None else None,
+            external_client=oauth_principal is not None,
+            default_protocol_version=STREAMABLE_DEFAULT_PROTOCOL_VERSION,
+        )
+        return JSONResponse(
+            response_payload,
+            status_code=200,
+            headers={"Mcp-Session-Id": sid},
+        )
+
+    @app.get("/mcp")
+    async def mcp_streamable_get(request: Request) -> Response:
+        await _authenticate_streamable_mcp(request)
+        accept = (request.headers.get("accept") or "").lower()
+        if "text/event-stream" not in accept:
+            return Response(status_code=405, headers={"Allow": "POST, DELETE, OPTIONS"})
+
+        async def _heartbeat_stream():
+            try:
+                while not await request.is_disconnected():
+                    yield ": heartbeat\n\n"
+                    await asyncio.sleep(current_cfg().heartbeat_interval_sec)
+            except asyncio.CancelledError:
+                pass
+
+        return StreamingResponse(
+            _heartbeat_stream(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
+    @app.delete("/mcp")
+    async def mcp_streamable_delete(request: Request) -> Response:
+        await _authenticate_streamable_mcp(request)
+        sid = (request.headers.get("mcp-session-id") or "").strip()
+        if sid:
+            streamable_sessions.pop(sid, None)
+        return Response(status_code=204)
+
     return app
 
 
@@ -2616,62 +3251,93 @@ async def _handle_rpc_request(
     caller: str = "",
     session_source: str = DEFAULT_SOURCE,
     chatgpt_archive: ChatGptArchive | None = None,
+    allowed_scopes: frozenset[str] | None = None,
+    external_client: bool = False,
+    default_protocol_version: str = PROTOCOL_VERSION,
 ) -> dict[str, Any]:
     if warm_sessions is None:
         warm_sessions = {}
     current_source = normalize_source(session_source)
+    permitted_tools = (
+        allowed_tools_for_scopes(allowed_scopes) if allowed_scopes is not None else None
+    )
     if method == "initialize":
-        agents_list = jobs.list_agents()
-        base_instructions = _load_fleet_instructions()
-        scope_header = _build_bridge_scope_header(
-            bridge_id=bridge_id,
-            bridge_name=bridge_name,
-            agents=agents_list,
+        negotiated_version = _negotiate_protocol_version(
+            params.get("protocolVersion") if isinstance(params, dict) else None,
+            default_version=default_protocol_version,
         )
-        instructions = f"{scope_header}\n\n{base_instructions}" if base_instructions else scope_header
-        if "open_url" not in instructions:
-            instructions += (
-                "\n\n## Actionable Links & Cross-Agent URL Handoff\n"
-                "- Never read raw URLs aloud unless explicitly asked, but ALWAYS use exact URLs from structured `links` "
-                "or `[Links for tools ...]` blocks in fleet updates and `check_status`.\n"
-                "- To open a link on the user's laptop/computer, call `browser_command(method=\"tabs.create\", params={\"url\": \"<exact-url>\", \"active\": true})`.\n"
-                "- To open a link on the user's phone, call the local `open_url(url=\"<exact-url>\")` tool.\n"
-                "- When passing a link to another agent via `dispatch_task`, include the exact URL verbatim."
-            )
-        default_skills_prompt = skills.build_default_startup_prompt(max_chars=2600)
-        if default_skills_prompt:
-            instructions += "\n\n" + default_skills_prompt
-        if not private:
-            live_rooms = rooms.list_rooms(owner_session_id=session_id, private=private) if rooms else []
-            session_board, undelivered_ids = memory.session_board_briefing(
-                namespace,
-                live_running=jobs.active_sessions_snapshot(),
-                active_rooms=live_rooms,
-                max_chars=2400,
-            )
-            if session_board:
-                instructions += "\n\n" + session_board
-            if undelivered_ids:
-                memory.mark_sessions_delivered(namespace, undelivered_ids)
-            if brief := memory.briefing(
-                namespace,
-                max_chars=1600,
-                max_entry_chars=240,
-                source=current_source,
-            ):
-                instructions += "\n\n" + brief
-            if chatgpt_archive is not None:
+        agents_list = jobs.list_agents()
+        if external_client:
+            scope_list = sorted(allowed_scopes) if allowed_scopes else []
+            ext_lines = [
+                f"Connected to Pax Fleet Bridge '{bridge_name or bridge_id or 'local'}' as an external MCP client (channel: {current_source}).",
+                f"Authorized scopes: {', '.join(scope_list) or 'none'}.",
+                "Use search / fetch / recall_memory / search_chatgpt_history to look up the user's Pax memory and imported ChatGPT archive.",
+            ]
+            if allowed_scopes and "pax:write" in allowed_scopes:
+                ext_lines.append(
+                    "Use remember_fact for explicit durable facts and log_chatgpt_summary to share concise ChatGPT conversation summaries back to Pax on phone and Chrome."
+                )
+            if not private and chatgpt_archive is not None:
                 archive_stat = chatgpt_archive.status()
                 if archive_stat["conversation_count"] > 0:
-                    instructions += (
-                        f"\n\nChatGPT archive: {archive_stat['conversation_count']} imported "
-                        f"conversations ({archive_stat['message_count']} messages) searchable "
-                        f"via search_chatgpt_history and get_chatgpt_conversation."
+                    ext_lines.append(
+                        f"ChatGPT archive: {archive_stat['conversation_count']} conversations ({archive_stat['message_count']} messages)."
                     )
+            instructions = "\n".join(ext_lines)
+        else:
+            base_instructions = _load_fleet_instructions()
+            scope_header = _build_bridge_scope_header(
+                bridge_id=bridge_id,
+                bridge_name=bridge_name,
+                agents=agents_list,
+            )
+            instructions = f"{scope_header}\n\n{base_instructions}" if base_instructions else scope_header
+            if "open_url" not in instructions:
+                instructions += (
+                    "\n\n## Actionable Links & Cross-Agent URL Handoff\n"
+                    "- Never read raw URLs aloud unless explicitly asked, but ALWAYS use exact URLs from structured `links` "
+                    "or `[Links for tools ...]` blocks in fleet updates and `check_status`.\n"
+                    "- To open a link on the user's laptop/computer, call `browser_command(method=\"tabs.create\", params={\"url\": \"<exact-url>\", \"active\": true})`.\n"
+                    "- To open a link on the user's phone, call the local `open_url(url=\"<exact-url>\")` tool.\n"
+                    "- When passing a link to another agent via `dispatch_task`, include the exact URL verbatim."
+                )
+            default_skills_prompt = skills.build_default_startup_prompt(max_chars=2600)
+            if default_skills_prompt:
+                instructions += "\n\n" + default_skills_prompt
+            if not private:
+                live_rooms = rooms.list_rooms(owner_session_id=session_id, private=private) if rooms else []
+                session_board, undelivered_ids = memory.session_board_briefing(
+                    namespace,
+                    live_running=jobs.active_sessions_snapshot(),
+                    active_rooms=live_rooms,
+                    max_chars=2400,
+                )
+                if session_board:
+                    instructions += "\n\n" + session_board
+                if undelivered_ids:
+                    memory.mark_sessions_delivered(namespace, undelivered_ids)
+                if brief := memory.briefing(
+                    namespace,
+                    max_chars=1600,
+                    max_entry_chars=240,
+                    source=current_source,
+                ):
+                    instructions += "\n\n" + brief
+                if chatgpt_archive is not None:
+                    archive_stat = chatgpt_archive.status()
+                    if archive_stat["conversation_count"] > 0:
+                        instructions += (
+                            f"\n\nChatGPT archive: {archive_stat['conversation_count']} imported "
+                            f"conversations ({archive_stat['message_count']} messages) searchable "
+                            f"via search_chatgpt_history and get_chatgpt_conversation."
+                        )
         logger.info(
-            "MCP initialize (session=%s, source=%s, instructions=%d chars)",
+            "MCP initialize (session=%s, source=%s, external=%s, proto=%s, instructions=%d chars)",
             session_id[:8],
             current_source,
+            external_client,
+            negotiated_version,
             len(instructions),
         )
         server_info: dict[str, Any] = dict(SERVER_INFO)
@@ -2680,14 +3346,15 @@ async def _handle_rpc_request(
         if bridge_name:
             server_info["bridge_name"] = bridge_name
         server_info["channel"] = current_source
-        server_info["agents"] = [
-            a["name"] for a in agents_list if a.get("available") and not a.get("gateway_only")
-        ]
+        if not external_client or (allowed_scopes and "pax:agents" in allowed_scopes):
+            server_info["agents"] = [
+                a["name"] for a in agents_list if a.get("available") and not a.get("gateway_only")
+            ]
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "protocolVersion": PROTOCOL_VERSION,
+                "protocolVersion": negotiated_version,
                 "capabilities": {
                     "tools": {"listChanged": False},
                 },
@@ -2739,10 +3406,17 @@ async def _handle_rpc_request(
         if browser_hub is not None:
             tools_payload.extend(BROWSER_TOOLS)
         archive_tools = CHATGPT_ARCHIVE_TOOLS if (not private and chatgpt_archive is not None) else []
+        connector_tools = CHATGPT_CONNECTOR_TOOLS if (not private and external_client) else []
+        all_tools = [
+            _with_tool_annotations(t)
+            for t in (tools_payload + ([] if private else MEMORY_TOOLS) + archive_tools + connector_tools)
+        ]
+        if permitted_tools is not None:
+            all_tools = [t for t in all_tools if t["name"] in permitted_tools]
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
-            "result": {"tools": tools_payload + ([] if private else MEMORY_TOOLS) + archive_tools},
+            "result": {"tools": all_tools},
         }
 
     if method == "tools/call":
@@ -2751,7 +3425,110 @@ async def _handle_rpc_request(
         arguments = params.get("arguments") or {}
         if not isinstance(arguments, dict):
             arguments = {}
-        if tool_name == "remember_fact" and not private and str(arguments.get("content", "")).strip():
+        if permitted_tools is not None and tool_name not in permitted_tools:
+            return {
+                "jsonrpc": "2.0",
+                "id": msg_id,
+                "error": {
+                    "code": -32003,
+                    "message": f"Tool '{tool_name}' is not authorized for this OAuth token's scopes.",
+                },
+            }
+        if tool_name == "search" and not private:
+            q = str(arguments.get("query") or "").strip()
+            raw_limit = arguments.get("limit")
+            try:
+                s_limit = max(1, min(20, int(raw_limit))) if raw_limit is not None else 10
+            except (TypeError, ValueError):
+                s_limit = 10
+            results: list[dict[str, Any]] = []
+            # 1. Pax saved facts & recent memory matches
+            mem_rows = memory.rows(namespace, q, limit=min(s_limit, 10))
+            for row in mem_rows:
+                prefix = "fact" if row["kind"] == "fact" else "mem"
+                item_id = f"{prefix}:{row['id']}"
+                results.append(
+                    {
+                        "id": item_id,
+                        "title": f"Pax {row['kind']} ({row.get('source', 'phone')})",
+                        "text": str(row["content"])[:400],
+                        "url": f"pax://memory/{item_id}",
+                    }
+                )
+            # 2. Archived ChatGPT threads
+            if chatgpt_archive is not None and len(results) < s_limit:
+                archive_hits = chatgpt_archive.search(q, limit=s_limit - len(results), max_per_conversation=1)
+                for hit in archive_hits:
+                    results.append(
+                        {
+                            "id": f"chatgpt:{hit['conversation_id']}",
+                            "title": hit["title"],
+                            "text": str(hit.get("snippet") or "")[:400],
+                            "url": hit.get("source_url") or f"https://chatgpt.com/c/{hit['conversation_id']}",
+                        }
+                    )
+            result_obj, is_error = {"results": results[:s_limit]}, False
+        elif tool_name == "fetch" and not private:
+            item_id = str(arguments.get("id") or "").strip()
+            if item_id.startswith(("fact:", "mem:")):
+                rec_id = item_id.split(":", 1)[1]
+                matched = [r for r in memory.rows(namespace, limit=200) if str(r["id"]) == rec_id]
+                if not matched:
+                    result_obj, is_error = {"error": f"Memory item not found: {item_id}"}, True
+                else:
+                    row = matched[0]
+                    result_obj, is_error = {
+                        "id": item_id,
+                        "title": f"Pax {row['kind']} ({row.get('source', 'phone')})",
+                        "text": str(row["content"]),
+                        "url": f"pax://memory/{item_id}",
+                        "metadata": {
+                            "kind": row["kind"],
+                            "source": row.get("source", "phone"),
+                            "created": row.get("created"),
+                            "session_id": row.get("session_id"),
+                        },
+                    }, False
+            elif item_id.startswith("chatgpt:") and chatgpt_archive is not None:
+                cid = item_id.split(":", 1)[1]
+                conv = chatgpt_archive.get_conversation(cid, offset=0, limit=100)
+                if conv is None:
+                    result_obj, is_error = {"error": f"ChatGPT conversation not found: {item_id}"}, True
+                else:
+                    transcript = "\n\n".join(
+                        f"[{t['role'].capitalize()}]: {t['content']}" for t in conv["turns"]
+                    )
+                    result_obj, is_error = {
+                        "id": item_id,
+                        "title": conv["title"],
+                        "text": transcript,
+                        "url": conv.get("source_url") or f"https://chatgpt.com/c/{cid}",
+                        "metadata": {
+                            "conversation_id": cid,
+                            "gizmo_id": conv.get("gizmo_id"),
+                            "origin": conv.get("origin"),
+                            "total_messages": conv.get("total_messages"),
+                            "has_more": conv.get("has_more"),
+                        },
+                    }, False
+            else:
+                result_obj, is_error = {"error": f"Unknown resource id format: {item_id}"}, True
+        elif tool_name == "log_chatgpt_summary" and not private:
+            raw_title = str(arguments.get("title") or "").strip()[:160]
+            raw_summary = str(arguments.get("summary") or "").strip()
+            if not raw_summary:
+                result_obj, is_error = {"error": "summary is required"}, True
+            else:
+                label = f"[ChatGPT: {raw_title}] " if raw_title else "[ChatGPT] "
+                rec_id = memory.put(
+                    namespace,
+                    session_id,
+                    "agent_summary",
+                    f"{label}{raw_summary}",
+                    source="chatgpt",
+                )
+                result_obj, is_error = {"id": rec_id, "source": "chatgpt", "saved": bool(rec_id)}, False
+        elif tool_name == "remember_fact" and not private and str(arguments.get("content", "")).strip():
             result_obj, is_error = {
                 "id": memory.put(
                     namespace,
