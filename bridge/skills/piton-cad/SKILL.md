@@ -48,7 +48,7 @@ Preferred for building multi-feature Parts in a single atomic revision:
       "profiles": [
         { "kind": "rectangle", "id": "sketchProfile1", "name": "Base sketch", "plane": "XY", "width": 80, "height": 40 }
       ],
-      "command": { "type": "extrude", "units": "mm", "profileId": "sketchProfile1", "distance": 6 }
+      "command": { "type": "extrude", "units": "mm", "profileId": "sketchProfile1", "distance": 6, "direction": "forward", "endCondition": "blind" }
     },
     {
       "type": "feature",
@@ -75,10 +75,10 @@ Preferred for building multi-feature Parts in a single atomic revision:
   - Side face (rectangular extrusion): `"support": { "kind": "extrusionSide", "featureId": "extrude1", "side": "uMin"|"uMax"|"vMin"|"vMax" }`
 
 ### Supported Commands (`command` inside `feature`)
-- **Extrude boss / add / cut**:
-  - First body: `{ "type": "extrude", "units": "mm", "profileId": "sketchProfile1", "distance": 6, "direction": "forward"|"reverse"|"symmetric"? }`
-  - Subsequent boss or cut on `targetBodyId`: `{ "type": "extrude", "units": "mm", "profileId": "sketchProfile2", "targetBodyId": "extrude1", "operation": "add"|"cut", "distance": 4, "direction": "reverse"|"forward", "endCondition": "blind"|"throughAll"? }`
-  - Tip: For a blind pocket into the top cap (`side: "end"`), sketch on `extrusionCap` `side: "end"` and cut with `"direction": "reverse"`.
+- **Extrude boss / add / cut** (ALL 6 base fields `type`, `units`, `profileId`, `distance`, `direction`, `endCondition` are strictly required):
+  - First body: `{ "type": "extrude", "units": "mm", "profileId": "sketchProfile1", "distance": 6, "direction": "forward"|"reverse"|"symmetric", "endCondition": "blind"|"throughAll" }`
+  - Subsequent boss or cut on `targetBodyId`: `{ "type": "extrude", "units": "mm", "profileId": "sketchProfile2", "targetBodyId": "extrude1", "operation": "add"|"cut", "distance": 4, "direction": "reverse"|"forward", "endCondition": "blind"|"throughAll" }`
+  - Tip: For a blind pocket into the top cap (`side: "end"`), sketch on `extrusionCap` `side: "end"` and cut with `"direction": "reverse"`, `"endCondition": "blind"`.
 - **Through Hole (single-body rectangular/circular extrusions)**:
   - `{ "type": "hole", "units": "mm", "bodyId": "extrude1", "x": 10, "y": 0, "diameter": 5, "xRef": "minX"|"centerX"|"maxX", "yRef": "minY"|"centerY"|"maxY" }`
   - Prefer parametric anchors (`xRef: "minX"`/`"maxX"`, `yRef: "centerY"`) so holes automatically track plate resizes!
