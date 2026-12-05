@@ -71,6 +71,7 @@ import {
   PLATFORM_AUTH_STORAGE_KEY,
   deletePlatformAccount,
   fetchPlatformUsageSummary,
+  unlockPlatformStage2,
   mintPlatformEphemeralToken,
   normalizePlatformBaseUrl,
   reportPlatformLiveUsage,
@@ -202,6 +203,7 @@ const els = {
   platformTierBadge: document.getElementById('platformTierBadge'),
   platformUsageReset: document.getElementById('platformUsageReset'),
   platformUsageStatus: document.getElementById('platformUsageStatus'),
+  platformBillingBtn: document.getElementById('platformBillingBtn'),
   platformRefreshUsageBtn: document.getElementById('platformRefreshUsageBtn'),
   platformSignOutBtn: document.getElementById('platformSignOutBtn'),
   platformDeleteAccountBtn: document.getElementById('platformDeleteAccountBtn'),
@@ -1765,8 +1767,17 @@ async function handleSendMessage() {
 
   const routeInfo = updateTextRouteStatus();
   const hasByokKey = Boolean(chatSettings.geminiApiKey.trim());
+  const voiceMode = resolveVoiceAuthMode({
+    authMode: chatSettings.authMode,
+    platformSession,
+    geminiApiKey: chatSettings.geminiApiKey,
+  });
   if (routeInfo.route === 'unconfigured' && !hasByokKey) {
-    showBanner('Pair a Pax Bridge (for local text) or add a Gemini API key in Settings to chat.', {
+    const msg =
+      voiceMode === 'managed'
+        ? 'Voice works right now — click the Mic to talk! Pair a Pax Bridge in Settings to unlock $0 local text chat, open-tab context, and agents (or add a Gemini API key).'
+        : 'Pair a Pax Bridge (for $0 local text & agents), sign in for Voice, or add a Gemini API key in Settings.';
+    showBanner(msg, {
       level: 'warn',
       actionLabel: 'Open Settings',
       onAction: () => switchTab('settings'),
@@ -2647,6 +2658,19 @@ async function handleCompletePairing() {
       'ok'
     );
     await syncMcpConfigAndConnect({ forceReconnect: false });
+    if (platformSession?.token && platformSession?.baseUrl) {
+      unlockPlatformStage2({
+        baseUrl: platformSession.baseUrl,
+        token: platformSession.token,
+      })
+        .then((res) => {
+          if (res?.usage) {
+            platformUsage = res.usage;
+            renderPlatformAuthUi();
+          }
+        })
+        .catch(() => {});
+    }
     renderCredentialSyncStatus().catch(() => {});
     setTimeout(() => closeAddBridgeForm(), 700);
   } catch (err) {
@@ -2866,6 +2890,19 @@ async function refreshPlatformUsage({ silent = false } = {}) {
       baseUrl: platformSession.baseUrl,
       token: platformSession.token,
     });
+    if (
+      platformUsage &&
+      platformUsage.freeStage2Unlocked === false &&
+      bridgeRegistry.getAll().length > 0
+    ) {
+      const unlocked = await unlockPlatformStage2({
+        baseUrl: platformSession.baseUrl,
+        token: platformSession.token,
+      }).catch(() => null);
+      if (unlocked?.usage) {
+        platformUsage = unlocked.usage;
+      }
+    }
     renderPlatformAuthUi();
     if (!silent && els.platformUsageStatus) {
       setFormStatus(els.platformUsageStatus, 'Usage refreshed.', 'ok');
@@ -3358,6 +3395,16 @@ els.authModeByokBtn?.addEventListener('click', () => {
 els.platformSignInTabBtn?.addEventListener('click', () => setPlatformFormMode('signin'));
 els.platformSignUpTabBtn?.addEventListener('click', () => setPlatformFormMode('signup'));
 els.platformAuthSubmitBtn?.addEventListener('click', () => handlePlatformAuthSubmit());
+els.platformBillingBtn?.addEventListener('click', () => {
+  const base = normalizePlatformBaseUrl(platformSession?.baseUrl || chatSettings.platformBaseUrl);
+  if (!base) return;
+  const targetUrl = `${base}/dashboard`;
+  if (typeof chrome !== 'undefined' && chrome.tabs?.create) {
+    chrome.tabs.create({ url: targetUrl });
+  } else {
+    window.open(targetUrl, '_blank', 'noopener,noreferrer');
+  }
+});
 els.platformRefreshUsageBtn?.addEventListener('click', () => refreshPlatformUsage({ silent: false }));
 els.platformSignOutBtn?.addEventListener('click', () => handlePlatformSignOut());
 els.platformDeleteAccountBtn?.addEventListener('click', () => {

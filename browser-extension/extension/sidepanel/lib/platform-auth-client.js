@@ -229,6 +229,24 @@ export async function reportPlatformLiveUsage({
   return { ok: true, data };
 }
 
+export async function unlockPlatformStage2({
+  baseUrl,
+  token,
+  reason = 'bridge_paired',
+  fetchImpl = null,
+}) {
+  if (!baseUrl || !token) return null;
+  const { data } = await platformRequest({
+    baseUrl,
+    path: '/api/v1/onboarding/unlock-stage2',
+    method: 'POST',
+    token,
+    body: { reason },
+    fetchImpl,
+  });
+  return data;
+}
+
 export async function deletePlatformAccount({ baseUrl, token, fetchImpl = null }) {
   const { data } = await platformRequest({
     baseUrl,
