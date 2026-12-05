@@ -19,9 +19,11 @@ test('manifest.json configures MV3 sidePanel, toolbar action, and keyboard comma
   assert.equal(manifest.action?.default_popup, undefined);
   assert.ok(manifest.action?.default_title);
 
-  // Keyboard shortcut to toggle/open side panel
+  // Keyboard shortcuts to toggle side panel and activate element picker
   assert.ok(manifest.commands?._execute_action, 'manifest should define _execute_action command');
   assert.ok(manifest.commands._execute_action.suggested_key?.default);
+  assert.ok(manifest.commands?.['pick-element'], 'manifest should define pick-element command');
+  assert.ok(manifest.commands['pick-element'].suggested_key?.default);
 
   // Side panel target file exists on disk
   assert.ok(
@@ -77,4 +79,7 @@ test('background.js enables openPanelOnActionClick and supports sidepanel + popu
   assert.match(bgSrc, /pax-sidepanel/);
   assert.match(bgSrc, /pax-popup/);
   assert.match(bgSrc, /getActiveTabContext/);
+  assert.match(bgSrc, /commands\.onCommand/);
+  assert.match(bgSrc, /toggleElementPicker/);
+  assert.match(bgSrc, /elementPicked/);
 });

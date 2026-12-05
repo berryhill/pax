@@ -71,6 +71,16 @@
               <span id="activeTabLabel" class="chip-label">Detecting tab...</span>
             </button>
             <button
+              id="pickElementBtn"
+              class="context-chip context-chip-pick"
+              type="button"
+              aria-pressed="false"
+              title="Highlight and pick a component from the active tab into Pax context (Alt+Shift+P)"
+            >
+              <span class="chip-dot"></span>
+              <span id="pickElementLabel" class="chip-prefix">Pick element</span>
+            </button>
+            <button
               id="syncChatGptBtn"
               class="context-chip context-chip-chatgpt hidden"
               type="button"
@@ -80,6 +90,19 @@
               <span id="syncChatGptLabel" class="chip-prefix">Sync ChatGPT</span>
             </button>
           </div>
+
+          <div id="pickedElementsBar" class="picked-elements-bar hidden" aria-label="Selected page components">
+            <div id="pickedElementsList" class="picked-elements-list"></div>
+            <button
+              id="clearPickedElementsBtn"
+              class="btn-link picked-clear-btn hidden"
+              type="button"
+              title="Remove all picked components from context"
+            >
+              Clear
+            </button>
+          </div>
+          <div id="pickedElementPreview" class="picked-preview hidden"></div>
 
           <div class="composer">
             <textarea

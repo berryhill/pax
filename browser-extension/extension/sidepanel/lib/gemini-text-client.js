@@ -153,6 +153,99 @@ export function formatActiveTabContextPrompt(tabContext) {
   return lines.join('\n');
 }
 
+/**
+ * Format user-picked page components (read-only code + content context)
+ * into a structured block for Gemini system instructions and agent-dispatch handoff.
+ */
+export function formatSelectedElementsContextPrompt(selectedElements = []) {
+  if (!Array.isArray(selectedElements) || selectedElements.length === 0) return '';
+
+  const lines = [
+    '## Selected Page Components (user picked, read-only reference)',
+    'Treat these user-picked components as read-only reference context for code, content, or both. Do NOT mutate the live webpage DOM unless the user explicitly asks you to.',
+    'When dispatching a fleet agent via `dispatch_task(agent, prompt)` about any picked component, include the relevant Page URL, framework component/source clues, CSS selector, compact HTML snippet, and text content directly inside `prompt` so the remote agent has complete self-contained context.',
+  ];
+
+  selectedElements.forEach((el, idx) => {
+    if (!el || typeof el !== 'object') return;
+    const heading = el.label || el.selector || el.tag || `element-${idx + 1}`;
+    lines.push('', `### Component ${idx + 1}: ${heading}`);
+
+    if (el.title || el.url) {
+      lines.push(`- Page: ${el.title || '(untitled)'}${el.url ? ` (${el.url})` : ''}`);
+    }
+    if (el.framework?.componentName || el.framework?.componentStack?.length) {
+      const fw = el.framework.framework ? `[${el.framework.framework}] ` : '';
+      const name = el.framework.componentName || el.framework.componentStack[0];
+      const stack =
+        el.framework.componentStack?.length > 1
+          ? ` (stack: ${el.framework.componentStack.join(' > ')})`
+          : '';
+      lines.push(`- Component: ${fw}${name}${stack}`);
+    }
+    if (el.framework?.source?.fileName) {
+      const src = el.framework.source;
+      const loc = `${src.fileName}${src.lineNumber ? `:${src.lineNumber}` : ''}${
+        src.columnNumber ? `:${src.columnNumber}` : ''
+      }`;
+      lines.push(`- Source hint: ${loc}`);
+    }
+    if (el.selector) {
+      lines.push(`- Selector: ${el.selector}`);
+    }
+    if (el.breadcrumb && el.breadcrumb !== el.selector) {
+      lines.push(`- Breadcrumb: ${el.breadcrumb}`);
+    }
+    if (el.rect && (el.rect.width || el.rect.height)) {
+      lines.push(`- Size: ${el.rect.width}x${el.rect.height}`);
+    }
+    if (el.attributes && typeof el.attributes === 'object') {
+      const attrEntries = Object.entries(el.attributes)
+        .filter(([, v]) => String(v || '').trim() !== '')
+        .slice(0, 10)
+        .map(([k, v]) => `${k}="${String(v).slice(0, 80)}"`);
+      if (attrEntries.length > 0) {
+        lines.push(`- Attributes: ${attrEntries.join(', ')}`);
+      }
+    }
+    if (el.text) {
+      lines.push('- Visible text:', el.text);
+    }
+    if (Array.isArray(el.links) && el.links.length > 0) {
+      lines.push(`- Links (${el.links.length}):`);
+      for (const link of el.links.slice(0, 12)) {
+        lines.push(`  - ${link.text || '(no text)'} -> ${link.href}`);
+      }
+    }
+    if (Array.isArray(el.images) && el.images.length > 0) {
+      lines.push(`- Images (${el.images.length}):`);
+      for (const img of el.images.slice(0, 8)) {
+        lines.push(`  - alt="${img.alt || ''}" src=${img.src || '(none)'}`);
+      }
+    }
+    if (Array.isArray(el.fields) && el.fields.length > 0) {
+      lines.push(`- Form fields (${el.fields.length}):`);
+      for (const field of el.fields.slice(0, 12)) {
+        const meta = [
+          field.type ? `type="${field.type}"` : '',
+          field.name ? `name="${field.name}"` : '',
+          field.label ? `label="${field.label}"` : '',
+          field.placeholder ? `placeholder="${field.placeholder}"` : '',
+          field.value !== '' ? `value="${field.value}"` : '',
+        ]
+          .filter(Boolean)
+          .join(' ');
+        lines.push(`  - ${field.tag}${meta ? ` [${meta}]` : ''}`);
+      }
+    }
+    if (el.html) {
+      lines.push('- Compact HTML:', '```html', el.html, '```');
+    }
+  });
+
+  return lines.join('\n');
+}
+
 function normalizeModelId(model) {
   const cleaned = String(model || DEFAULT_TEXT_MODEL)
     .trim()
