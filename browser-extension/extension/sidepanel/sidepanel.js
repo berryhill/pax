@@ -66,12 +66,43 @@ import {
   LIVE_MODEL_PRESETS,
   GeminiLiveClient,
 } from './lib/gemini-live-client.js';
+import { ClientVadGate } from './lib/client-vad-gate.js';
+import {
+  PLATFORM_AUTH_STORAGE_KEY,
+  deletePlatformAccount,
+  fetchPlatformUsageSummary,
+  mintPlatformEphemeralToken,
+  normalizePlatformBaseUrl,
+  reportPlatformLiveUsage,
+  resolveVoiceAuthMode,
+  signInPlatformEmail,
+  signOutPlatform,
+  signUpPlatformEmail,
+} from './lib/platform-auth-client.js';
+import {
+  applyBridgeUpdate,
+  clearBridgeMemory,
+  exportBridgeMemory,
+  fetchBridgeConfig,
+  fetchBridgeUpdateStatus,
+  parseChatGptExportJson,
+  patchBridgeConfig,
+  resetBridgeConfig,
+  resolveTextChatRoute,
+  streamBridgeChat,
+} from './lib/bridge-chat-client.js';
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
-const CHAT_SETTINGS_VERSION = 3;
+const CHAT_SETTINGS_VERSION = 4;
 const LEGACY_DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
 const LEGACY_DEFAULT_LIVE_MODEL = 'gemini-3.1-flash-live-preview';
+const DEFAULT_QUICK_PROMPTS = Object.freeze([
+  'Summarize this page',
+  'Check fleet status',
+  'Explain selected component',
+]);
+const USAGE_RING_CIRCUMFERENCE = 2 * Math.PI * 18;
 
 const TEXT_SYSTEM_PROMPT = [
   'You are Pax, a concise, capable personal AI assistant running inside the user\'s Chrome Side Panel with full parity to Pax on Android.',
@@ -109,6 +140,9 @@ const VOICE_SYSTEM_PROMPT = [
 
 const els = {
   headerOrb: document.getElementById('headerOrb'),
+  routePill: document.getElementById('routePill'),
+  routeDot: document.getElementById('routeDot'),
+  routePillLabel: document.getElementById('routePillLabel'),
   mcpDot: document.getElementById('mcpDot'),
   mcpPillLabel: document.getElementById('mcpPillLabel'),
   wsDot: document.getElementById('wsDot'),
@@ -123,6 +157,7 @@ const els = {
 
   chatBanner: document.getElementById('chatBanner'),
   timeline: document.getElementById('timeline'),
+  quickPromptsBar: document.getElementById('quickPromptsBar'),
   voiceStrip: document.getElementById('voiceStrip'),
   voiceOrb: document.getElementById('voiceOrb'),
   voiceStateLabel: document.getElementById('voiceStateLabel'),
@@ -145,7 +180,35 @@ const els = {
   stopGenBtn: document.getElementById('stopGenBtn'),
   sendBtn: document.getElementById('sendBtn'),
 
-  // Chat & voice settings
+  // Account & AI provider settings
+  authModeManagedBtn: document.getElementById('authModeManagedBtn'),
+  authModeByokBtn: document.getElementById('authModeByokBtn'),
+  managedCloudPane: document.getElementById('managedCloudPane'),
+  byokProviderPane: document.getElementById('byokProviderPane'),
+  platformBaseUrl: document.getElementById('platformBaseUrl'),
+  platformSignedOutForm: document.getElementById('platformSignedOutForm'),
+  platformSignInTabBtn: document.getElementById('platformSignInTabBtn'),
+  platformSignUpTabBtn: document.getElementById('platformSignUpTabBtn'),
+  platformNameWrap: document.getElementById('platformNameWrap'),
+  platformNameInput: document.getElementById('platformNameInput'),
+  platformEmailInput: document.getElementById('platformEmailInput'),
+  platformPasswordInput: document.getElementById('platformPasswordInput'),
+  platformAuthStatus: document.getElementById('platformAuthStatus'),
+  platformAuthSubmitBtn: document.getElementById('platformAuthSubmitBtn'),
+  platformSignedInCard: document.getElementById('platformSignedInCard'),
+  platformUsageRingFill: document.getElementById('platformUsageRingFill'),
+  platformUsagePercent: document.getElementById('platformUsagePercent'),
+  platformUserEmail: document.getElementById('platformUserEmail'),
+  platformTierBadge: document.getElementById('platformTierBadge'),
+  platformUsageReset: document.getElementById('platformUsageReset'),
+  platformUsageStatus: document.getElementById('platformUsageStatus'),
+  platformRefreshUsageBtn: document.getElementById('platformRefreshUsageBtn'),
+  platformSignOutBtn: document.getElementById('platformSignOutBtn'),
+  platformDeleteAccountBtn: document.getElementById('platformDeleteAccountBtn'),
+  platformDeleteConfirmBox: document.getElementById('platformDeleteConfirmBox'),
+  platformDeleteConfirmBtn: document.getElementById('platformDeleteConfirmBtn'),
+  platformDeleteCancelBtn: document.getElementById('platformDeleteCancelBtn'),
+
   geminiApiKey: document.getElementById('geminiApiKey'),
   textModelSelect: document.getElementById('textModelSelect'),
   textModelCustom: document.getElementById('textModelCustom'),
@@ -156,14 +219,42 @@ const els = {
   liveModelCustom: document.getElementById('liveModelCustom'),
   customLiveModelWrap: document.getElementById('customLiveModelWrap'),
   voiceName: document.getElementById('voiceName'),
+  previewVoiceBtn: document.getElementById('previewVoiceBtn'),
+  voicePreviewHint: document.getElementById('voicePreviewHint'),
+  bargeInEnabled: document.getElementById('bargeInEnabled'),
+  liveTranscription: document.getElementById('liveTranscription'),
+  clientVadEnabled: document.getElementById('clientVadEnabled'),
   memorySync: document.getElementById('memorySync'),
+  incognitoMode: document.getElementById('incognitoMode'),
+  localHistoryStats: document.getElementById('localHistoryStats'),
+  clearLocalHistoryBtn: document.getElementById('clearLocalHistoryBtn'),
+  pairedBridgeMemorySection: document.getElementById('pairedBridgeMemorySection'),
+  bridgeMemoryStatus: document.getElementById('bridgeMemoryStatus'),
+  exportBridgeMemoryBtn: document.getElementById('exportBridgeMemoryBtn'),
+  clearBridgeMemoryBtn: document.getElementById('clearBridgeMemoryBtn'),
+  deviceEd25519Value: document.getElementById('deviceEd25519Value'),
+  copyDeviceIdBtn: document.getElementById('copyDeviceIdBtn'),
   saveChatSettingsBtn: document.getElementById('saveChatSettingsBtn'),
   chatSettingsSaved: document.getElementById('chatSettingsSaved'),
 
-  // Paired bridges (multi-bridge MCP registry)
+  // Connected machines & tucked Machine Admin
+  standaloneBanner: document.getElementById('standaloneBanner'),
   pairedBridgesSummary: document.getElementById('pairedBridgesSummary'),
   pairedBridgesList: document.getElementById('pairedBridgesList'),
   toggleAddBridgeBtn: document.getElementById('toggleAddBridgeBtn'),
+  machineAdminPanel: document.getElementById('machineAdminPanel'),
+  machineAdminTitle: document.getElementById('machineAdminTitle'),
+  closeMachineAdminBtn: document.getElementById('closeMachineAdminBtn'),
+  machineAdminMeta: document.getElementById('machineAdminMeta'),
+  machineAdminAgents: document.getElementById('machineAdminAgents'),
+  machineConfigReloadBtn: document.getElementById('machineConfigReloadBtn'),
+  machineConfigResetBtn: document.getElementById('machineConfigResetBtn'),
+  machineConfigStatus: document.getElementById('machineConfigStatus'),
+  machineConfigList: document.getElementById('machineConfigList'),
+  machineUpdateCheckBtn: document.getElementById('machineUpdateCheckBtn'),
+  machineUpdateInfo: document.getElementById('machineUpdateInfo'),
+  machineUpdateApplyBtn: document.getElementById('machineUpdateApplyBtn'),
+
   addBridgePanel: document.getElementById('addBridgePanel'),
   addBridgeTitle: document.getElementById('addBridgeTitle'),
   cancelAddBridgeBtn: document.getElementById('cancelAddBridgeBtn'),
@@ -185,7 +276,15 @@ const els = {
   manualFormStatus: document.getElementById('manualFormStatus'),
   testSaveBridgeBtn: document.getElementById('testSaveBridgeBtn'),
 
-  // Local browser automation bridge settings (full popup parity)
+  // Browser context, routing & local automation
+  textRouteStatusBadge: document.getElementById('textRouteStatusBadge'),
+  textRouteStatusText: document.getElementById('textRouteStatusText'),
+  textRoutingModeSelect: document.getElementById('textRoutingModeSelect'),
+  attachActiveTabDefault: document.getElementById('attachActiveTabDefault'),
+  importChatGptArchiveBtn: document.getElementById('importChatGptArchiveBtn'),
+  importChatGptArchiveInput: document.getElementById('importChatGptArchiveInput'),
+  importChatGptStatus: document.getElementById('importChatGptStatus'),
+  localAutomationDetails: document.getElementById('localAutomationDetails'),
   bridgeStatusDot: document.getElementById('bridgeStatusDot'),
   bridgeStatusBadge: document.getElementById('bridgeStatusBadge'),
   bridgeSettingsSaved: document.getElementById('bridgeSettingsSaved'),
@@ -200,6 +299,12 @@ const els = {
   saveBridgeBtn: document.getElementById('saveBridgeBtn'),
   toggleBridgeBtn: document.getElementById('toggleBridgeBtn'),
   reconnectBridgeBtn: document.getElementById('reconnectBridgeBtn'),
+
+  // Appearance, quick prompts, credential sync & diagnostics
+  themeSelect: document.getElementById('themeSelect'),
+  quickPromptsList: document.getElementById('quickPromptsList'),
+  quickPromptInput: document.getElementById('quickPromptInput'),
+  addQuickPromptBtn: document.getElementById('addQuickPromptBtn'),
   credentialSyncEnabled: document.getElementById('credentialSyncEnabled'),
   credentialSyncBadge: document.getElementById('credentialSyncBadge'),
   credentialSyncStatus: document.getElementById('credentialSyncStatus'),
@@ -207,6 +312,7 @@ const els = {
   restoreBackupBtn: document.getElementById('restoreBackupBtn'),
   restoreBackupInput: document.getElementById('restoreBackupInput'),
   backupStatusText: document.getElementById('backupStatusText'),
+  exportDiagnosticsBtn: document.getElementById('exportDiagnosticsBtn'),
   mcpStatusText: document.getElementById('mcpStatusText'),
   reconnectMcpBtn: document.getElementById('reconnectMcpBtn'),
   detachAllBtn: document.getElementById('detachAllBtn'),
@@ -239,12 +345,32 @@ let lastModelsFetchKey = '';
 
 let chatSettings = {
   settingsVersion: CHAT_SETTINGS_VERSION,
+  authMode: 'byok',
+  platformBaseUrl: '',
   geminiApiKey: '',
   textModel: DEFAULT_TEXT_MODEL,
   liveModel: DEFAULT_LIVE_MODEL,
   voiceName: DEFAULT_LIVE_VOICE,
+  textRoutingMode: 'bridge-first',
+  attachActiveTabDefault: false,
+  bargeInEnabled: true,
+  liveTranscription: true,
+  clientVadEnabled: true,
+  incognitoMode: false,
   memorySync: true,
+  theme: 'system',
+  quickPrompts: [...DEFAULT_QUICK_PROMPTS],
 };
+
+let platformSession = null;
+let platformUsage = null;
+let platformAuthFormMode = 'signin';
+let activeManagedVoiceMeta = null;
+let voiceInputSamplesSent = 0;
+let voiceOutputBase64Bytes = 0;
+let activeAdminBridgeId = null;
+const bridgeConversationIds = new Map();
+const vadGate = new ClientVadGate({ enabled: true });
 
 function sendBgAction(action, payload = {}) {
   return chrome.runtime.sendMessage({ action, ...payload });
@@ -471,13 +597,30 @@ function renderTimeline() {
   if (nearBottom) {
     els.timeline.scrollTop = els.timeline.scrollHeight;
   }
+
+  if (els.localHistoryStats) {
+    const count = store.messages.length;
+    els.localHistoryStats.textContent = `On-Device History: ${count} ${count === 1 ? 'message' : 'messages'}`;
+  }
+  if (els.quickPromptsBar) {
+    const showQuick =
+      store.messages.length === 0 &&
+      Array.isArray(chatSettings.quickPrompts) &&
+      chatSettings.quickPrompts.length > 0;
+    els.quickPromptsBar.classList.toggle('hidden', !showQuick);
+  }
 }
 
 async function ensureDeviceIdentity() {
   if (!deviceIdentity) {
     deviceIdentity = await getOrCreateDeviceIdentity();
+  }
+  if (deviceIdentity) {
     if (els.deviceIdentityHint) {
       els.deviceIdentityHint.textContent = `Extension Device ID: ${deviceIdentity.deviceId}`;
+    }
+    if (els.deviceEd25519Value) {
+      els.deviceEd25519Value.textContent = deviceIdentity.deviceId;
     }
   }
   return deviceIdentity;
@@ -488,13 +631,83 @@ function getAuthSignerForBridge(bridge) {
   return createPaxRequestSigner(deviceIdentity);
 }
 
+function hasAnyCloudVoiceOrTextAuth() {
+  return Boolean(
+    chatSettings.geminiApiKey.trim() ||
+      (platformSession?.token && normalizePlatformBaseUrl(platformSession?.baseUrl))
+  );
+}
+
+function updateTextRouteStatus() {
+  const bridges = bridgeRegistry.getBridges();
+  const routeInfo = resolveTextChatRoute({
+    textRoutingMode: chatSettings.textRoutingMode,
+    bridges,
+    mcpAggregateState: lastMcpAggregateState,
+    hasCloudAuth: Boolean(chatSettings.geminiApiKey.trim()),
+  });
+
+  if (els.routePillLabel) {
+    els.routePillLabel.textContent = routeInfo.route === 'bridge' ? 'Local' : 'Cloud';
+  }
+  if (els.routeDot) {
+    els.routeDot.className =
+      routeInfo.route === 'bridge'
+        ? 'dot dot-connected'
+        : routeInfo.route === 'cloud'
+          ? 'dot dot-partial'
+          : 'dot dot-disconnected';
+  }
+  if (els.routePill) {
+    els.routePill.title = `Text & Coding Route: ${routeInfo.label}`;
+  }
+  if (els.textRouteStatusBadge) {
+    els.textRouteStatusBadge.textContent = routeInfo.badge;
+    els.textRouteStatusBadge.className =
+      routeInfo.route === 'bridge'
+        ? 'badge badge-connected'
+        : routeInfo.route === 'cloud'
+          ? 'badge badge-connecting'
+          : 'badge badge-disconnected';
+  }
+  if (els.textRouteStatusText) {
+    els.textRouteStatusText.textContent = `Active Route: ${routeInfo.label}`;
+  }
+  return routeInfo;
+}
+
+function updateZeroBridgeVisibility() {
+  const bridges = bridgeRegistry.getBridges();
+  const hasBridges = bridges.length > 0;
+  if (els.standaloneBanner) {
+    els.standaloneBanner.classList.toggle('hidden', hasBridges);
+  }
+  if (els.pairedBridgeMemorySection) {
+    els.pairedBridgeMemorySection.classList.toggle('hidden', !hasBridges);
+  }
+  if (activeAdminBridgeId && !bridges.some((b) => b.id === activeAdminBridgeId)) {
+    closeMachineAdmin();
+  }
+  updateTextRouteStatus();
+}
+
 function syncChatStatusBanner() {
-  if (!chatSettings.geminiApiKey.trim()) {
-    showBanner('Add your Gemini API key in Bridge / Settings to start chatting or using voice.', {
-      level: 'warn',
-      actionLabel: 'Configure',
-      onAction: () => switchTab('settings'),
-    });
+  const routeInfo = updateTextRouteStatus();
+  const voiceAuth = resolveVoiceAuthMode({
+    authMode: chatSettings.authMode,
+    platformSession,
+    geminiApiKey: chatSettings.geminiApiKey,
+  });
+
+  if (routeInfo.route === 'unconfigured' && voiceAuth === 'unconfigured') {
+    showBanner(
+      'Sign in to Managed Cloud, add a Gemini API key, or pair a Pax Bridge in Settings to start.',
+      {
+        level: 'warn',
+        actionLabel: 'Open Settings',
+        onAction: () => switchTab('settings'),
+      }
+    );
     return;
   }
 
@@ -512,7 +725,7 @@ function syncChatStatusBanner() {
 }
 
 async function flushTurnsToBridgeMemory(explicitTurns = null) {
-  if (!chatSettings.memorySync) return;
+  if (chatSettings.incognitoMode || !chatSettings.memorySync) return;
   const turns = explicitTurns || store.getUnsyncedTurns();
   if (!turns || turns.length === 0) return;
 
@@ -670,11 +883,8 @@ function renderPairedBridgesList() {
   }
 
   els.pairedBridgesList.textContent = '';
+  updateZeroBridgeVisibility();
   if (bridges.length === 0) {
-    const empty = document.createElement('div');
-    empty.className = 'muted';
-    empty.textContent = 'No paired bridges yet. Add a remote bridge or configure the local bridge below.';
-    els.pairedBridgesList.appendChild(empty);
     return;
   }
 
@@ -781,6 +991,14 @@ function renderPairedBridgesList() {
       btns.appendChild(memBtn);
     }
 
+    const manageBtn = document.createElement('button');
+    manageBtn.type = 'button';
+    manageBtn.className = 'btn-link';
+    manageBtn.textContent = 'Manage';
+    manageBtn.title = 'Open tucked Bridge Runtime Config & OTA Updates';
+    manageBtn.addEventListener('click', () => openMachineAdmin(bridge));
+    btns.appendChild(manageBtn);
+
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
     editBtn.className = 'btn-link';
@@ -811,7 +1029,7 @@ async function syncMcpConfigAndConnect({ forceReconnect = false } = {}) {
   if (enabled.some((b) => b.authMode === 'ed25519')) {
     await ensureDeviceIdentity();
   }
-  const incognito = !chatSettings.memorySync;
+  const incognito = Boolean(chatSettings.incognitoMode || !chatSettings.memorySync);
   await mcpClient.syncBridges(enabled, { incognito, forceReconnect });
 }
 
@@ -1194,7 +1412,14 @@ const playbackQueue = new PcmPlaybackQueue({
 
 const micCapture = new MicCapture({
   onPcmChunk: (int16) => {
-    liveClient.sendAudioPcmInt16(int16);
+    if (!liveClient.isActive) return;
+    const verdict = vadGate.process(int16);
+    if (verdict.action === 'send_audio') {
+      voiceInputSamplesSent += int16.length;
+      liveClient.sendAudioPcmInt16(int16);
+    } else if (verdict.action === 'send_audio_stream_end') {
+      liveClient.sendAudioStreamEnd();
+    }
   },
   onLevel: (level) => {
     if (!liveClient.isActive) return;
@@ -1203,19 +1428,55 @@ const micCapture = new MicCapture({
   },
 });
 
+async function flushManagedVoiceUsage() {
+  const meta = activeManagedVoiceMeta;
+  if (!meta) return;
+  activeManagedVoiceMeta = null;
+  const audioInputSeconds = voiceInputSamplesSent / 16000;
+  // Base64 PCM at 24kHz 16-bit mono: 48,000 raw bytes/sec (~64,000 base64 chars/sec)
+  const audioOutputSeconds = (voiceOutputBase64Bytes * 0.75) / 48000;
+  voiceInputSamplesSent = 0;
+  voiceOutputBase64Bytes = 0;
+
+  if (!platformSession?.token || !platformSession?.baseUrl) return;
+  if (audioInputSeconds < 0.25 && audioOutputSeconds < 0.25) return;
+
+  try {
+    await reportPlatformLiveUsage({
+      baseUrl: platformSession.baseUrl,
+      token: platformSession.token,
+      eventId: `ext-voice-${meta.sessionId}-${Date.now()}`,
+      sessionId: meta.sessionId,
+      model: meta.model,
+      audioInputSeconds: Number(audioInputSeconds.toFixed(2)),
+      audioOutputSeconds: Number(audioOutputSeconds.toFixed(2)),
+    });
+    refreshPlatformUsage({ silent: true }).catch(() => {});
+  } catch {
+    // Non-fatal usage telemetry failure
+  }
+}
+
 const liveClient = new GeminiLiveClient({
   onStateChange: () => updateVoiceUi(),
   onAudioChunk: (base64Pcm) => {
+    if (typeof base64Pcm === 'string') {
+      voiceOutputBase64Bytes += base64Pcm.length;
+    }
     playbackQueue.enqueueBase64(base64Pcm);
   },
   onInputTranscription: (delta) => {
+    if (!chatSettings.liveTranscription) return;
     store.appendLiveTranscript('user', delta);
   },
   onOutputTranscription: (delta) => {
+    if (!chatSettings.liveTranscription) return;
     store.appendLiveTranscript('assistant', delta);
   },
   onInterrupted: () => {
-    playbackQueue.interrupt();
+    if (chatSettings.bargeInEnabled) {
+      playbackQueue.interrupt();
+    }
     const finalized = store.finalizeLiveTurn();
     if (finalized.length > 0) {
       store.save();
@@ -1266,7 +1527,9 @@ const liveClient = new GeminiLiveClient({
   onClose: ({ code, reason, intentional }) => {
     micCapture.stop();
     playbackQueue.interrupt();
+    vadGate.reset();
     isVoiceSpeaking = false;
+    flushManagedVoiceUsage().catch(() => {});
     const finalized = store.finalizeLiveTurn();
     if (finalized.length > 0) {
       store.save();
@@ -1333,8 +1596,13 @@ async function startVoiceSession() {
   if (chatSettingsDirty) {
     await saveChatSettings({ showIndicator: false });
   }
-  if (!chatSettings.geminiApiKey.trim()) {
-    showBanner('Add your Gemini API key to start Live voice.', {
+  const voiceMode = resolveVoiceAuthMode({
+    authMode: chatSettings.authMode,
+    platformSession,
+    geminiApiKey: chatSettings.geminiApiKey,
+  });
+  if (voiceMode === 'unconfigured') {
+    showBanner('Sign in to Managed Cloud or add a Gemini API key in Settings to start Live voice.', {
       level: 'warn',
       actionLabel: 'Open Settings',
       onAction: () => switchTab('settings'),
@@ -1344,6 +1612,9 @@ async function startVoiceSession() {
 
   syncChatStatusBanner();
   isVoiceMuted = false;
+  vadGate.setEnabled(chatSettings.clientVadEnabled);
+  voiceInputSamplesSent = 0;
+  voiceOutputBase64Bytes = 0;
 
   try {
     await playbackQueue.ensureStarted();
@@ -1377,23 +1648,50 @@ async function startVoiceSession() {
     const historyTurns = store.toGeminiHistory({ maxTurns: 16 });
     const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
 
-    await liveClient.connect({
-      apiKey: chatSettings.geminiApiKey,
-      model: chatSettings.liveModel,
-      voiceName: chatSettings.voiceName,
-      systemInstruction,
-      tools: effectiveTools,
-      historyTurns,
-    });
+    if (voiceMode === 'managed') {
+      const minted = await mintPlatformEphemeralToken({
+        baseUrl: platformSession.baseUrl,
+        token: platformSession.token,
+      });
+      activeManagedVoiceMeta = {
+        sessionId: minted.sessionId || `live-${Date.now()}`,
+        model: minted.model || DEFAULT_LIVE_MODEL,
+      };
+      await liveClient.connect({
+        ephemeralWsUrl: minted.wsUrl,
+        ephemeralToken: minted.token,
+        model: minted.model || DEFAULT_LIVE_MODEL,
+        voiceName: chatSettings.voiceName,
+        systemInstruction,
+        tools: effectiveTools,
+        historyTurns,
+      });
+      store.addMessage({
+        role: 'system',
+        mode: 'system',
+        text: `Managed Live voice started (${chatSettings.voiceName} • ${minted.model || DEFAULT_LIVE_MODEL}). Speak freely or type below.`,
+      });
+    } else {
+      activeManagedVoiceMeta = null;
+      await liveClient.connect({
+        apiKey: chatSettings.geminiApiKey,
+        model: chatSettings.liveModel,
+        voiceName: chatSettings.voiceName,
+        systemInstruction,
+        tools: effectiveTools,
+        historyTurns,
+      });
+      store.addMessage({
+        role: 'system',
+        mode: 'system',
+        text: `Live voice started (${chatSettings.voiceName}). Speak freely or type below.`,
+      });
+    }
 
-    store.addMessage({
-      role: 'system',
-      mode: 'system',
-      text: `Live voice started (${chatSettings.voiceName}). Speak freely or type below.`,
-    });
     store.save();
     updateVoiceUi();
   } catch (err) {
+    activeManagedVoiceMeta = null;
     micCapture.stop();
     playbackQueue.interrupt();
     const errMsg = `Could not start Live voice: ${err?.message || String(err)}`;
@@ -1408,8 +1706,10 @@ async function stopVoiceSession() {
   pendingVoiceAfterMicGrant = false;
   micCapture.stop();
   playbackQueue.interrupt();
+  vadGate.reset();
   const wasActive = liveClient.state === 'active' || liveClient.state === 'connecting';
   liveClient.close();
+  await flushManagedVoiceUsage();
 
   const finalized = store.finalizeLiveTurn();
   if (wasActive) {
@@ -1463,8 +1763,10 @@ async function handleSendMessage() {
 
   if (isGeneratingText) return;
 
-  if (!chatSettings.geminiApiKey.trim()) {
-    showBanner('Add your Gemini API key in Bridge / Settings to chat.', {
+  const routeInfo = updateTextRouteStatus();
+  const hasByokKey = Boolean(chatSettings.geminiApiKey.trim());
+  if (routeInfo.route === 'unconfigured' && !hasByokKey) {
+    showBanner('Pair a Pax Bridge (for local text) or add a Gemini API key in Settings to chat.', {
       level: 'warn',
       actionLabel: 'Open Settings',
       onAction: () => switchTab('settings'),
@@ -1478,6 +1780,11 @@ async function handleSendMessage() {
 
   // Capture prior history BEFORE adding current user turn
   const priorHistory = store.toGeminiHistory({ maxTurns: 24 });
+  const priorBridgeHistory = store.messages
+    .filter((m) => (m.role === 'user' || m.role === 'assistant') && m.text)
+    .slice(-16)
+    .map((m) => ({ role: m.role, text: m.text }));
+
   const userMsg = store.addMessage({
     role: 'user',
     mode: 'text',
@@ -1494,54 +1801,148 @@ async function handleSendMessage() {
   let turnsToSync = null;
   try {
     await ensureMcpReady();
-    const systemInstruction = await buildSystemPrompt({ voice: false });
-    const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
-    const result = await runTurnBasedChat({
-      apiKey: chatSettings.geminiApiKey,
-      model: chatSettings.textModel,
-      systemInstruction,
-      history: priorHistory,
-      userMessage: text,
-      tools: effectiveTools,
-      signal: textAbortController.signal,
-      onToolCall: async ({ name, args }) => {
-        const chip = store.addMessage({
-          role: 'tool',
-          mode: 'text',
-          toolName: name,
-          toolArgs: args,
-          status: 'running',
-        });
-        try {
-          const toolRes = await executeUnifiedToolCall({ name, args });
-          store.updateMessage(chip.id, {
-            status: toolRes.isError ? 'error' : 'done',
-            toolResult: toolRes.response,
-            isError: toolRes.isError,
-          });
-          store.save();
-          return toolRes;
-        } catch (err) {
-          const errMsg = err?.message || String(err);
-          store.updateMessage(chip.id, {
-            status: 'error',
-            toolResult: { error: errMsg },
-            isError: true,
-          });
-          store.save();
-          throw err;
-        }
-      },
-    });
+    const latestRoute = updateTextRouteStatus();
+    let handledByBridge = false;
 
-    const assistantMsg = store.addMessage({
-      role: 'assistant',
-      mode: 'text',
-      text: result.text || '(Empty response)',
-      synced: false,
-    });
-    turnsToSync = [userMsg, assistantMsg];
-    await store.save();
+    if (latestRoute.route === 'bridge' && latestRoute.bridge) {
+      const targetBridge = latestRoute.bridge;
+      const contextParts = [];
+      if (includeActiveTab) {
+        const tabCtx = await sendBgAction('getActiveTabContext').catch(() => null);
+        const formatted = formatActiveTabContextPrompt(tabCtx);
+        if (formatted) contextParts.push(formatted);
+      }
+      if (pickedElements.length > 0) {
+        const formattedPicked = formatSelectedElementsContextPrompt(pickedElements);
+        if (formattedPicked) contextParts.push(formattedPicked);
+      }
+
+      const authSigner =
+        targetBridge.authMode === 'ed25519'
+          ? createPaxRequestSigner(await ensureDeviceIdentity())
+          : null;
+
+      let streamingMsg = null;
+      const bridgeRes = await streamBridgeChat({
+        httpUrl: targetBridge.httpUrl,
+        token: targetBridge.authMode === 'bearer' ? targetBridge.token : '',
+        authSigner,
+        message: text,
+        threadId: store.sessionId,
+        conversationId: bridgeConversationIds.get(targetBridge.id) || undefined,
+        context: contextParts.join('\n\n'),
+        history: priorBridgeHistory,
+        incognito: Boolean(chatSettings.incognitoMode),
+        signal: textAbortController.signal,
+        onTool: (evt) => {
+          store.addMessage({
+            role: 'tool',
+            mode: 'text',
+            toolName: `${evt.agent || 'local'}:step`,
+            toolArgs: { step: evt.step },
+            status: 'done',
+          });
+          renderTimeline();
+        },
+        onDelta: (_piece, fullSoFar) => {
+          if (!streamingMsg) {
+            streamingMsg = store.addMessage({
+              role: 'assistant',
+              mode: 'text',
+              text: fullSoFar,
+              synced: true,
+            });
+          } else {
+            store.updateMessage(streamingMsg.id, { text: fullSoFar });
+          }
+          renderTimeline();
+        },
+      });
+
+      if (bridgeRes.ok) {
+        handledByBridge = true;
+        if (bridgeRes.conversationId) {
+          bridgeConversationIds.set(targetBridge.id, bridgeRes.conversationId);
+        }
+        const finalText = bridgeRes.text || '(Empty response)';
+        if (streamingMsg) {
+          store.updateMessage(streamingMsg.id, { text: finalText, synced: true });
+        } else {
+          store.addMessage({
+            role: 'assistant',
+            mode: 'text',
+            text: finalText,
+            synced: true,
+          });
+        }
+        // Bridge already persisted turns into its local SQLite memory when non-incognito
+        store.markTurnsSynced([userMsg.id]);
+        await store.save();
+      } else if (bridgeRes.fallbackRecommended && hasByokKey) {
+        store.addMessage({
+          role: 'system',
+          mode: 'system',
+          text: `Local Bridge chat unavailable (${bridgeRes.error}); falling back to Cloud.`,
+        });
+        await store.save();
+      } else {
+        throw new Error(bridgeRes.error || 'Local Bridge chat failed');
+      }
+    }
+
+    if (!handledByBridge) {
+      if (!hasByokKey) {
+        throw new Error('Bridge offline and no Cloud fallback Gemini API key is configured.');
+      }
+      const systemInstruction = await buildSystemPrompt({ voice: false });
+      const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
+      const result = await runTurnBasedChat({
+        apiKey: chatSettings.geminiApiKey,
+        model: chatSettings.textModel,
+        systemInstruction,
+        history: priorHistory,
+        userMessage: text,
+        tools: effectiveTools,
+        signal: textAbortController.signal,
+        onToolCall: async ({ name, args }) => {
+          const chip = store.addMessage({
+            role: 'tool',
+            mode: 'text',
+            toolName: name,
+            toolArgs: args,
+            status: 'running',
+          });
+          try {
+            const toolRes = await executeUnifiedToolCall({ name, args });
+            store.updateMessage(chip.id, {
+              status: toolRes.isError ? 'error' : 'done',
+              toolResult: toolRes.response,
+              isError: toolRes.isError,
+            });
+            store.save();
+            return toolRes;
+          } catch (err) {
+            const errMsg = err?.message || String(err);
+            store.updateMessage(chip.id, {
+              status: 'error',
+              toolResult: { error: errMsg },
+              isError: true,
+            });
+            store.save();
+            throw err;
+          }
+        },
+      });
+
+      const assistantMsg = store.addMessage({
+        role: 'assistant',
+        mode: 'text',
+        text: result.text || '(Empty response)',
+        synced: false,
+      });
+      turnsToSync = [userMsg, assistantMsg];
+      await store.save();
+    }
   } catch (err) {
     if (err?.name === 'AbortError') {
       store.addMessage({
@@ -1692,6 +2093,8 @@ async function loadChatSettings() {
 
     chatSettings = {
       settingsVersion: CHAT_SETTINGS_VERSION,
+      authMode: saved.authMode === 'managed' ? 'managed' : 'byok',
+      platformBaseUrl: typeof saved.platformBaseUrl === 'string' ? saved.platformBaseUrl : '',
       geminiApiKey: typeof saved.geminiApiKey === 'string' ? saved.geminiApiKey : '',
       textModel,
       liveModel,
@@ -1699,7 +2102,18 @@ async function loadChatSettings() {
         typeof saved.voiceName === 'string' && saved.voiceName.trim()
           ? saved.voiceName.trim()
           : DEFAULT_LIVE_VOICE,
+      textRoutingMode: saved.textRoutingMode === 'cloud-only' ? 'cloud-only' : 'bridge-first',
+      attachActiveTabDefault: Boolean(saved.attachActiveTabDefault),
+      bargeInEnabled: saved.bargeInEnabled !== false,
+      liveTranscription: saved.liveTranscription !== false,
+      clientVadEnabled: saved.clientVadEnabled !== false,
+      incognitoMode: Boolean(saved.incognitoMode),
       memorySync: saved.memorySync !== false,
+      theme: ['dark', 'light', 'system'].includes(saved.theme) ? saved.theme : 'system',
+      quickPrompts:
+        Array.isArray(saved.quickPrompts) && saved.quickPrompts.length > 0
+          ? saved.quickPrompts.map((p) => String(p || '').trim()).filter(Boolean).slice(0, 12)
+          : [...DEFAULT_QUICK_PROMPTS],
     };
 
     if (needsMigrationSave) {
@@ -1710,10 +2124,28 @@ async function loadChatSettings() {
   }
 
   chatSettingsDirty = false;
+  vadGate.setEnabled(chatSettings.clientVadEnabled);
+  includeActiveTab = Boolean(chatSettings.attachActiveTabDefault);
+  if (els.includeTabBtn) {
+    els.includeTabBtn.setAttribute('aria-pressed', String(includeActiveTab));
+    els.includeTabBtn.classList.toggle('active', includeActiveTab);
+  }
+  if (els.platformBaseUrl) els.platformBaseUrl.value = chatSettings.platformBaseUrl;
   els.geminiApiKey.value = chatSettings.geminiApiKey;
   renderTextModelDropdown(chatSettings.textModel);
   els.voiceName.value = chatSettings.voiceName;
   els.memorySync.checked = chatSettings.memorySync;
+  if (els.textRoutingModeSelect) els.textRoutingModeSelect.value = chatSettings.textRoutingMode;
+  if (els.attachActiveTabDefault) els.attachActiveTabDefault.checked = chatSettings.attachActiveTabDefault;
+  if (els.bargeInEnabled) els.bargeInEnabled.checked = chatSettings.bargeInEnabled;
+  if (els.liveTranscription) els.liveTranscription.checked = chatSettings.liveTranscription;
+  if (els.clientVadEnabled) els.clientVadEnabled.checked = chatSettings.clientVadEnabled;
+  if (els.incognitoMode) els.incognitoMode.checked = chatSettings.incognitoMode;
+  if (els.themeSelect) els.themeSelect.value = chatSettings.theme;
+
+  applyTheme(chatSettings.theme);
+  renderAuthModeTabs();
+  renderQuickPrompts();
 
   if (LIVE_MODEL_PRESETS.includes(chatSettings.liveModel)) {
     els.liveModelSelect.value = chatSettings.liveModel;
@@ -1752,12 +2184,27 @@ async function saveChatSettings({ showIndicator = true } = {}) {
   const prevApiKey = chatSettings.geminiApiKey;
   chatSettings = {
     settingsVersion: CHAT_SETTINGS_VERSION,
+    authMode: chatSettings.authMode === 'managed' ? 'managed' : 'byok',
+    platformBaseUrl: els.platformBaseUrl ? els.platformBaseUrl.value.trim() : chatSettings.platformBaseUrl,
     geminiApiKey: els.geminiApiKey.value.trim(),
     textModel: selectedText,
     liveModel: selectedLive,
     voiceName: els.voiceName.value || DEFAULT_LIVE_VOICE,
+    textRoutingMode: els.textRoutingModeSelect?.value === 'cloud-only' ? 'cloud-only' : 'bridge-first',
+    attachActiveTabDefault: Boolean(els.attachActiveTabDefault?.checked),
+    bargeInEnabled: els.bargeInEnabled ? Boolean(els.bargeInEnabled.checked) : true,
+    liveTranscription: els.liveTranscription ? Boolean(els.liveTranscription.checked) : true,
+    clientVadEnabled: els.clientVadEnabled ? Boolean(els.clientVadEnabled.checked) : true,
+    incognitoMode: Boolean(els.incognitoMode?.checked),
     memorySync: Boolean(els.memorySync.checked),
+    theme: els.themeSelect?.value || chatSettings.theme || 'system',
+    quickPrompts: Array.isArray(chatSettings.quickPrompts)
+      ? chatSettings.quickPrompts
+      : [...DEFAULT_QUICK_PROMPTS],
   };
+
+  vadGate.setEnabled(chatSettings.clientVadEnabled);
+  applyTheme(chatSettings.theme);
 
   await writeCredentialKey(CHAT_SETTINGS_STORAGE_KEY, chatSettings, { forceSync: true });
   if (showIndicator) {
@@ -2305,12 +2752,659 @@ async function handleTestAndSaveManualBridge() {
 }
 
 // ---------------------------------------------------------------------------
+// Unified v5.2 Controls: Managed Cloud Auth, Machine Admin, Voice Preview,
+// ChatGPT Archive Import, Bridge Memory, Themes, Quick Prompts & Diagnostics
+// ---------------------------------------------------------------------------
+function applyTheme(theme) {
+  const mode = ['dark', 'light', 'system'].includes(theme) ? theme : 'system';
+  const prefersLight =
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-color-scheme: light)').matches;
+  const resolved = mode === 'system' ? (prefersLight ? 'light' : 'dark') : mode;
+  document.documentElement.dataset.theme = resolved;
+}
+
+function renderAuthModeTabs() {
+  const isManaged = chatSettings.authMode === 'managed';
+  els.authModeManagedBtn?.classList.toggle('active', isManaged);
+  els.authModeByokBtn?.classList.toggle('active', !isManaged);
+  els.managedCloudPane?.classList.toggle('hidden', !isManaged);
+  els.byokProviderPane?.classList.toggle('hidden', isManaged);
+}
+
+function setPlatformFormMode(mode) {
+  platformAuthFormMode = mode === 'signup' ? 'signup' : 'signin';
+  const isSignup = platformAuthFormMode === 'signup';
+  els.platformSignInTabBtn?.classList.toggle('active', !isSignup);
+  els.platformSignUpTabBtn?.classList.toggle('active', isSignup);
+  els.platformNameWrap?.classList.toggle('hidden', !isSignup);
+  if (els.platformAuthSubmitBtn) {
+    els.platformAuthSubmitBtn.textContent = isSignup ? 'Create Account' : 'Sign In';
+  }
+}
+
+async function loadPlatformSession() {
+  try {
+    const res = await chrome.storage.local.get(PLATFORM_AUTH_STORAGE_KEY);
+    const saved = res?.[PLATFORM_AUTH_STORAGE_KEY];
+    if (saved && typeof saved === 'object' && saved.token && saved.baseUrl) {
+      platformSession = saved;
+      if (!chatSettings.platformBaseUrl) {
+        chatSettings.platformBaseUrl = saved.baseUrl;
+        if (els.platformBaseUrl) els.platformBaseUrl.value = saved.baseUrl;
+      }
+    } else {
+      platformSession = null;
+    }
+  } catch {
+    platformSession = null;
+  }
+  renderPlatformAuthUi();
+  if (platformSession?.token) {
+    refreshPlatformUsage({ silent: true }).catch(() => {});
+  }
+}
+
+async function savePlatformSession(next) {
+  platformSession = next;
+  if (next) {
+    await chrome.storage.local.set({ [PLATFORM_AUTH_STORAGE_KEY]: next });
+  } else {
+    await chrome.storage.local.remove(PLATFORM_AUTH_STORAGE_KEY);
+  }
+  renderPlatformAuthUi();
+  syncChatStatusBanner();
+}
+
+function renderPlatformAuthUi() {
+  const signedIn = Boolean(platformSession?.token && platformSession?.baseUrl);
+  els.platformSignedOutForm?.classList.toggle('hidden', signedIn);
+  els.platformSignedInCard?.classList.toggle('hidden', !signedIn);
+  if (!signedIn) {
+    els.platformDeleteConfirmBox?.classList.add('hidden');
+    return;
+  }
+
+  if (els.platformUserEmail) {
+    els.platformUserEmail.textContent = platformSession.user?.email || 'Signed in';
+  }
+
+  const pct = Math.max(0, Math.min(100, Math.round(platformUsage?.primaryWindow?.percentUsed ?? 0)));
+  if (els.platformUsagePercent) {
+    els.platformUsagePercent.textContent = `${pct}%`;
+  }
+  if (els.platformUsageRingFill) {
+    const offset = USAGE_RING_CIRCUMFERENCE * (1 - pct / 100);
+    els.platformUsageRingFill.setAttribute('stroke-dasharray', USAGE_RING_CIRCUMFERENCE.toFixed(1));
+    els.platformUsageRingFill.setAttribute('stroke-dashoffset', offset.toFixed(1));
+    els.platformUsageRingFill.classList.toggle('usage-warn', pct >= 75 && pct < 100);
+    els.platformUsageRingFill.classList.toggle('usage-full', pct >= 100);
+  }
+  if (els.platformTierBadge) {
+    const tierName = platformUsage?.tierName || 'Pax Cloud';
+    const mult = platformUsage?.multiplierLabel ? ` · ${platformUsage.multiplierLabel}` : '';
+    els.platformTierBadge.textContent = `${tierName}${mult}`;
+  }
+  if (els.platformUsageReset) {
+    const resetAt = platformUsage?.primaryWindow?.resetAt;
+    if (resetAt) {
+      const dt = new Date(resetAt);
+      els.platformUsageReset.textContent = Number.isNaN(dt.getTime())
+        ? `${pct}% used`
+        : `${pct}% used • Resets ${dt.toLocaleDateString()}`;
+    } else {
+      els.platformUsageReset.textContent = `${pct}% used`;
+    }
+  }
+}
+
+async function refreshPlatformUsage({ silent = false } = {}) {
+  if (!platformSession?.token || !platformSession?.baseUrl) return;
+  try {
+    platformUsage = await fetchPlatformUsageSummary({
+      baseUrl: platformSession.baseUrl,
+      token: platformSession.token,
+    });
+    renderPlatformAuthUi();
+    if (!silent && els.platformUsageStatus) {
+      setFormStatus(els.platformUsageStatus, 'Usage refreshed.', 'ok');
+    }
+  } catch (err) {
+    if (err?.status === 401) {
+      await savePlatformSession(null);
+      if (els.platformAuthStatus) {
+        setFormStatus(els.platformAuthStatus, 'Session expired — please sign in again.', 'err');
+      }
+      return;
+    }
+    if (!silent && els.platformUsageStatus) {
+      setFormStatus(els.platformUsageStatus, err?.message || String(err), 'err');
+    }
+  }
+}
+
+async function handlePlatformAuthSubmit() {
+  const baseUrl = normalizePlatformBaseUrl(els.platformBaseUrl?.value || '');
+  const email = els.platformEmailInput?.value.trim() || '';
+  const password = els.platformPasswordInput?.value || '';
+  const name = els.platformNameInput?.value.trim() || '';
+  if (!baseUrl) {
+    setFormStatus(els.platformAuthStatus, 'Enter a valid Pax Platform https:// URL first.', 'err');
+    return;
+  }
+  if (!email || !password) {
+    setFormStatus(els.platformAuthStatus, 'Email and password are required.', 'err');
+    return;
+  }
+
+  els.platformAuthSubmitBtn.disabled = true;
+  setFormStatus(
+    els.platformAuthStatus,
+    platformAuthFormMode === 'signup' ? 'Creating account...' : 'Signing in...',
+    'muted'
+  );
+  try {
+    const session =
+      platformAuthFormMode === 'signup'
+        ? await signUpPlatformEmail({ baseUrl, name, email, password })
+        : await signInPlatformEmail({ baseUrl, email, password });
+    chatSettings.platformBaseUrl = baseUrl;
+    await saveChatSettings({ showIndicator: false });
+    await savePlatformSession(session);
+    if (els.platformPasswordInput) els.platformPasswordInput.value = '';
+    setFormStatus(els.platformAuthStatus, '', 'muted');
+    await refreshPlatformUsage({ silent: true });
+  } catch (err) {
+    setFormStatus(els.platformAuthStatus, err?.message || String(err), 'err');
+  } finally {
+    els.platformAuthSubmitBtn.disabled = false;
+  }
+}
+
+async function handlePlatformSignOut() {
+  const prev = platformSession;
+  platformUsage = null;
+  await savePlatformSession(null);
+  if (prev?.baseUrl && prev?.token) {
+    signOutPlatform({ baseUrl: prev.baseUrl, token: prev.token }).catch(() => {});
+  }
+}
+
+async function handlePlatformDeleteAccount() {
+  if (!platformSession?.token || !platformSession?.baseUrl) return;
+  els.platformDeleteConfirmBtn.disabled = true;
+  try {
+    await deletePlatformAccount({
+      baseUrl: platformSession.baseUrl,
+      token: platformSession.token,
+    });
+    platformUsage = null;
+    await savePlatformSession(null);
+    els.platformDeleteConfirmBox?.classList.add('hidden');
+    setFormStatus(els.platformAuthStatus, 'Account deleted.', 'ok');
+  } catch (err) {
+    setFormStatus(els.platformUsageStatus, `Delete failed: ${err?.message || String(err)}`, 'err');
+  } finally {
+    els.platformDeleteConfirmBtn.disabled = false;
+  }
+}
+
+function getManagedAdminBridge() {
+  if (!activeAdminBridgeId) return null;
+  return bridgeRegistry.getBridges().find((b) => b.id === activeAdminBridgeId) || null;
+}
+
+function closeMachineAdmin() {
+  activeAdminBridgeId = null;
+  els.machineAdminPanel?.classList.add('hidden');
+}
+
+async function openMachineAdmin(bridge) {
+  if (!bridge) return;
+  activeAdminBridgeId = bridge.id;
+  els.addBridgePanel?.classList.add('hidden');
+  els.machineAdminPanel?.classList.remove('hidden');
+  if (els.machineAdminTitle) {
+    els.machineAdminTitle.textContent = `Manage: ${bridge.name || bridge.lastSeenBridgeName || bridge.bridgeId}`;
+  }
+  if (els.machineAdminMeta) {
+    els.machineAdminMeta.textContent = `${bridge.httpUrl} • ${bridge.authMode === 'ed25519' ? 'Ed25519' : 'Bearer'}`;
+  }
+  if (els.machineUpdateApplyBtn) els.machineUpdateApplyBtn.classList.add('hidden');
+  await loadMachineAdminConfig();
+}
+
+async function loadMachineAdminConfig() {
+  const bridge = getManagedAdminBridge();
+  if (!bridge || !els.machineConfigList) return;
+  els.machineConfigList.textContent = '';
+  setFormStatus(els.machineConfigStatus, 'Loading live bridge runtime config...', 'muted');
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    const [health, cfgData] = await Promise.all([
+      probeBridgeHealth(bridge.httpUrl, {
+        token: bridge.authMode === 'bearer' ? bridge.token : '',
+        authSigner,
+      }),
+      fetchBridgeConfig(bridge, { authSigner }),
+    ]);
+
+    if (els.machineAdminAgents) {
+      els.machineAdminAgents.textContent = '';
+      for (const ag of health.agents || []) {
+        const chip = document.createElement('span');
+        chip.className = `bridge-pill${ag.available ? ' bridge-pill-ed25519' : ''}`;
+        chip.textContent = `${ag.name}${ag.available ? '' : ' (off)'}`;
+        els.machineAdminAgents.appendChild(chip);
+      }
+    }
+
+    const entries = cfgData?.config || cfgData?.keys || {};
+    const keys = Object.keys(entries).slice(0, 18);
+    if (keys.length === 0) {
+      setFormStatus(els.machineConfigStatus, 'No configurable runtime keys returned.', 'muted');
+      return;
+    }
+
+    for (const key of keys) {
+      const meta = entries[key];
+      const val = meta && typeof meta === 'object' && 'value' in meta ? meta.value : meta;
+      const tier = meta && typeof meta === 'object' && meta.tier ? `T${meta.tier}` : '';
+      const row = document.createElement('div');
+      row.className = 'admin-config-row';
+
+      const kSpan = document.createElement('span');
+      kSpan.className = 'admin-config-key';
+      kSpan.title = meta?.description || key;
+      kSpan.textContent = tier ? `[${tier}] ${key}` : key;
+
+      const controls = document.createElement('div');
+      controls.className = 'admin-config-controls';
+
+      let inputEl;
+      if (typeof val === 'boolean') {
+        inputEl = document.createElement('input');
+        inputEl.type = 'checkbox';
+        inputEl.checked = val;
+      } else {
+        inputEl = document.createElement('input');
+        inputEl.type = typeof val === 'number' ? 'number' : 'text';
+        inputEl.value = val == null ? '' : String(val);
+      }
+
+      const saveBtn = document.createElement('button');
+      saveBtn.type = 'button';
+      saveBtn.className = 'btn-link';
+      saveBtn.textContent = 'Apply';
+      saveBtn.addEventListener('click', async () => {
+        const nextVal =
+          typeof val === 'boolean'
+            ? inputEl.checked
+            : typeof val === 'number'
+              ? Number(inputEl.value)
+              : inputEl.value;
+        saveBtn.disabled = true;
+        try {
+          let res = await patchBridgeConfig(bridge, { [key]: nextVal }, { confirmed: false, authSigner });
+          if (res?.requires_confirmation) {
+            const ok = window.confirm(
+              `Tier 2 setting '${key}' requires confirmation on ${bridge.name || 'this bridge'}. Apply change?`
+            );
+            if (!ok) {
+              setFormStatus(els.machineConfigStatus, `Cancelled change to ${key}.`, 'muted');
+              return;
+            }
+            res = await patchBridgeConfig(bridge, { [key]: nextVal }, { confirmed: true, authSigner });
+          }
+          setFormStatus(
+            els.machineConfigStatus,
+            res?.applied ? `Updated ${key}.` : `No change applied for ${key}.`,
+            'ok'
+          );
+        } catch (err) {
+          setFormStatus(els.machineConfigStatus, err?.message || String(err), 'err');
+        } finally {
+          saveBtn.disabled = false;
+        }
+      });
+
+      controls.append(inputEl, saveBtn);
+      row.append(kSpan, controls);
+      els.machineConfigList.appendChild(row);
+    }
+    setFormStatus(els.machineConfigStatus, `Loaded ${keys.length} runtime config keys.`, 'ok');
+  } catch (err) {
+    setFormStatus(els.machineConfigStatus, `Could not load config: ${err?.message || String(err)}`, 'err');
+  }
+}
+
+async function handleResetMachineConfig() {
+  const bridge = getManagedAdminBridge();
+  if (!bridge) return;
+  if (!window.confirm(`Reset runtime config overrides to defaults on ${bridge.name || 'this bridge'}?`)) {
+    return;
+  }
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    await resetBridgeConfig(bridge, null, { authSigner });
+    setFormStatus(els.machineConfigStatus, 'Reset to defaults.', 'ok');
+    await loadMachineAdminConfig();
+  } catch (err) {
+    setFormStatus(els.machineConfigStatus, err?.message || String(err), 'err');
+  }
+}
+
+async function handleCheckMachineUpdates() {
+  const bridge = getManagedAdminBridge();
+  if (!bridge) return;
+  setFormStatus(els.machineUpdateInfo, 'Checking bridge update status...', 'muted');
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    const status = await fetchBridgeUpdateStatus(bridge, { refresh: true, authSigner });
+    const current = status.current_version || status.current_sha || 'unknown';
+    const available = Boolean(status.update_available);
+    setFormStatus(
+      els.machineUpdateInfo,
+      available
+        ? `Update available (current: ${current} → latest: ${status.latest_sha || status.latest_version || 'newer'}).`
+        : `Up to date (${current}, channel: ${status.channel || 'main'}).`,
+      available ? 'ok' : 'muted'
+    );
+    els.machineUpdateApplyBtn?.classList.toggle('hidden', !available);
+  } catch (err) {
+    setFormStatus(els.machineUpdateInfo, err?.message || String(err), 'err');
+  }
+}
+
+async function handleApplyMachineUpdate() {
+  const bridge = getManagedAdminBridge();
+  if (!bridge) return;
+  els.machineUpdateApplyBtn.disabled = true;
+  setFormStatus(els.machineUpdateInfo, 'Applying bridge update...', 'muted');
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    const res = await applyBridgeUpdate(bridge, { authSigner });
+    setFormStatus(
+      els.machineUpdateInfo,
+      res?.message || 'Bridge update initiated — reconnecting shortly.',
+      'ok'
+    );
+    els.machineUpdateApplyBtn.classList.add('hidden');
+  } catch (err) {
+    setFormStatus(els.machineUpdateInfo, err?.message || String(err), 'err');
+  } finally {
+    els.machineUpdateApplyBtn.disabled = false;
+  }
+}
+
+function previewSelectedVoice() {
+  const name = els.voiceName?.value || DEFAULT_LIVE_VOICE;
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+    if (els.voicePreviewHint) {
+      els.voicePreviewHint.textContent = 'Offline browser speech preview unavailable in this browser.';
+    }
+    return;
+  }
+  try {
+    window.speechSynthesis.cancel();
+    const utter = new SpeechSynthesisUtterance(
+      `Hi, I'm Pax using the ${name} voice profile. Offline preview works standalone.`
+    );
+    const voices = window.speechSynthesis.getVoices();
+    if (voices.length > 0) {
+      const idx = Math.max(0, ['Kore', 'Aoede', 'Puck', 'Charon', 'Fenrir', 'Zephyr', 'Leda', 'Orus'].indexOf(name));
+      utter.voice = voices[idx % voices.length];
+    }
+    window.speechSynthesis.speak(utter);
+    if (els.voicePreviewHint) {
+      els.voicePreviewHint.textContent = `Playing offline preview for ${name}...`;
+    }
+  } catch (err) {
+    if (els.voicePreviewHint) {
+      els.voicePreviewHint.textContent = `Preview unavailable: ${err?.message || String(err)}`;
+    }
+  }
+}
+
+async function handleImportChatGptArchiveFile(file) {
+  if (!file) return;
+  const primary = bridgeRegistry.getPrimaryMemoryBridge() || bridgeRegistry.getEnabledBridges()[0];
+  if (!primary) {
+    setFormStatus(
+      els.importChatGptStatus,
+      'Pair a Bridge first to import your ChatGPT archive into its SQLite FTS5 store.',
+      'err'
+    );
+    return;
+  }
+
+  setFormStatus(els.importChatGptStatus, `Parsing ${file.name}...`, 'muted');
+  try {
+    const raw = await file.text();
+    const threads = parseChatGptExportJson(raw);
+    if (threads.length === 0) {
+      setFormStatus(els.importChatGptStatus, 'No readable conversations found in JSON.', 'err');
+      return;
+    }
+
+    const authSigner =
+      primary.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    let imported = 0;
+    for (const thread of threads) {
+      const res = await syncChatGptThread({
+        httpUrl: primary.httpUrl,
+        token: primary.authMode === 'bearer' ? primary.token : '',
+        authSigner,
+        thread,
+      });
+      if (res.ok) imported += 1;
+    }
+    setFormStatus(
+      els.importChatGptStatus,
+      `Imported ${imported}/${threads.length} ChatGPT conversations to ${primary.name || 'Bridge'}.`,
+      'ok'
+    );
+  } catch (err) {
+    setFormStatus(els.importChatGptStatus, err?.message || String(err), 'err');
+  } finally {
+    if (els.importChatGptArchiveInput) els.importChatGptArchiveInput.value = '';
+  }
+}
+
+async function handleExportBridgeMemory() {
+  const primary = bridgeRegistry.getPrimaryMemoryBridge() || bridgeRegistry.getEnabledBridges()[0];
+  if (!primary) return;
+  try {
+    const authSigner =
+      primary.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    const data = await exportBridgeMemory(primary, { authSigner });
+    const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pax-bridge-memory-${new Date().toISOString().slice(0, 10)}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setFormStatus(els.bridgeMemoryStatus, 'Exported bridge memory JSON.', 'ok');
+  } catch (err) {
+    setFormStatus(els.bridgeMemoryStatus, err?.message || String(err), 'err');
+  }
+}
+
+async function handleClearBridgeMemory() {
+  const primary = bridgeRegistry.getPrimaryMemoryBridge() || bridgeRegistry.getEnabledBridges()[0];
+  if (!primary) return;
+  if (!window.confirm(`Clear all shared SQLite memory on ${primary.name || 'this bridge'}?`)) return;
+  try {
+    const authSigner =
+      primary.authMode === 'ed25519' ? createPaxRequestSigner(await ensureDeviceIdentity()) : null;
+    await clearBridgeMemory(primary, { authSigner });
+    setFormStatus(els.bridgeMemoryStatus, 'Bridge memory cleared.', 'ok');
+  } catch (err) {
+    setFormStatus(els.bridgeMemoryStatus, err?.message || String(err), 'err');
+  }
+}
+
+function renderQuickPrompts() {
+  const prompts = Array.isArray(chatSettings.quickPrompts) ? chatSettings.quickPrompts : [];
+  if (els.quickPromptsBar) {
+    els.quickPromptsBar.textContent = '';
+    for (const prompt of prompts) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'quick-prompt-chip';
+      btn.textContent = prompt;
+      btn.addEventListener('click', () => {
+        els.chatInput.value = prompt;
+        autoResizeInput();
+        handleSendMessage();
+      });
+      els.quickPromptsBar.appendChild(btn);
+    }
+    const showQuick = store.messages.length === 0 && prompts.length > 0;
+    els.quickPromptsBar.classList.toggle('hidden', !showQuick);
+  }
+
+  if (els.quickPromptsList) {
+    els.quickPromptsList.textContent = '';
+    prompts.forEach((prompt, idx) => {
+      const row = document.createElement('div');
+      row.className = 'quick-prompt-item';
+      const span = document.createElement('span');
+      span.textContent = prompt;
+      const del = document.createElement('button');
+      del.type = 'button';
+      del.className = 'btn-link btn-link-danger';
+      del.textContent = 'Remove';
+      del.addEventListener('click', () => {
+        chatSettings.quickPrompts = prompts.filter((_, i) => i !== idx);
+        renderQuickPrompts();
+        saveChatSettings({ showIndicator: true });
+      });
+      row.append(span, del);
+      els.quickPromptsList.appendChild(row);
+    });
+  }
+}
+
+function handleExportDiagnostics() {
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    extensionVersion: chrome.runtime?.getManifest?.().version || 'unknown',
+    authMode: chatSettings.authMode,
+    managedSignedIn: Boolean(platformSession?.token),
+    hasByokApiKey: Boolean(chatSettings.geminiApiKey.trim()),
+    textRoutingMode: chatSettings.textRoutingMode,
+    activeRoute: updateTextRouteStatus().label,
+    voiceSettings: {
+      voiceName: chatSettings.voiceName,
+      bargeInEnabled: chatSettings.bargeInEnabled,
+      liveTranscription: chatSettings.liveTranscription,
+      clientVadEnabled: chatSettings.clientVadEnabled,
+    },
+    incognitoMode: chatSettings.incognitoMode,
+    pairedBridgeCount: bridgeRegistry.getBridges().length,
+    bridges: bridgeRegistry.getBridges().map((b) => ({
+      id: b.id,
+      name: b.name,
+      authMode: b.authMode,
+      enabled: b.enabled,
+      isPrimaryMemory: b.isPrimaryMemory,
+    })),
+    mcpSummary: lastMcpAggregateState
+      ? {
+          status: lastMcpAggregateState.status,
+          connectedCount: lastMcpAggregateState.connectedCount,
+          totalEnabled: lastMcpAggregateState.totalEnabled,
+          toolCount: lastMcpAggregateState.toolCount,
+        }
+      : null,
+    localHistoryCount: store.messages.length,
+    deviceId: deviceIdentity?.deviceId || null,
+  };
+  const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = `pax-diagnostics-${new Date().toISOString().slice(0, 10)}.json`;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+// ---------------------------------------------------------------------------
 // Event Wiring (strict MV3 CSP — zero inline handlers)
 // ---------------------------------------------------------------------------
 els.tabChatBtn.addEventListener('click', () => switchTab('chat'));
 els.tabSettingsBtn.addEventListener('click', () => switchTab('settings'));
+els.routePill?.addEventListener('click', () => switchTab('settings'));
 els.mcpPill.addEventListener('click', () => switchTab('settings'));
 els.wsPill.addEventListener('click', () => switchTab('settings'));
+
+els.authModeManagedBtn?.addEventListener('click', () => {
+  chatSettings.authMode = 'managed';
+  renderAuthModeTabs();
+  saveChatSettings({ showIndicator: false });
+});
+els.authModeByokBtn?.addEventListener('click', () => {
+  chatSettings.authMode = 'byok';
+  renderAuthModeTabs();
+  saveChatSettings({ showIndicator: false });
+});
+els.platformSignInTabBtn?.addEventListener('click', () => setPlatformFormMode('signin'));
+els.platformSignUpTabBtn?.addEventListener('click', () => setPlatformFormMode('signup'));
+els.platformAuthSubmitBtn?.addEventListener('click', () => handlePlatformAuthSubmit());
+els.platformRefreshUsageBtn?.addEventListener('click', () => refreshPlatformUsage({ silent: false }));
+els.platformSignOutBtn?.addEventListener('click', () => handlePlatformSignOut());
+els.platformDeleteAccountBtn?.addEventListener('click', () => {
+  els.platformDeleteConfirmBox?.classList.toggle('hidden');
+});
+els.platformDeleteCancelBtn?.addEventListener('click', () => {
+  els.platformDeleteConfirmBox?.classList.add('hidden');
+});
+els.platformDeleteConfirmBtn?.addEventListener('click', () => handlePlatformDeleteAccount());
+
+els.closeMachineAdminBtn?.addEventListener('click', () => closeMachineAdmin());
+els.machineConfigReloadBtn?.addEventListener('click', () => loadMachineAdminConfig());
+els.machineConfigResetBtn?.addEventListener('click', () => handleResetMachineConfig());
+els.machineUpdateCheckBtn?.addEventListener('click', () => handleCheckMachineUpdates());
+els.machineUpdateApplyBtn?.addEventListener('click', () => handleApplyMachineUpdate());
+
+els.previewVoiceBtn?.addEventListener('click', () => previewSelectedVoice());
+els.importChatGptArchiveBtn?.addEventListener('click', () => els.importChatGptArchiveInput?.click());
+els.importChatGptArchiveInput?.addEventListener('change', () => {
+  const file = els.importChatGptArchiveInput.files?.[0];
+  if (file) handleImportChatGptArchiveFile(file);
+});
+els.clearLocalHistoryBtn?.addEventListener('click', async () => {
+  await store.clear();
+  renderTimeline();
+});
+els.exportBridgeMemoryBtn?.addEventListener('click', () => handleExportBridgeMemory());
+els.clearBridgeMemoryBtn?.addEventListener('click', () => handleClearBridgeMemory());
+els.copyDeviceIdBtn?.addEventListener('click', async () => {
+  const id = deviceIdentity?.deviceId || '';
+  if (id && navigator.clipboard?.writeText) {
+    await navigator.clipboard.writeText(id).catch(() => {});
+    els.copyDeviceIdBtn.textContent = 'Copied';
+    setTimeout(() => {
+      els.copyDeviceIdBtn.textContent = 'Copy ID';
+    }, 1500);
+  }
+});
+els.addQuickPromptBtn?.addEventListener('click', () => {
+  const val = els.quickPromptInput?.value.trim() || '';
+  if (!val) return;
+  chatSettings.quickPrompts = [...(chatSettings.quickPrompts || []), val].slice(0, 12);
+  els.quickPromptInput.value = '';
+  renderQuickPrompts();
+  saveChatSettings({ showIndicator: true });
+});
+els.exportDiagnosticsBtn?.addEventListener('click', () => handleExportDiagnostics());
 
 els.clearChatBtn.addEventListener('click', async () => {
   if (isGeneratingText && textAbortController) {
@@ -2377,10 +3471,20 @@ els.liveModelSelect.addEventListener('change', () => {
   scheduleChatSettingsAutoSave();
 });
 
-for (const input of [els.geminiApiKey, els.textModelCustom, els.liveModelCustom]) {
+for (const input of [els.geminiApiKey, els.textModelCustom, els.liveModelCustom, els.platformBaseUrl].filter(Boolean)) {
   input.addEventListener('input', scheduleChatSettingsAutoSave);
 }
-for (const control of [els.voiceName, els.memorySync]) {
+for (const control of [
+  els.voiceName,
+  els.memorySync,
+  els.textRoutingModeSelect,
+  els.attachActiveTabDefault,
+  els.bargeInEnabled,
+  els.liveTranscription,
+  els.clientVadEnabled,
+  els.incognitoMode,
+  els.themeSelect,
+].filter(Boolean)) {
   control.addEventListener('change', () => saveChatSettings({ showIndicator: true }));
 }
 
@@ -2569,10 +3673,16 @@ window.addEventListener('beforeunload', () => {
   mcpClient.close();
 });
 
-// Bootstrap: load persisted chat settings, timeline, and multi-bridge registry
+// Bootstrap: load persisted chat settings, platform session, timeline, and multi-bridge registry
 (async () => {
-  await Promise.all([loadChatSettings(), store.load(), ensureDeviceIdentity().catch(() => null)]);
+  await Promise.all([
+    loadChatSettings(),
+    loadPlatformSession(),
+    store.load(),
+    ensureDeviceIdentity().catch(() => null),
+  ]);
   renderTimeline();
+  renderQuickPrompts();
   updateVoiceUi();
   connectBackgroundPort();
   const state = await sendBgAction('getState').catch(() => null);

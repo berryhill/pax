@@ -82,11 +82,13 @@ export function hasMeaningfulPairedBridges(val) {
 }
 
 /**
- * Determine whether `paxSidePanelSettings` contains a configured Gemini API key.
+ * Determine whether `paxSidePanelSettings` contains a configured Gemini API key or platform URL.
  */
 export function hasMeaningfulChatSettings(val) {
   if (!val || typeof val !== 'object') return false;
-  return Boolean(String(val.geminiApiKey || '').trim());
+  return Boolean(
+    String(val.geminiApiKey || '').trim() || String(val.platformBaseUrl || '').trim()
+  );
 }
 
 /**
