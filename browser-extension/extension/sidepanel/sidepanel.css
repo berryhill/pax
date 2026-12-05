@@ -1341,3 +1341,325 @@ body {
 .status-err {
   color: #fca5a5;
 }
+
+
+/* ---------------------------------------------------------------------------
+ * Unified v5.2 Settings, Managed Cloud Usage Ring, Machine Admin & Themes
+ * --------------------------------------------------------------------------- */
+
+.usage-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 8px;
+  background: rgba(15, 23, 42, 0.72);
+  border: 1px solid #1e293b;
+}
+
+.usage-header {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.usage-ring-wrap {
+  position: relative;
+  width: 44px;
+  height: 44px;
+  flex-shrink: 0;
+}
+
+.usage-ring {
+  width: 44px;
+  height: 44px;
+  transform: rotate(-90deg);
+}
+
+.usage-ring-bg {
+  fill: none;
+  stroke: #1e293b;
+  stroke-width: 4;
+}
+
+.usage-ring-fill {
+  fill: none;
+  stroke: #38bdf8;
+  stroke-width: 4;
+  stroke-linecap: round;
+  transition: stroke-dashoffset 0.3s ease, stroke 0.2s ease;
+}
+
+.usage-ring-fill.usage-warn {
+  stroke: #f59e0b;
+}
+
+.usage-ring-fill.usage-full {
+  stroke: #ef4444;
+}
+
+.usage-ring-label {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 10px;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.usage-meta {
+  min-width: 0;
+  flex: 1;
+}
+
+.usage-title-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.danger-confirm {
+  padding: 8px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.4);
+  background: rgba(127, 29, 29, 0.22);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.standalone-callout {
+  padding: 9px 10px;
+  border-radius: 8px;
+  border: 1px dashed #334155;
+  background: rgba(30, 41, 59, 0.45);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.admin-subsection {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid #1e293b;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.admin-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.admin-config-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 220px;
+  overflow-y: auto;
+}
+
+.admin-config-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 5px 7px;
+  border-radius: 6px;
+  background: #0b1120;
+  border: 1px solid #1e293b;
+}
+
+.admin-config-key {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #cbd5e1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.admin-config-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.admin-config-controls input[type="text"],
+.admin-config-controls input[type="number"] {
+  width: 96px;
+  padding: 3px 6px;
+  font-size: 11px;
+}
+
+.advanced-disclosure {
+  margin-top: 6px;
+  border: 1px solid #1e293b;
+  border-radius: 8px;
+  background: rgba(11, 17, 32, 0.55);
+}
+
+.disclosure-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  cursor: pointer;
+  list-style: none;
+  font-weight: 600;
+  font-size: 12px;
+}
+
+.disclosure-summary::-webkit-details-marker {
+  display: none;
+}
+
+.disclosure-body {
+  padding: 0 10px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  border-top: 1px solid #1e293b;
+  padding-top: 8px;
+}
+
+.identity-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: #0b1120;
+  border: 1px solid #1e293b;
+}
+
+.identity-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 11px;
+  color: #93c5fd;
+  word-break: break-all;
+}
+
+.quick-prompts-bar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 6px 12px;
+  border-top: 1px solid #1e293b;
+  background: rgba(15, 23, 42, 0.5);
+}
+
+.quick-prompt-chip {
+  border: 1px solid #334155;
+  background: #1e293b;
+  color: #cbd5e1;
+  border-radius: 999px;
+  padding: 4px 10px;
+  font-size: 11px;
+  cursor: pointer;
+}
+
+.quick-prompt-chip:hover {
+  border-color: #38bdf8;
+  color: #f8fafc;
+}
+
+.quick-prompts-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-bottom: 6px;
+}
+
+.quick-prompt-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  background: #0b1120;
+  border: 1px solid #1e293b;
+  font-size: 12px;
+}
+
+.inline-add-row {
+  display: flex;
+  gap: 6px;
+}
+
+.inline-add-row input {
+  flex: 1;
+}
+
+/* Light Theme (explicit or System) */
+html[data-theme="light"],
+html[data-theme="light"] body {
+  background: #f8fafc;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .topbar,
+html[data-theme="light"] .composer-wrap,
+html[data-theme="light"] .card,
+html[data-theme="light"] .add-bridge-panel,
+html[data-theme="light"] .usage-card {
+  background: #ffffff;
+  border-color: #e2e8f0;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .brand-wrap h1,
+html[data-theme="light"] .card h2,
+html[data-theme="light"] .usage-ring-label {
+  color: #0f172a;
+}
+
+html[data-theme="light"] .status-pill,
+html[data-theme="light"] .tab-switcher,
+html[data-theme="light"] .mode-tabs,
+html[data-theme="light"] .bridge-row,
+html[data-theme="light"] .standalone-callout,
+html[data-theme="light"] .advanced-disclosure,
+html[data-theme="light"] .identity-row,
+html[data-theme="light"] .admin-config-row,
+html[data-theme="light"] .quick-prompt-item,
+html[data-theme="light"] .quick-prompt-chip,
+html[data-theme="light"] .context-chip {
+  background: #f1f5f9;
+  border-color: #cbd5e1;
+  color: #1e293b;
+}
+
+html[data-theme="light"] input[type="text"],
+html[data-theme="light"] input[type="url"],
+html[data-theme="light"] input[type="email"],
+html[data-theme="light"] input[type="password"],
+html[data-theme="light"] select,
+html[data-theme="light"] textarea {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .msg-assistant .msg-bubble {
+  background: #ffffff;
+  border-color: #cbd5e1;
+  color: #0f172a;
+}
+
+html[data-theme="light"] .identity-code {
+  color: #1d4ed8;
+}
+
+html[data-theme="light"] .usage-ring-bg {
+  stroke: #e2e8f0;
+}

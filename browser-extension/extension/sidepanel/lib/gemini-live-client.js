@@ -1,6 +1,9 @@
 export const GEMINI_LIVE_WS_ENDPOINT =
   'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent';
 
+export const GEMINI_LIVE_CONSTRAINED_WS_ENDPOINT =
+  'wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1alpha.GenerativeService.BidiGenerateContentConstrained';
+
 export const DEFAULT_LIVE_MODEL = 'gemini-4-live';
 export const DEFAULT_LIVE_VOICE = 'Kore';
 
@@ -291,9 +294,14 @@ export class GeminiLiveClient {
   /**
    * Open the Gemini Live WebSocket, send `setup`, await `setupComplete`,
    * and optionally seed recent conversation history via `clientContent` (`turnComplete: false`).
+   *
+   * Supports both BYOK (`apiKey`) and Managed Cloud constrained ephemeral tokens
+   * (`ephemeralWsUrl` or `ephemeralToken`).
    */
   async connect({
-    apiKey,
+    apiKey = '',
+    ephemeralWsUrl = '',
+    ephemeralToken = '',
     model = DEFAULT_LIVE_MODEL,
     voiceName = DEFAULT_LIVE_VOICE,
     systemInstruction = '',
@@ -301,9 +309,19 @@ export class GeminiLiveClient {
     historyTurns = [],
     setupTimeoutMs = 12000,
   }) {
+    const trimmedWsUrl = String(ephemeralWsUrl || '').trim();
+    const trimmedEphToken = String(ephemeralToken || '').trim();
     const trimmedKey = String(apiKey || '').trim();
-    if (!trimmedKey) {
-      throw new Error('Gemini API key is required for Live voice.');
+
+    let url = '';
+    if (trimmedWsUrl) {
+      url = trimmedWsUrl;
+    } else if (trimmedEphToken) {
+      url = `${GEMINI_LIVE_CONSTRAINED_WS_ENDPOINT}?access_token=${encodeURIComponent(trimmedEphToken)}`;
+    } else if (trimmedKey) {
+      url = `${this.endpoint}?key=${encodeURIComponent(trimmedKey)}`;
+    } else {
+      throw new Error('Gemini API key or managed ephemeral token is required for Live voice.');
     }
 
     if (this._ws) {
@@ -314,7 +332,6 @@ export class GeminiLiveClient {
     this._inboundChain = Promise.resolve();
     this._setState('connecting');
 
-    const url = `${this.endpoint}?key=${encodeURIComponent(trimmedKey)}`;
     const setupPayload = buildLiveSetupPayload({
       model,
       voiceName,
@@ -481,6 +498,19 @@ export class GeminiLiveClient {
   sendAudioPcmInt16(int16Array) {
     if (!this.isActive || !int16Array || int16Array.length === 0) return false;
     return this.sendAudioPcmBase64(int16ToBase64(int16Array));
+  }
+
+  /**
+   * Signal end-of-speech pause so Gemini Live stops billing silent audio frames
+   * while keeping the full-duplex session open (Client VAD silence gating).
+   */
+  sendAudioStreamEnd() {
+    if (!this.isActive) return false;
+    return this._sendJson({
+      realtimeInput: {
+        audioStreamEnd: true,
+      },
+    });
   }
 
   /**

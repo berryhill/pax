@@ -14,6 +14,10 @@
           <div class="brand-wrap">
             <h1>Pax</h1>
             <div class="status-pills">
+              <span class="status-pill" id="routePill" title="Active text &amp; coding execution route">
+                <span id="routeDot" class="dot dot-disconnected"></span>
+                <span id="routePillLabel">Cloud</span>
+              </span>
               <span class="status-pill" id="mcpPill" title="Pax Bridge MCP SSE status">
                 <span id="mcpDot" class="dot dot-disconnected"></span>
                 <span id="mcpPillLabel">MCP</span>
@@ -29,7 +33,7 @@
         <div class="topbar-right">
           <nav class="tab-switcher" aria-label="Side panel sections">
             <button id="tabChatBtn" class="tab-btn active" type="button">Chat</button>
-            <button id="tabSettingsBtn" class="tab-btn" type="button">Bridge</button>
+            <button id="tabSettingsBtn" class="tab-btn" type="button">Settings</button>
           </nav>
           <button id="clearChatBtn" class="icon-btn" type="button" title="Clear conversation">
             Clear
@@ -42,6 +46,7 @@
         <div id="chatBanner" class="banner hidden"></div>
 
         <section id="timeline" class="timeline" aria-live="polite"></section>
+        <section id="quickPromptsBar" class="quick-prompts-bar hidden" aria-label="Quick prompts"></section>
 
         <section id="voiceStrip" class="voice-strip hidden">
           <div class="voice-strip-left">
@@ -144,45 +149,139 @@
         </footer>
       </main>
 
-      <!-- BRIDGE / SETTINGS TAB -->
+      <!-- UNIFIED v5 SETTINGS TAB -->
       <main id="settingsTab" class="tab-panel settings-panel">
+        <!-- 1. ACCOUNT & AI PROVIDER (Managed Cloud + Self-Hosted BYOK) -->
         <section class="card">
           <div class="card-header">
-            <h2>Chat &amp; Voice (Gemini)</h2>
+            <h2>Account &amp; AI Provider</h2>
             <span id="chatSettingsSaved" class="saved-hint hidden">Saved</span>
           </div>
 
-          <div class="field">
-            <label for="geminiApiKey">Gemini API Key <span class="muted">(stored locally in Chrome)</span></label>
-            <input id="geminiApiKey" type="password" placeholder="AIza..." autocomplete="off" />
+          <div class="mode-tabs" role="tablist" aria-label="Authentication mode">
+            <button id="authModeManagedBtn" class="mode-tab" type="button" role="tab">Managed Cloud</button>
+            <button id="authModeByokBtn" class="mode-tab active" type="button" role="tab">Self-Hosted (BYOK)</button>
           </div>
 
-          <div class="field">
-            <div class="label-row">
-              <label for="textModelSelect">Text Chat Model</label>
-              <button id="refreshTextModelsBtn" class="btn-link" type="button">Refresh list</button>
+          <!-- Managed Cloud Pane -->
+          <div id="managedCloudPane" class="subform hidden">
+            <div class="field">
+              <label for="platformBaseUrl">Pax Platform URL</label>
+              <input
+                id="platformBaseUrl"
+                type="url"
+                placeholder="https://platform.example.com"
+                autocomplete="off"
+              />
+              <div class="field-hint">
+                Sign in with Bearer auth for managed ephemeral Live voice tokens. Model and compression limits are managed server-side.
+              </div>
             </div>
-            <select id="textModelSelect">
-              <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
-              <option value="gemini-4-carbon">gemini-4-carbon</option>
-              <option value="gemini-4-argon">gemini-4-argon</option>
-              <option value="gemini-4-neon">gemini-4-neon</option>
-              <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-              <option value="gemini-3.6-flash">gemini-3.6-flash</option>
-              <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
-              <option value="gemini-3.1-pro">gemini-3.1-pro</option>
-              <option value="gemini-2.5-flash">gemini-2.5-flash</option>
-              <option value="custom">Custom...</option>
-            </select>
-            <div id="textModelsHint" class="field-hint"></div>
+
+            <div id="platformSignedOutForm" class="subform">
+              <div class="mode-tabs">
+                <button id="platformSignInTabBtn" class="mode-tab active" type="button">Sign In</button>
+                <button id="platformSignUpTabBtn" class="mode-tab" type="button">Create Account</button>
+              </div>
+              <div id="platformNameWrap" class="field hidden">
+                <label for="platformNameInput">Display Name</label>
+                <input id="platformNameInput" type="text" placeholder="Your name" autocomplete="name" />
+              </div>
+              <div class="field">
+                <label for="platformEmailInput">Email</label>
+                <input id="platformEmailInput" type="email" placeholder="you@example.com" autocomplete="email" />
+              </div>
+              <div class="field">
+                <label for="platformPasswordInput">Password</label>
+                <input id="platformPasswordInput" type="password" placeholder="••••••••" autocomplete="current-password" />
+              </div>
+              <div id="platformAuthStatus" class="field-hint hidden"></div>
+              <div class="actions">
+                <button id="platformAuthSubmitBtn" class="btn btn-primary" type="button">Sign In</button>
+              </div>
+            </div>
+
+            <div id="platformSignedInCard" class="usage-card hidden">
+              <div class="usage-header">
+                <div class="usage-ring-wrap" aria-hidden="true">
+                  <svg class="usage-ring" viewBox="0 0 44 44">
+                    <circle class="usage-ring-bg" cx="22" cy="22" r="18"></circle>
+                    <circle
+                      id="platformUsageRingFill"
+                      class="usage-ring-fill"
+                      cx="22"
+                      cy="22"
+                      r="18"
+                      stroke-dasharray="113.1"
+                      stroke-dashoffset="113.1"
+                    ></circle>
+                  </svg>
+                  <span id="platformUsagePercent" class="usage-ring-label">0%</span>
+                </div>
+                <div class="usage-meta">
+                  <div class="usage-title-row">
+                    <strong id="platformUserEmail">Signed in</strong>
+                    <span id="platformTierBadge" class="bridge-pill bridge-pill-memory">Pax Free</span>
+                  </div>
+                  <div id="platformUsageReset" class="field-hint">Usage window ready</div>
+                </div>
+              </div>
+              <div id="platformUsageStatus" class="field-hint hidden"></div>
+              <div class="actions">
+                <button id="platformRefreshUsageBtn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+                <button id="platformSignOutBtn" class="btn btn-secondary btn-sm" type="button">Sign Out</button>
+                <button id="platformDeleteAccountBtn" class="btn-link btn-link-danger" type="button">
+                  Delete Account
+                </button>
+              </div>
+              <div id="platformDeleteConfirmBox" class="danger-confirm hidden">
+                <div class="warn-hint">
+                  Permanently delete your Pax Platform account and active subscription data? Local extension history and paired bridges stay on this device.
+                </div>
+                <div class="actions">
+                  <button id="platformDeleteConfirmBtn" class="btn btn-danger btn-sm" type="button">
+                    Confirm Delete
+                  </button>
+                  <button id="platformDeleteCancelBtn" class="btn btn-secondary btn-sm" type="button">
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            </div>
           </div>
 
-          <div id="customTextModelWrap" class="field hidden">
-            <label for="textModelCustom">Custom Text Model ID</label>
-            <input id="textModelCustom" type="text" placeholder="gemini-4-hydrogen" />
-          </div>
+          <!-- Self-Hosted BYOK Pane -->
+          <div id="byokProviderPane" class="subform">
+            <div class="field">
+              <label for="geminiApiKey">Gemini API Key <span class="muted">(stored locally in Chrome)</span></label>
+              <input id="geminiApiKey" type="password" placeholder="AIza... or AQ..." autocomplete="off" />
+            </div>
 
-          <div class="field-row">
+            <div class="field">
+              <div class="label-row">
+                <label for="textModelSelect">Cloud Fallback Text Model</label>
+                <button id="refreshTextModelsBtn" class="btn-link" type="button">Refresh list</button>
+              </div>
+              <select id="textModelSelect">
+                <option value="gemini-4-hydrogen">gemini-4-hydrogen</option>
+                <option value="gemini-4-carbon">gemini-4-carbon</option>
+                <option value="gemini-4-argon">gemini-4-argon</option>
+                <option value="gemini-4-neon">gemini-4-neon</option>
+                <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+                <option value="gemini-3.6-flash">gemini-3.6-flash</option>
+                <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+                <option value="gemini-3.1-pro">gemini-3.1-pro</option>
+                <option value="gemini-2.5-flash">gemini-2.5-flash</option>
+                <option value="custom">Custom...</option>
+              </select>
+              <div id="textModelsHint" class="field-hint"></div>
+            </div>
+
+            <div id="customTextModelWrap" class="field hidden">
+              <label for="textModelCustom">Custom Text Model ID</label>
+              <input id="textModelCustom" type="text" placeholder="gemini-4-hydrogen" />
+            </div>
+
             <div class="field">
               <label for="liveModelSelect">Live Audio Model</label>
               <select id="liveModelSelect">
@@ -195,64 +294,87 @@
               </select>
             </div>
 
-            <div class="field">
-              <label for="voiceName">Voice</label>
-              <select id="voiceName">
-                <option value="Kore">Kore</option>
-                <option value="Aoede">Aoede</option>
-                <option value="Puck">Puck</option>
-                <option value="Charon">Charon</option>
-                <option value="Fenrir">Fenrir</option>
-                <option value="Zephyr">Zephyr</option>
-                <option value="Leda">Leda</option>
-                <option value="Orus">Orus</option>
-              </select>
+            <div id="customLiveModelWrap" class="field hidden">
+              <label for="liveModelCustom">Custom Live Model ID</label>
+              <input id="liveModelCustom" type="text" placeholder="gemini-4-live" />
             </div>
-          </div>
 
-          <div id="customLiveModelWrap" class="field hidden">
-            <label for="liveModelCustom">Custom Live Model ID</label>
-            <input id="liveModelCustom" type="text" placeholder="gemini-4-live" />
-          </div>
-
-          <div class="toggles">
-            <label class="checkbox">
-              <input id="memorySync" type="checkbox" checked />
-              <span>Sync turns to Pax shared memory (/api/v1/context/turns)</span>
-            </label>
-          </div>
-
-          <div class="actions">
-            <button id="saveChatSettingsBtn" class="btn btn-primary" type="button">
-              Save Chat &amp; Voice Settings
-            </button>
+            <div class="actions">
+              <button id="saveChatSettingsBtn" class="btn btn-primary" type="button">
+                Save Provider Settings
+              </button>
+            </div>
           </div>
         </section>
 
+        <!-- 2. CONNECTED MACHINES (Multi-Bridge + Tucked Machine Admin) -->
         <section class="card">
           <div class="card-header">
             <div class="bridge-title-row">
-              <h2>Paired Bridges</h2>
+              <h2>Connected Machines</h2>
               <span id="pairedBridgesSummary" class="sub">0 connected</span>
             </div>
             <div class="card-header-actions">
               <button id="reconnectMcpBtn" class="btn-link" type="button">Reconnect All</button>
-              <button id="toggleAddBridgeBtn" class="btn btn-primary btn-sm" type="button">+ Add Bridge</button>
+              <button id="toggleAddBridgeBtn" class="btn btn-primary btn-sm" type="button">+ Pair Machine</button>
+            </div>
+          </div>
+
+          <div id="standaloneBanner" class="standalone-callout hidden">
+            <strong>Standalone Mode (0 Bridges Paired)</strong>
+            <div class="field-hint">
+              Voice, browser tools, and on-device history work standalone. Pair a workstation via <code>pax-bridge pair</code> to unlock local text/coding routing, fleet agents, and shared memory.
             </div>
           </div>
 
           <div id="mcpStatusText" class="field-hint">MCP SSE: disconnected</div>
           <div id="pairedBridgesList" class="bridge-list"></div>
 
+          <!-- Tucked Machine Admin Drill-Down -->
+          <div id="machineAdminPanel" class="add-bridge-panel hidden">
+            <div class="add-bridge-header">
+              <strong id="machineAdminTitle">Machine Admin</strong>
+              <button id="closeMachineAdminBtn" class="btn-link" type="button">Close</button>
+            </div>
+            <div id="machineAdminMeta" class="field-hint"></div>
+            <div id="machineAdminAgents" class="admin-chip-row"></div>
+
+            <div class="admin-subsection">
+              <div class="label-row">
+                <strong>Bridge Runtime Config (/api/v1/config)</strong>
+                <div>
+                  <button id="machineConfigReloadBtn" class="btn-link" type="button">Reload</button>
+                  <button id="machineConfigResetBtn" class="btn-link btn-link-danger" type="button">Reset Defaults</button>
+                </div>
+              </div>
+              <div id="machineConfigStatus" class="field-hint"></div>
+              <div id="machineConfigList" class="admin-config-list"></div>
+            </div>
+
+            <div class="admin-subsection">
+              <div class="label-row">
+                <strong>Bridge OTA Updates (/api/v1/update)</strong>
+                <button id="machineUpdateCheckBtn" class="btn-link" type="button">Check Updates</button>
+              </div>
+              <div id="machineUpdateInfo" class="field-hint">Click Check Updates to inspect git/release status.</div>
+              <div class="actions">
+                <button id="machineUpdateApplyBtn" class="btn btn-primary btn-sm hidden" type="button">
+                  Apply Update &amp; Restart Bridge
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Pair / Manual Bridge Panel -->
           <div id="addBridgePanel" class="add-bridge-panel hidden">
             <div class="add-bridge-header">
-              <strong id="addBridgeTitle">Add Remote Bridge</strong>
+              <strong id="addBridgeTitle">Pair Machine</strong>
               <button id="cancelAddBridgeBtn" class="btn-link" type="button">Cancel</button>
             </div>
 
             <div class="mode-tabs" id="addBridgeModeTabs">
-              <button id="modePairBtn" class="mode-tab active" type="button">Pair (Ed25519)</button>
-              <button id="modeManualBtn" class="mode-tab" type="button">Manual (Bearer)</button>
+              <button id="modePairBtn" class="mode-tab active" type="button">Pair (pax://pair)</button>
+              <button id="modeManualBtn" class="mode-tab" type="button">Manual (Advanced)</button>
             </div>
 
             <!-- Ed25519 Pairing Form -->
@@ -301,54 +423,206 @@
           </div>
         </section>
 
+        <!-- 3. BROWSER CONTEXT & LOCAL AUTOMATION (Extension-Specific) -->
         <section class="card">
           <div class="card-header">
             <div class="bridge-title-row">
-              <span id="bridgeStatusDot" class="dot dot-disconnected"></span>
-              <h2>Local Browser Automation</h2>
-              <span id="clientId" class="sub">pax-ext-...</span>
+              <h2>Browser Context &amp; Automation</h2>
             </div>
-            <div class="card-header-actions">
-              <span id="bridgeSettingsSaved" class="saved-hint hidden">Saved</span>
-              <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
-            </div>
-          </div>
-
-          <div id="bridgeErrorBanner" class="error-banner hidden"></div>
-
-          <div class="field">
-            <label for="bridgeUrl">Extension WebSocket URL</label>
-            <input id="bridgeUrl" type="text" placeholder="ws://127.0.0.1:8765/ws/extension" />
+            <span id="textRouteStatusBadge" class="badge badge-disconnected">Cloud</span>
           </div>
 
           <div class="field">
-            <label for="bridgeHttpUrl">
-              Local Bridge HTTP URL Override <span class="muted">(optional)</span>
-            </label>
-            <input id="bridgeHttpUrl" type="text" placeholder="Auto-derived from WebSocket URL" />
-            <div id="derivedHttpPreview" class="field-hint"></div>
-          </div>
-
-          <div class="field">
-            <label for="token">Bearer Token <span class="muted">(FLEET_BEARER_TOKEN)</span></label>
-            <input id="token" type="password" placeholder="Paste FLEET_BEARER_TOKEN from bridge/.env" />
+            <label for="textRoutingModeSelect">Text &amp; Coding Execution Route</label>
+            <select id="textRoutingModeSelect">
+              <option value="bridge-first">Paired Bridge First (Local → Cloud Fallback)</option>
+              <option value="cloud-only">Cloud Only (Direct Browser + MCP Tools)</option>
+            </select>
+            <div id="textRouteStatusText" class="field-hint">Route: detecting...</div>
           </div>
 
           <div class="toggles">
             <label class="checkbox">
-              <input id="autoConnect" type="checkbox" />
-              <span>Auto-connect</span>
-            </label>
-            <label class="checkbox">
-              <input id="streamEvents" type="checkbox" />
-              <span>Stream events</span>
+              <input id="attachActiveTabDefault" type="checkbox" />
+              <span>Attach Active Tab by Default</span>
             </label>
           </div>
 
           <div class="actions">
-            <button id="saveBridgeBtn" class="btn btn-secondary" type="button">Save</button>
-            <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Connect</button>
-            <button id="reconnectBridgeBtn" class="btn btn-secondary" type="button">Reconnect</button>
+            <button id="importChatGptArchiveBtn" class="btn btn-secondary btn-sm" type="button">
+              Import ChatGPT Archive (conversations.json)
+            </button>
+            <input id="importChatGptArchiveInput" class="hidden" type="file" accept=".json,application/json" />
+          </div>
+          <div id="importChatGptStatus" class="field-hint hidden"></div>
+
+          <details id="localAutomationDetails" class="advanced-disclosure">
+            <summary class="disclosure-summary">
+              <span class="bridge-title-row">
+                <span id="bridgeStatusDot" class="dot dot-disconnected"></span>
+                <span>Local Browser Automation WebSocket</span>
+                <span id="clientId" class="sub">pax-ext-...</span>
+              </span>
+              <span class="card-header-actions">
+                <span id="bridgeSettingsSaved" class="saved-hint hidden">Saved</span>
+                <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
+              </span>
+            </summary>
+
+            <div class="disclosure-body">
+              <div id="bridgeErrorBanner" class="error-banner hidden"></div>
+
+              <div class="field">
+                <label for="bridgeUrl">Extension WebSocket URL</label>
+                <input id="bridgeUrl" type="text" placeholder="ws://127.0.0.1:8765/ws/extension" />
+              </div>
+
+              <div class="field">
+                <label for="bridgeHttpUrl">
+                  Local Bridge HTTP URL Override <span class="muted">(optional)</span>
+                </label>
+                <input id="bridgeHttpUrl" type="text" placeholder="Auto-derived from WebSocket URL" />
+                <div id="derivedHttpPreview" class="field-hint"></div>
+              </div>
+
+              <div class="field">
+                <label for="token">Bearer Token <span class="muted">(FLEET_BEARER_TOKEN)</span></label>
+                <input id="token" type="password" placeholder="Paste FLEET_BEARER_TOKEN from bridge/.env" />
+              </div>
+
+              <div class="toggles">
+                <label class="checkbox">
+                  <input id="autoConnect" type="checkbox" />
+                  <span>Auto-connect</span>
+                </label>
+                <label class="checkbox">
+                  <input id="streamEvents" type="checkbox" />
+                  <span>Stream page events</span>
+                </label>
+              </div>
+
+              <div class="actions">
+                <button id="saveBridgeBtn" class="btn btn-secondary" type="button">Save</button>
+                <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Connect</button>
+                <button id="reconnectBridgeBtn" class="btn btn-secondary" type="button">Reconnect</button>
+              </div>
+            </div>
+          </details>
+
+          <div class="admin-subsection">
+            <div class="label-row">
+              <strong>CDP Debugger Sessions</strong>
+              <button id="detachAllBtn" class="btn-link hidden" type="button">Detach all</button>
+            </div>
+            <div id="attachedList" class="attached-list empty">No active debugger attachments</div>
+          </div>
+        </section>
+
+        <!-- 4. VOICE & CONVERSATION -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Voice &amp; Conversation</h2>
+          </div>
+
+          <div class="field">
+            <div class="label-row">
+              <label for="voiceName">Voice</label>
+              <button id="previewVoiceBtn" class="btn-link" type="button">Preview Voice (Offline)</button>
+            </div>
+            <select id="voiceName">
+              <option value="Kore">Kore</option>
+              <option value="Aoede">Aoede</option>
+              <option value="Puck">Puck</option>
+              <option value="Charon">Charon</option>
+              <option value="Fenrir">Fenrir</option>
+              <option value="Zephyr">Zephyr</option>
+              <option value="Leda">Leda</option>
+              <option value="Orus">Orus</option>
+            </select>
+            <div id="voicePreviewHint" class="field-hint">Works offline even with 0 bridges paired.</div>
+          </div>
+
+          <div class="toggles">
+            <label class="checkbox">
+              <input id="bargeInEnabled" type="checkbox" checked />
+              <span>Barge-In (interrupt Pax immediately when you speak)</span>
+            </label>
+            <label class="checkbox">
+              <input id="liveTranscription" type="checkbox" checked />
+              <span>Live Transcription in chat timeline</span>
+            </label>
+            <label class="checkbox">
+              <input id="clientVadEnabled" type="checkbox" checked />
+              <span>Silence-Gated Mic (Client VAD — stops streaming silence after 3.5s)</span>
+            </label>
+          </div>
+        </section>
+
+        <!-- 5. MEMORY & PRIVACY (0-Bridge Aware) -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Memory &amp; Privacy</h2>
+          </div>
+
+          <div class="label-row">
+            <span id="localHistoryStats" class="field-hint">On-Device History: 0 messages</span>
+            <button id="clearLocalHistoryBtn" class="btn-link btn-link-danger" type="button">Clear History</button>
+          </div>
+
+          <div class="toggles">
+            <label class="checkbox">
+              <input id="incognitoMode" type="checkbox" />
+              <span>Incognito Mode (send X-Fleet-Incognito: 1; zero bridge memory reads/writes)</span>
+            </label>
+          </div>
+
+          <!-- Only surfaced when >= 1 Bridge is paired -->
+          <div id="pairedBridgeMemorySection" class="admin-subsection hidden">
+            <strong>Shared Bridge Memory (SQLite v2)</strong>
+            <div class="toggles">
+              <label class="checkbox">
+                <input id="memorySync" type="checkbox" checked />
+                <span>Sync finalized turns to primary paired Bridge (/api/v1/context/turns)</span>
+              </label>
+            </div>
+            <div id="bridgeMemoryStatus" class="field-hint"></div>
+            <div class="actions">
+              <button id="exportBridgeMemoryBtn" class="btn btn-secondary btn-sm" type="button">Export Bridge Memory</button>
+              <button id="clearBridgeMemoryBtn" class="btn btn-secondary btn-sm" type="button">Clear Bridge Memory</button>
+            </div>
+
+            <div class="identity-row">
+              <div>
+                <div class="muted">Device Ed25519 Identity (read-only)</div>
+                <code id="deviceEd25519Value" class="identity-code">Generating...</code>
+              </div>
+              <button id="copyDeviceIdBtn" class="btn-link" type="button">Copy ID</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- 6. APPEARANCE, BACKUP & DIAGNOSTICS -->
+        <section class="card">
+          <div class="card-header">
+            <h2>Appearance &amp; Quick Prompts</h2>
+          </div>
+
+          <div class="field">
+            <label for="themeSelect">Theme</label>
+            <select id="themeSelect">
+              <option value="system">System</option>
+              <option value="dark">Dark</option>
+              <option value="light">Light</option>
+            </select>
+          </div>
+
+          <div class="field">
+            <label for="quickPromptInput">Quick Prompts</label>
+            <div id="quickPromptsList" class="quick-prompts-editor"></div>
+            <div class="inline-add-row">
+              <input id="quickPromptInput" type="text" placeholder="Add a quick prompt..." autocomplete="off" />
+              <button id="addQuickPromptBtn" class="btn btn-secondary btn-sm" type="button">Add</button>
+            </div>
           </div>
         </section>
 
@@ -378,16 +652,11 @@
 
         <section class="card">
           <div class="card-header">
-            <h2>CDP Debugger Sessions</h2>
-            <button id="detachAllBtn" class="btn-link hidden" type="button">Detach all</button>
-          </div>
-          <div id="attachedList" class="attached-list empty">No active debugger attachments</div>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <h2>Activity Log</h2>
-            <span id="metaStats" class="muted"></span>
+            <h2>Diagnostics &amp; Activity Log</h2>
+            <div class="card-header-actions">
+              <span id="metaStats" class="muted"></span>
+              <button id="exportDiagnosticsBtn" class="btn-link" type="button">Export Support JSON</button>
+            </div>
           </div>
           <div id="logList" class="log-list"></div>
         </section>

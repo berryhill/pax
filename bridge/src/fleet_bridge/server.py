@@ -28,6 +28,13 @@ from .adapters import (
 )
 from .auth import BridgeAuthVerifier, is_loopback_host
 from .browser_hub import BrowserHub, BrowserHubError
+from .chat_stream import (
+    ChatRuntimeUnavailableError,
+    ChatValidationError,
+    parse_chat_stream_payload,
+    select_chat_adapter,
+    stream_chat_events,
+)
 from .chatgpt_archive import ChatGptArchive, MAX_BATCH_CONVERSATIONS
 from .config import (
     BridgeConfig,
@@ -2603,6 +2610,54 @@ def create_app(
         except (RuntimeError, ValueError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    @app.post("/api/v1/chat/stream")
+    async def api_chat_stream(request: Request) -> StreamingResponse:
+        eff_cfg = current_cfg()
+        await verify_bridge_auth(request, eff_cfg)
+        incognito = request.headers.get("x-fleet-incognito") == "1"
+        try:
+            body = await request.json()
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=f"Invalid JSON: {exc}") from exc
+
+        try:
+            chat_req = parse_chat_stream_payload(body)
+        except ChatValidationError as exc:
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        turn_source = _resolve_client_source(
+            chat_req.source or request.headers.get("x-pax-client"),
+            session_id=chat_req.thread_id,
+        )
+        pool_jobs, _, _ = manager(chat_req.thread_id, incognito)
+        try:
+            adapter = select_chat_adapter(pool_jobs, chat_req.agent)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ChatRuntimeUnavailableError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        return StreamingResponse(
+            stream_chat_events(
+                req=chat_req,
+                adapter=adapter,
+                cfg=eff_cfg,
+                memory=memory,
+                namespace=namespace,
+                turn_source=turn_source,
+                incognito=incognito,
+                bridge_id=identity.bridge_id,
+                bridge_name=bridge_display_name,
+                is_disconnected=request.is_disconnected,
+            ),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
+
     @app.get("/api/v1/sessions/{ref}")
     @app.get("/api/v1/jobs/{ref}")
     async def api_get_session(
@@ -2853,6 +2908,7 @@ def create_app(
                     cfg.bearer_token or not _is_loopback_host(cfg.host) or paired_count > 0
                 ),
                 "ed25519_auth_enabled": True,
+                "chat_stream_enabled": True,
                 "legacy_bearer_enabled": bool(cfg.allow_legacy_bearer and cfg.bearer_token),
                 "memory_enabled": memory.settings(namespace)[0],
                 "fleet_context_chars": len(_load_fleet_instructions()),
