@@ -16,6 +16,7 @@ EXPECTED_BUNDLED_SKILLS = {
     "fleet-triage",
     "spotify-control",
     "browser-control",
+    "granola",
 }
 DEPRECATED_REMOVED_SKILLS = {
     "termux-host",
@@ -70,6 +71,39 @@ def test_manifest_and_bundled_skills_parse_and_load():
     browser_search = registry.search("chrome browser tabs screenshot cdp")
     browser_matched = [r["name"] for r in browser_search["results"]]
     assert "browser-control" in browser_matched
+
+    granola_search = registry.search("granola meeting notes transcript")
+    granola_matched = [r["name"] for r in granola_search["results"]]
+    assert "granola" in granola_matched
+
+
+def test_granola_skill_zero_config_ready_and_two_tier_guidance():
+    registry = SkillRegistry([("voice", SKILLS_ROOT)])
+
+    loaded = registry.load("granola")
+    assert loaded["found"] is True
+    assert loaded["truncated"] is False
+    instructions = loaded["instructions"]
+    assert "notes.granola.ai" in instructions
+    assert "browser_status" in instructions
+    assert "browser_inspect" in instructions
+    assert "browser_command" in instructions
+    assert "cdp.detach" in instructions
+    assert "https://mcp.granola.ai/mcp" in instructions
+    assert "https://public-api.granola.ai/v1" in instructions
+
+    # Tier A is zero-config, so granola must be ready even when no MCP servers are enabled.
+    meta_map = {
+        s["name"]: s
+        for s in registry.list_skills_metadata(available_mcp_servers=set())
+    }
+    granola_meta = meta_map["granola"]
+    assert granola_meta["ready"] is True
+    assert granola_meta["locality"] == "local-bridge"
+    assert granola_meta["default_active"] is False
+    assert granola_meta["prompt_budget_tier"] == "on-demand"
+    assert granola_meta["required_mcp"] == []
+    assert granola_meta["required_local_tools"] == []
 
 
 def test_spotify_control_skill_and_helper_script():
@@ -431,6 +465,7 @@ def test_skills_rest_api_endpoints_auth_filtering_and_detail(tmp_path):
     assert "phone-vision-inspector" in names
     assert "spotify-control" in names
     assert "browser-control" in names
+    assert "granola" in names
 
     # Alias /skills returns the same contract
     resp_alias = client.get("/skills?locality=on-device", headers=headers)

@@ -773,3 +773,23 @@ async def test_reddit_browse_search_and_fetch_post_with_fallback_and_web_fetch_r
     ssrf_res, ssrf_err = await mgr.reddit_fetch_post(url_or_id="http://127.0.0.1:8765/r/test/comments/abc123")
     assert ssrf_err is True
     assert "Blocked" in ssrf_res["error"]
+
+
+@pytest.mark.asyncio
+async def test_default_mcp_servers_config_keeps_optional_granola_disabled():
+    mgr = McpProxyManager.from_file(BRIDGE_ROOT / "mcp_servers.json", BRIDGE_ROOT)
+    assert mgr.has_enabled_server("ddg-search") is True
+    assert mgr.has_enabled_server("granola") is False
+
+    health = mgr.health()
+    assert health["granola"] == {
+        "status": "disabled",
+        "enabled": False,
+        "running": False,
+    }
+
+    granola_client = mgr.get_client("granola")
+    assert granola_client is not None
+    assert "https://mcp.granola.ai/mcp" in granola_client.spec.args
+    with pytest.raises(McpProxyError, match="disabled"):
+        await granola_client.list_tools()
