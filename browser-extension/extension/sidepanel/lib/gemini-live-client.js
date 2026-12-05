@@ -498,6 +498,24 @@ export class GeminiLiveClient {
   }
 
   /**
+   * Stream a single JPEG/PNG image frame into the active Gemini Live session.
+   * Uses `realtimeInput.video` (matching Android GeminiLiveSession.kt) so
+   * `gemini-3.1-flash-live-preview` accepts multimodal visual frames cleanly.
+   */
+  sendImageFrame(mimeType, base64Data) {
+    if (!this.isActive || typeof base64Data !== 'string' || !base64Data) return false;
+    const cleanMime = typeof mimeType === 'string' && mimeType.startsWith('image/') ? mimeType : 'image/jpeg';
+    return this._sendJson({
+      realtimeInput: {
+        video: {
+          mimeType: cleanMime,
+          data: base64Data,
+        },
+      },
+    });
+  }
+
+  /**
    * Send function tool execution responses back to Gemini Live.
    */
   sendToolResponses(functionResponses) {
@@ -620,9 +638,30 @@ export class GeminiLiveClient {
           }
           const execResult = await this.onToolCall({ id, name, args });
           if (!this.isActive) return;
-          const response = normalizeToolResponseObj(
+          let response = normalizeToolResponseObj(
             execResult?.response !== undefined ? execResult.response : execResult
           );
+          const frames = Array.isArray(execResult?.images)
+            ? execResult.images.filter(
+                (img) =>
+                  img &&
+                  typeof img.mimeType === 'string' &&
+                  img.mimeType.startsWith('image/') &&
+                  typeof img.data === 'string' &&
+                  img.data.length > 0
+              )
+            : [];
+          if (typeof response?.dataUrl === 'string') {
+            const match = response.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+            if (match) {
+              frames.push({ mimeType: match[1], data: match[2] });
+              const { dataUrl: _omitted, ...rest } = response;
+              response = { ...rest, imageAttached: true };
+            }
+          }
+          for (const frame of frames) {
+            this.sendImageFrame(frame.mimeType, frame.data);
+          }
           this.sendToolResponses([{ id, name, response }]);
         } catch (err) {
           if (!this.isActive) return;

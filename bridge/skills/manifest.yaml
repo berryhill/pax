@@ -189,3 +189,14 @@ skills:
     platforms:
       - linux
       - macos
+  - name: piton-cad
+    version: "1.0.0"
+    path: piton-cad/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - linux
+      - macos

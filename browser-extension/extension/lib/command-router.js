@@ -146,6 +146,57 @@ async function execInTab(tabId, func, args = [], world = 'ISOLATED') {
   }
 }
 
+const PAGE_CALL_PATH_RE = /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/;
+const FORBIDDEN_CALL_SEGMENTS = new Set(['__proto__', 'constructor', 'prototype']);
+const DEFAULT_PITON_URL = 'https://silas-workstation.taild7c550.ts.net:8445/projects';
+
+function validatePageCallPath(rawPath) {
+  if (typeof rawPath !== 'string' || !PAGE_CALL_PATH_RE.test(rawPath)) {
+    throw new PaxError(
+      ERROR_CODES.INVALID_PARAMS,
+      'page.call requires an identifier-only dot path (e.g. "pitonBridge.inspect")'
+    );
+  }
+  const segments = rawPath.split('.');
+  for (const seg of segments) {
+    if (FORBIDDEN_CALL_SEGMENTS.has(seg)) {
+      throw new PaxError(
+        ERROR_CODES.INVALID_PARAMS,
+        `page.call path segment '${seg}' is forbidden`
+      );
+    }
+  }
+  return segments;
+}
+
+function isScriptableTabUrl(url) {
+  return typeof url === 'string' && /^https?:\/\//i.test(url);
+}
+
+function looksLikePitonUrl(url) {
+  if (typeof url !== 'string') return false;
+  return /piton|:8445|:14445|:4173|:5173|localhost|127\.0\.0\.1/i.test(url);
+}
+
+async function probePitonBridgeInTab(tabId, url) {
+  if (url && !isScriptableTabUrl(url)) return null;
+  try {
+    const res = await execInTab(
+      tabId,
+      () => {
+        const b = window.pitonBridge;
+        if (!b || typeof b !== 'object' || typeof b.inspect !== 'function') return null;
+        return { version: typeof b.version === 'string' ? b.version : 'piton-browser-bridge/v1' };
+      },
+      [],
+      'MAIN'
+    );
+    return res && typeof res === 'object' ? res : null;
+  } catch {
+    return null;
+  }
+}
+
 const SPECIAL_KEYS = {
   Enter: { key: 'Enter', code: 'Enter', windowsVirtualKeyCode: 13, text: '\r' },
   Tab: { key: 'Tab', code: 'Tab', windowsVirtualKeyCode: 9 },
@@ -417,6 +468,212 @@ export function createCommandRouter({ cdpManager, eventForwarder }) {
     // -------------------------------------------------------------------------
     // page.*
     // -------------------------------------------------------------------------
+    'page.call': async (params = {}) => {
+      const segments = validatePageCallPath(params.path);
+      const args = params.args === undefined ? [] : params.args;
+      if (!Array.isArray(args)) {
+        throw new PaxError(ERROR_CODES.INVALID_PARAMS, 'page.call args must be an array');
+      }
+      const tabId = await resolveTabId(params);
+      const outcome = await execInTab(
+        tabId,
+        async (pathSegments, callArgs) => {
+          try {
+            let parent = window;
+            let target = window;
+            for (const seg of pathSegments) {
+              if (target === null || target === undefined) {
+                return {
+                  __paxCallError: true,
+                  code: 'NOT_FOUND',
+                  message: `Cannot read '${seg}' of ${String(target)} while resolving '${pathSegments.join('.')}'`,
+                };
+              }
+              parent = target;
+              target = target[seg];
+            }
+            if (typeof target !== 'function') {
+              return {
+                __paxCallError: true,
+                code: 'NOT_FUNCTION',
+                message: `'${pathSegments.join('.')}' is not a function (got ${typeof target})`,
+              };
+            }
+            const value = await target.apply(parent, callArgs);
+            return { __paxCallOk: true, value };
+          } catch (err) {
+            return {
+              __paxCallError: true,
+              code: 'CALL_THREW',
+              message: err?.message || String(err),
+            };
+          }
+        },
+        [segments, args],
+        'MAIN'
+      );
+
+      if (outcome && outcome.__paxCallError) {
+        throw new PaxError(ERROR_CODES.COMMAND_FAILED, outcome.message || 'page.call failed', {
+          path: params.path,
+          callCode: outcome.code,
+        });
+      }
+
+      return {
+        tabId,
+        path: params.path,
+        value: outcome?.value,
+      };
+    },
+
+    'piton.resolveTab': async (params = {}) => {
+      const defaultUrl =
+        typeof params.defaultUrl === 'string' && params.defaultUrl.trim()
+          ? params.defaultUrl.trim()
+          : DEFAULT_PITON_URL;
+      const autoOpen = params.autoOpen !== false;
+      const waitTimeoutMs = Math.max(1000, Number(params.waitTimeoutMs ?? 12000));
+
+      if (params.tabId !== undefined && params.tabId !== null) {
+        const tabId = Number(params.tabId);
+        if (Number.isNaN(tabId)) {
+          throw new PaxError(ERROR_CODES.INVALID_PARAMS, 'tabId must be a number');
+        }
+        const tab = await chrome.tabs.get(tabId);
+        const probe = await probePitonBridgeInTab(tabId, tab.url);
+        if (!probe) {
+          return {
+            found: false,
+            code: 'no_piton_tab',
+            tabId,
+            defaultUrl,
+            message: `Tab ${tabId} does not expose window.pitonBridge`,
+          };
+        }
+        return {
+          found: true,
+          tabId: tab.id,
+          url: tab.url || '',
+          title: tab.title || '',
+          windowId: tab.windowId,
+          opened: false,
+          bridgeVersion: probe.version,
+        };
+      }
+
+      let focusedWin = null;
+      try {
+        focusedWin = await chrome.windows.getLastFocused({ populate: true });
+      } catch {
+        focusedWin = null;
+      }
+
+      const seen = new Set();
+      const orderedCandidates = [];
+      const addCandidates = (tabs) => {
+        if (!Array.isArray(tabs)) return;
+        const fresh = tabs.filter((t) => t && t.id !== undefined && !seen.has(t.id) && isScriptableTabUrl(t.url));
+        const activeTabs = fresh.filter((t) => t.active);
+        const likelyPiton = fresh.filter((t) => !t.active && looksLikePitonUrl(t.url));
+        const otherTabs = fresh.filter((t) => !t.active && !looksLikePitonUrl(t.url));
+        for (const t of [...activeTabs, ...likelyPiton, ...otherTabs]) {
+          seen.add(t.id);
+          orderedCandidates.push(t);
+        }
+      };
+
+      // Priority 1: Active/last-focused Chrome window (active tab first, then other tabs in that window)
+      if (focusedWin && Array.isArray(focusedWin.tabs)) {
+        addCandidates(focusedWin.tabs);
+      }
+
+      // Priority 2: Any already-open Piton tab in another window (never pops a new window)
+      try {
+        const allTabs = await chrome.tabs.query({});
+        addCandidates(allTabs);
+      } catch {
+        // Ignore if query unavailable
+      }
+
+      for (const tab of orderedCandidates) {
+        const probe = await probePitonBridgeInTab(tab.id, tab.url);
+        if (probe) {
+          return {
+            found: true,
+            tabId: tab.id,
+            url: tab.url || '',
+            title: tab.title || '',
+            windowId: tab.windowId,
+            opened: false,
+            bridgeVersion: probe.version,
+          };
+        }
+      }
+
+      const canAutoOpen =
+        autoOpen &&
+        focusedWin &&
+        focusedWin.focused === true &&
+        focusedWin.state !== 'minimized' &&
+        (focusedWin.type === undefined || focusedWin.type === 'normal');
+
+      if (!canAutoOpen) {
+        return {
+          found: false,
+          code: 'no_piton_tab',
+          defaultUrl,
+          chromeFocused: Boolean(focusedWin?.focused),
+          message: autoOpen
+            ? 'No open Piton tab found and Chrome is not the active focused window (auto-open skipped).'
+            : 'No open Piton tab found (auto-open disabled).',
+        };
+      }
+
+      const created = await chrome.tabs.create({
+        url: defaultUrl,
+        active: true,
+        windowId: focusedWin.id,
+      });
+
+      let loadedTab = serializeTab(created);
+      try {
+        loadedTab = await waitForTabComplete(created.id, {
+          timeoutMs: waitTimeoutMs,
+          expectNewLoad: false,
+          targetUrl: defaultUrl,
+        });
+      } catch {
+        // Fall through to bridge polling in case load event fired early
+      }
+
+      const deadline = Date.now() + waitTimeoutMs;
+      while (Date.now() < deadline) {
+        const probe = await probePitonBridgeInTab(created.id, loadedTab?.url || defaultUrl);
+        if (probe) {
+          const freshTab = await chrome.tabs.get(created.id).catch(() => loadedTab);
+          return {
+            found: true,
+            tabId: created.id,
+            url: freshTab?.url || loadedTab?.url || defaultUrl,
+            title: freshTab?.title || loadedTab?.title || '',
+            windowId: created.windowId,
+            opened: true,
+            bridgeVersion: probe.version,
+          };
+        }
+        await new Promise((r) => setTimeout(r, 150));
+      }
+
+      return {
+        found: false,
+        code: 'piton_bridge_timeout',
+        tabId: created.id,
+        defaultUrl,
+        message: `Opened ${defaultUrl} in tab ${created.id}, but window.pitonBridge did not mount within ${waitTimeoutMs}ms.`,
+      };
+    },
+
     'page.eval': async (params = {}) => {
       if (!params.expression || typeof params.expression !== 'string') {
         throw new PaxError(ERROR_CODES.INVALID_PARAMS, 'page.eval requires an expression string');

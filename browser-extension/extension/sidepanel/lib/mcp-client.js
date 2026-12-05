@@ -353,6 +353,17 @@ export function normalizeMcpToolResult(rpcResult) {
   const textParts = content
     .filter((item) => item && item.type === 'text' && typeof item.text === 'string')
     .map((item) => item.text);
+  const images = content
+    .filter(
+      (item) =>
+        item &&
+        item.type === 'image' &&
+        typeof item.data === 'string' &&
+        item.data.length > 0 &&
+        typeof item.mimeType === 'string' &&
+        item.mimeType.startsWith('image/')
+    )
+    .map((item) => ({ mimeType: item.mimeType, data: item.data }));
   const combinedText = textParts.join('\n').trim();
 
   if (combinedText) {
@@ -362,18 +373,21 @@ export function normalizeMcpToolResult(rpcResult) {
         return {
           response: isError ? { error: parsed.error || combinedText, ...parsed } : parsed,
           text: combinedText,
+          ...(images.length > 0 ? { images } : {}),
           isError,
         };
       }
       return {
         response: isError ? { error: combinedText, result: parsed } : { result: parsed },
         text: combinedText,
+        ...(images.length > 0 ? { images } : {}),
         isError,
       };
     } catch {
       return {
         response: isError ? { error: combinedText } : { result: combinedText },
         text: combinedText,
+        ...(images.length > 0 ? { images } : {}),
         isError,
       };
     }
@@ -382,6 +396,7 @@ export function normalizeMcpToolResult(rpcResult) {
   return {
     response: isError ? { error: 'Tool returned an empty error' } : { result: rpcResult ?? {} },
     text: JSON.stringify(rpcResult ?? {}),
+    ...(images.length > 0 ? { images } : {}),
     isError,
   };
 }

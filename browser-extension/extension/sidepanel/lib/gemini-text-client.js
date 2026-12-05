@@ -408,12 +408,32 @@ export async function runTurnBasedChat({
       let responseObj;
       let isError = false;
       let resultText = '';
+      let inlineImages = [];
       try {
         const execResult = await onToolCall(call);
         isError = Boolean(execResult?.isError);
         responseObj = ensurePlainObjectResponse(
           execResult?.response !== undefined ? execResult.response : execResult
         );
+        if (Array.isArray(execResult?.images)) {
+          inlineImages = execResult.images.filter(
+            (img) =>
+              img &&
+              typeof img.mimeType === 'string' &&
+              img.mimeType.startsWith('image/') &&
+              typeof img.data === 'string' &&
+              img.data.length > 0
+          );
+        }
+        // Also extract and strip any inline dataUrl from tool responses so base64 never floods text tokens
+        if (typeof responseObj?.dataUrl === 'string') {
+          const match = responseObj.dataUrl.match(/^data:(image\/[a-zA-Z0-9.+-]+);base64,(.+)$/);
+          if (match) {
+            inlineImages.push({ mimeType: match[1], data: match[2] });
+            const { dataUrl: _omitted, ...rest } = responseObj;
+            responseObj = { ...rest, imageAttached: true };
+          }
+        }
         resultText =
           typeof execResult?.text === 'string'
             ? execResult.text
@@ -430,6 +450,7 @@ export async function runTurnBasedChat({
         args: call.args,
         response: responseObj,
         text: resultText,
+        ...(inlineImages.length > 0 ? { imageCount: inlineImages.length } : {}),
         isError,
       };
       toolRecords.push(record);
@@ -448,6 +469,14 @@ export async function runTurnBasedChat({
           response: responseObj,
         },
       });
+      for (const img of inlineImages) {
+        responseParts.push({
+          inlineData: {
+            mimeType: img.mimeType,
+            data: img.data,
+          },
+        });
+      }
     }
 
     contents.push({

@@ -17,6 +17,7 @@ EXPECTED_BUNDLED_SKILLS = {
     "spotify-control",
     "browser-control",
     "granola",
+    "piton-cad",
 }
 DEPRECATED_REMOVED_SKILLS = {
     "termux-host",

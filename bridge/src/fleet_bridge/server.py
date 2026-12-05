@@ -985,8 +985,8 @@ BROWSER_TOOLS: list[dict[str, Any]] = [
         "description": (
             "Execute any full-control command on a connected Pax Chrome browser extension. "
             "Supports tabs.* (list, active, create, navigate, reload, back, forward, focus, close, screenshot), "
-            "windows.* (list, create, update, close), page.* (content, snapshot, eval), "
-            "dom.* (query, click, type, press, scroll, waitFor), cdp.* (attach, detach, targets, send), "
+            "windows.* (list, create, update, close), page.* (call, content, snapshot, eval), "
+            "piton.resolveTab, dom.* (query, click, type, press, scroll, waitFor), cdp.* (attach, detach, targets, send), "
             "cookies.* (getAll, set, remove), history.search, bookmarks.*, downloads.*, and browser.methods."
         ),
         "inputSchema": {
@@ -994,7 +994,7 @@ BROWSER_TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "method": {
                     "type": "string",
-                    "description": "Extension command method (e.g. 'tabs.create', 'tabs.navigate', 'dom.click', 'dom.type', 'page.eval', 'tabs.screenshot', 'cdp.send').",
+                    "description": "Extension command method (e.g. 'tabs.create', 'tabs.navigate', 'dom.click', 'dom.type', 'page.call', 'page.eval', 'tabs.screenshot', 'cdp.send').",
                 },
                 "params": {
                     "type": "object",
@@ -1013,6 +1013,214 @@ BROWSER_TOOLS: list[dict[str, Any]] = [
         },
     },
 ]
+
+_PITON_ACTION_DESC = (
+    'Piton CAD modeling action object (mm). Supports {"type":"steps","steps":[...]}, '
+    '{"type":"feature","profiles":[...],"command":{...}}, {"type":"editProfile","profile":{...}}, '
+    '{"type":"editFeature","command":{...}}, {"type":"deleteFeature","featureId":"..."}, '
+    '{"type":"plate",...}, {"type":"editExtrude",...}. Load skill "piton-cad" for full schema.'
+)
+
+PITON_TOOLS: list[dict[str, Any]] = [
+    {
+        "name": "piton_inspect",
+        "description": (
+            "Inspect the active Piton CAD workspace/part via zero-banner window.pitonBridge: "
+            "returns route, project, active part, revision history, feature tree, resolved hole centers, "
+            "cap/side face supports, manual draft status, and pending preview. Optionally captures a 3D viewport screenshot."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "auto_open": {
+                    "type": "boolean",
+                    "description": "If true (default) and no Piton tab exists while Chrome is the active focused window, open Piton in the active window.",
+                },
+                "include_screenshot": {
+                    "type": "boolean",
+                    "description": "If true, capture a 3D viewport JPEG screenshot (default false).",
+                },
+                "camera_preset": {
+                    "type": "string",
+                    "enum": ["iso", "front", "top", "fit", "reset"],
+                    "description": "Optional camera preset before capturing a screenshot.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+        },
+    },
+    {
+        "name": "piton_create_part",
+        "description": (
+            "Create a new Piton CAD Part (reusing or creating a Project if needed) via zero-banner window.pitonBridge. "
+            "Optionally supply an initial modeling action to immediately stage a live 3D preview and capture a viewport screenshot."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "name": {
+                    "type": "string",
+                    "description": "Name for the new Part (e.g. 'Mounting Plate').",
+                },
+                "project_name": {
+                    "type": "string",
+                    "description": "Optional project name to reuse or create when starting from /projects.",
+                },
+                "project_id": {
+                    "type": "string",
+                    "description": "Optional existing project UUID.",
+                },
+                "action": {
+                    "type": "object",
+                    "description": f"Optional initial modeling action to immediately preview on the new Part. {_PITON_ACTION_DESC}",
+                },
+                "include_screenshot": {
+                    "type": "boolean",
+                    "description": "When action is supplied, capture an isometric 3D viewport screenshot (default true).",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "auto_open": {
+                    "type": "boolean",
+                    "description": "Auto-open Piton in the active focused Chrome window if no Piton tab exists (default true).",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+            "required": ["name"],
+        },
+    },
+    {
+        "name": "piton_preview",
+        "description": (
+            "Evaluate a typed Piton CAD modeling action off-screen and stage a live uncommitted 3D preview "
+            "in Piton with zero debugger banner. Returns bounding box, volume, triangle count, feature IDs, "
+            "proposalKey, and a 3D viewport screenshot. Never silently commits."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "object",
+                    "description": _PITON_ACTION_DESC,
+                },
+                "expected_revision_id": {
+                    "type": "string",
+                    "description": "Optional expected current revision pointer for optimistic concurrency check.",
+                },
+                "include_screenshot": {
+                    "type": "boolean",
+                    "description": "Capture a 3D viewport screenshot after staging the preview (default true).",
+                },
+                "camera_preset": {
+                    "type": "string",
+                    "enum": ["iso", "front", "top", "fit", "reset"],
+                    "description": "Camera preset before capturing screenshot (default 'iso').",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+            "required": ["action"],
+        },
+    },
+    {
+        "name": "piton_commit",
+        "description": (
+            "Explicitly commit a previously previewed Piton CAD candidate into immutable SQLite/OPFS revision history "
+            "using the exact proposal_key returned by piton_preview or piton_create_part."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proposal_key": {
+                    "type": "string",
+                    "description": "Exact proposalKey returned by piton_preview or piton_create_part.",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+            "required": ["proposal_key"],
+        },
+    },
+    {
+        "name": "piton_cancel",
+        "description": (
+            "Discard the current uncommitted Piton CAD preview and restore the committed revision without mutating history."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "proposal_key": {
+                    "type": "string",
+                    "description": "Optional proposalKey to verify before cancelling.",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+        },
+    },
+    {
+        "name": "piton_camera",
+        "description": (
+            "Adjust the Piton 3D viewport camera (iso, front, top, fit, reset, roll) and optionally capture "
+            "a viewport screenshot with zero Chrome debugger banner."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "preset": {
+                    "type": "string",
+                    "enum": ["iso", "front", "top", "fit", "reset", "roll"],
+                    "description": "Camera preset or action.",
+                },
+                "capture": {
+                    "type": "boolean",
+                    "description": "Capture a JPEG viewport screenshot after moving the camera (default true).",
+                },
+                "tab_id": {
+                    "type": "integer",
+                    "description": "Optional Chrome tab ID hosting Piton.",
+                },
+                "client_id": {
+                    "type": "string",
+                    "description": "Optional browser clientId when multiple browsers are connected.",
+                },
+            },
+            "required": ["preset"],
+        },
+    },
+]
+
+PITON_TOOL_NAMES = frozenset(t["name"] for t in PITON_TOOLS)
 
 
 _MAX_MEDIA_UPLOAD_BYTES = 25 * 1024 * 1024
@@ -3405,6 +3613,7 @@ async def _handle_rpc_request(
         tools_payload.extend(REDDIT_TOOLS)
         if browser_hub is not None:
             tools_payload.extend(BROWSER_TOOLS)
+            tools_payload.extend(PITON_TOOLS)
         archive_tools = CHATGPT_ARCHIVE_TOOLS if (not private and chatgpt_archive is not None) else []
         connector_tools = CHATGPT_CONNECTOR_TOOLS if (not private and external_client) else []
         all_tools = [
@@ -3665,6 +3874,8 @@ async def _handle_rpc_request(
             )
         elif tool_name in ("browser_status", "browser_inspect", "browser_command"):
             result_obj, is_error = await _execute_browser_tool(tool_name, arguments, browser_hub)
+        elif tool_name in PITON_TOOL_NAMES:
+            result_obj, is_error = await _execute_piton_tool(tool_name, arguments, browser_hub)
         elif tool_name in ("check_bridge_updates", "update_bridge"):
             result_obj, is_error = await _execute_update_tool(
                 tool_name,
@@ -3781,16 +3992,38 @@ async def _handle_rpc_request(
                 if result_obj.get(k) is not None:
                     audit_payload[k] = result_obj[k]
         _audit_event("tool_call", audit_payload)
+        mcp_images: list[dict[str, str]] = []
+        if isinstance(result_obj, dict) and "_mcp_images" in result_obj:
+            raw_imgs = result_obj.pop("_mcp_images")
+            if isinstance(raw_imgs, list):
+                for img in raw_imgs:
+                    if (
+                        isinstance(img, dict)
+                        and isinstance(img.get("mimeType"), str)
+                        and img["mimeType"].startswith("image/")
+                        and isinstance(img.get("data"), str)
+                        and img["data"]
+                    ):
+                        mcp_images.append({"mimeType": img["mimeType"], "data": img["data"]})
+        content_blocks: list[dict[str, Any]] = [
+            {
+                "type": "text",
+                "text": json.dumps(result_obj, separators=(",", ":")),
+            }
+        ]
+        for img in mcp_images:
+            content_blocks.append(
+                {
+                    "type": "image",
+                    "data": img["data"],
+                    "mimeType": img["mimeType"],
+                }
+            )
         return {
             "jsonrpc": "2.0",
             "id": msg_id,
             "result": {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": json.dumps(result_obj, separators=(",", ":")),
-                    }
-                ],
+                "content": content_blocks,
                 "isError": is_error,
             },
         }
@@ -4030,6 +4263,286 @@ async def _execute_browser_tool(
         return {"error": exc.message, "code": exc.code}, True
     except Exception as exc:
         return {"error": str(exc)}, True
+
+
+def _coerce_json_object(raw: Any) -> dict[str, Any] | None:
+    if isinstance(raw, dict):
+        return raw
+    if isinstance(raw, str):
+        text = raw.strip()
+        if not text:
+            return None
+        try:
+            parsed = json.loads(text)
+            if isinstance(parsed, dict):
+                return parsed
+        except Exception:
+            return None
+    return None
+
+
+def _persist_piton_capture(
+    cap_data: dict[str, Any],
+    *,
+    tab_id: int,
+    browser_hub: BrowserHub,
+    images_out: list[dict[str, str]],
+) -> dict[str, Any]:
+    data_url = str(cap_data.get("dataUrl") or "")
+    mime = str(cap_data.get("mimeType") or "image/jpeg")
+    fmt = "png" if "png" in mime.lower() else "jpeg"
+    raw_b64 = ""
+    if data_url.startswith("data:image/") and "," in data_url:
+        header, _, raw_b64 = data_url.partition(",")
+        mime = header[len("data:") :].split(";", 1)[0] or mime
+        fmt = "png" if "png" in mime.lower() else "jpeg"
+
+    compact: dict[str, Any] = {
+        "mode": cap_data.get("mode"),
+        "captured": bool(cap_data.get("captured")),
+    }
+    if cap_data.get("width") is not None:
+        compact["width"] = cap_data["width"]
+    if cap_data.get("height") is not None:
+        compact["height"] = cap_data["height"]
+    if cap_data.get("reason"):
+        compact["reason"] = cap_data["reason"]
+
+    if raw_b64:
+        persisted = browser_hub.persist_screenshot_result(
+            {
+                "tabId": tab_id,
+                "format": fmt,
+                "fullPage": False,
+                "via": "pitonBridge.captureViewport",
+                "data": raw_b64,
+            },
+            include_base64=False,
+        )
+        compact["mimeType"] = mime
+        compact["bytes"] = persisted.get("bytes")
+        if persisted.get("saved_path"):
+            compact["saved_path"] = persisted["saved_path"]
+        compact["imageAttached"] = True
+        images_out.append({"mimeType": mime, "data": raw_b64})
+
+    return compact
+
+
+async def _execute_piton_tool(
+    tool_name: str,
+    arguments: dict[str, Any],
+    browser_hub: BrowserHub | None,
+) -> tuple[dict[str, Any], bool]:
+    if browser_hub is None:
+        return {"error": "Browser hub is unavailable"}, True
+
+    client_id = str(arguments.get("client_id") or arguments.get("clientId") or "").strip() or None
+    default_url = os.environ.get(
+        "PAX_PITON_URL", "https://silas-workstation.taild7c550.ts.net:8445/projects"
+    ).strip()
+
+    async def resolve_tab(*, auto_open: bool) -> tuple[int | None, dict[str, Any]]:
+        resolve_params: dict[str, Any] = {
+            "autoOpen": auto_open,
+            "defaultUrl": default_url,
+        }
+        if arguments.get("tab_id") is not None:
+            resolve_params["tabId"] = int(arguments["tab_id"])
+        resolved = await browser_hub.send_command(
+            "piton.resolveTab",
+            resolve_params,
+            client_id=client_id,
+            timeout_sec=20.0,
+        )
+        if not isinstance(resolved, dict) or not resolved.get("found"):
+            err_payload = dict(resolved) if isinstance(resolved, dict) else {"code": "no_piton_tab"}
+            err_payload.setdefault("ok", False)
+            err_payload.setdefault("error", err_payload.get("message") or "No open Piton tab found")
+            return None, err_payload
+        return int(resolved["tabId"]), resolved
+
+    async def call_bridge(tab_id: int, method: str, args: list[Any], *, timeout_sec: float = 30.0) -> Any:
+        call_res = await browser_hub.send_command(
+            "page.call",
+            {"tabId": tab_id, "path": f"pitonBridge.{method}", "args": args},
+            client_id=client_id,
+            timeout_sec=timeout_sec,
+        )
+        return call_res.get("value") if isinstance(call_res, dict) else None
+
+    try:
+        if tool_name == "piton_inspect":
+            tab_id, meta = await resolve_tab(auto_open=bool(arguments.get("auto_open", True)))
+            if tab_id is None:
+                return meta, True
+            inspected = await call_bridge(tab_id, "inspect", [])
+            if not isinstance(inspected, dict):
+                return {"ok": False, "tabId": tab_id, "error": "Empty inspect response"}, True
+            payload: dict[str, Any] = {"tabId": tab_id, "opened": bool(meta.get("opened")), **inspected}
+            images: list[dict[str, str]] = []
+            if arguments.get("include_screenshot") is True and inspected.get("ok"):
+                shot_opts: dict[str, Any] = {"format": "jpeg", "quality": 82}
+                if arguments.get("camera_preset"):
+                    shot_opts["preset"] = str(arguments["camera_preset"])
+                cap = await call_bridge(tab_id, "captureViewport", [shot_opts])
+                if isinstance(cap, dict) and cap.get("ok") and isinstance(cap.get("data"), dict):
+                    payload["screenshot"] = _persist_piton_capture(
+                        cap["data"], tab_id=tab_id, browser_hub=browser_hub, images_out=images
+                    )
+            if images:
+                payload["_mcp_images"] = images
+            return payload, not bool(inspected.get("ok"))
+
+        if tool_name == "piton_create_part":
+            name = str(arguments.get("name") or "").strip()
+            if not name:
+                return {"ok": False, "error": "piton_create_part requires a non-empty name"}, True
+            tab_id, meta = await resolve_tab(auto_open=bool(arguments.get("auto_open", True)))
+            if tab_id is None:
+                return meta, True
+            create_opts: dict[str, Any] = {}
+            if arguments.get("project_id"):
+                create_opts["projectId"] = str(arguments["project_id"])
+            if arguments.get("project_name"):
+                create_opts["projectName"] = str(arguments["project_name"])
+            created = await call_bridge(tab_id, "createPart", [name, create_opts])
+            if not isinstance(created, dict) or not created.get("ok"):
+                err = created if isinstance(created, dict) else {"ok": False, "error": "createPart failed"}
+                return {"tabId": tab_id, "opened": bool(meta.get("opened")), **err}, True
+
+            payload = {
+                "ok": True,
+                "tabId": tab_id,
+                "opened": bool(meta.get("opened")),
+                "created": created.get("data"),
+            }
+            images = []
+            raw_action = arguments.get("action")
+            if raw_action is not None:
+                action_obj = _coerce_json_object(raw_action)
+                if action_obj is None:
+                    return {"ok": False, "tabId": tab_id, "created": created.get("data"), "error": "Invalid action JSON object"}, True
+                preview = await call_bridge(tab_id, "preview", [action_obj], timeout_sec=45.0)
+                payload["preview"] = preview
+                if not isinstance(preview, dict) or not preview.get("ok"):
+                    payload["ok"] = False
+                    return payload, True
+                if arguments.get("include_screenshot", True) is not False:
+                    cap = await call_bridge(
+                        tab_id,
+                        "captureViewport",
+                        [{"preset": "iso", "format": "jpeg", "quality": 82}],
+                    )
+                    if isinstance(cap, dict) and cap.get("ok") and isinstance(cap.get("data"), dict):
+                        payload["screenshot"] = _persist_piton_capture(
+                            cap["data"], tab_id=tab_id, browser_hub=browser_hub, images_out=images
+                        )
+            if images:
+                payload["_mcp_images"] = images
+            return payload, False
+
+        if tool_name == "piton_preview":
+            action_obj = _coerce_json_object(arguments.get("action"))
+            if action_obj is None:
+                return {"ok": False, "error": "piton_preview requires an action object"}, True
+            tab_id, meta = await resolve_tab(auto_open=True)
+            if tab_id is None:
+                return meta, True
+            preview_opts: dict[str, Any] = {}
+            if "expected_revision_id" in arguments and arguments["expected_revision_id"] is not None:
+                preview_opts["expectedRevisionId"] = str(arguments["expected_revision_id"])
+            preview = await call_bridge(tab_id, "preview", [action_obj, preview_opts], timeout_sec=45.0)
+            if not isinstance(preview, dict):
+                return {"ok": False, "tabId": tab_id, "error": "Empty preview response"}, True
+            payload = {"tabId": tab_id, **preview}
+            images = []
+            if preview.get("ok") and arguments.get("include_screenshot", True) is not False:
+                preset = str(arguments.get("camera_preset") or "iso")
+                cap = await call_bridge(
+                    tab_id,
+                    "captureViewport",
+                    [{"preset": preset, "format": "jpeg", "quality": 82}],
+                )
+                if isinstance(cap, dict) and cap.get("ok") and isinstance(cap.get("data"), dict):
+                    payload["screenshot"] = _persist_piton_capture(
+                        cap["data"], tab_id=tab_id, browser_hub=browser_hub, images_out=images
+                    )
+            if images:
+                payload["_mcp_images"] = images
+            return payload, not bool(preview.get("ok"))
+
+        if tool_name == "piton_commit":
+            proposal_key = str(arguments.get("proposal_key") or "").strip()
+            if not proposal_key:
+                return {"ok": False, "error": "piton_commit requires proposal_key"}, True
+            tab_id, meta = await resolve_tab(auto_open=False)
+            if tab_id is None:
+                return meta, True
+            committed = await call_bridge(tab_id, "commit", [proposal_key])
+            if not isinstance(committed, dict):
+                return {"ok": False, "tabId": tab_id, "error": "Empty commit response"}, True
+            return {"tabId": tab_id, **committed}, not bool(committed.get("ok"))
+
+        if tool_name == "piton_cancel":
+            tab_id, meta = await resolve_tab(auto_open=False)
+            if tab_id is None:
+                return meta, True
+            call_args = [str(arguments["proposal_key"])] if arguments.get("proposal_key") else []
+            cancelled = await call_bridge(tab_id, "cancel", call_args)
+            if not isinstance(cancelled, dict):
+                return {"ok": False, "tabId": tab_id, "error": "Empty cancel response"}, True
+            return {"tabId": tab_id, **cancelled}, not bool(cancelled.get("ok"))
+
+        if tool_name == "piton_camera":
+            preset = str(arguments.get("preset") or "").strip()
+            if not preset:
+                return {"ok": False, "error": "piton_camera requires preset"}, True
+            tab_id, meta = await resolve_tab(auto_open=False)
+            if tab_id is None:
+                return meta, True
+            images = []
+            capture = arguments.get("capture", True) is not False
+            if capture and preset != "roll":
+                cap = await call_bridge(
+                    tab_id,
+                    "captureViewport",
+                    [{"preset": preset, "format": "jpeg", "quality": 82}],
+                )
+                if not isinstance(cap, dict) or not cap.get("ok"):
+                    err = cap if isinstance(cap, dict) else {"ok": False, "error": "captureViewport failed"}
+                    return {"tabId": tab_id, **err}, True
+                payload = {
+                    "ok": True,
+                    "tabId": tab_id,
+                    "data": {"action": preset},
+                    "screenshot": _persist_piton_capture(
+                        cap.get("data") or {}, tab_id=tab_id, browser_hub=browser_hub, images_out=images
+                    ),
+                }
+                if images:
+                    payload["_mcp_images"] = images
+                return payload, False
+
+            cam = await call_bridge(tab_id, "setCamera", [preset])
+            if not isinstance(cam, dict):
+                return {"ok": False, "tabId": tab_id, "error": "Empty setCamera response"}, True
+            payload = {"tabId": tab_id, **cam}
+            if capture and cam.get("ok"):
+                cap = await call_bridge(tab_id, "captureViewport", [{"format": "jpeg", "quality": 82}])
+                if isinstance(cap, dict) and cap.get("ok") and isinstance(cap.get("data"), dict):
+                    payload["screenshot"] = _persist_piton_capture(
+                        cap["data"], tab_id=tab_id, browser_hub=browser_hub, images_out=images
+                    )
+            if images:
+                payload["_mcp_images"] = images
+            return payload, not bool(cam.get("ok"))
+
+        return {"error": f"Unknown Piton tool: {tool_name}"}, True
+    except BrowserHubError as exc:
+        return {"ok": False, "error": exc.message, "code": exc.code}, True
+    except Exception as exc:
+        return {"ok": False, "error": str(exc)}, True
 
 
 async def _execute_tool_call(

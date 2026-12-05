@@ -158,7 +158,8 @@ When a controller calls a method starting with `bridge.`, the Bridge handles it 
 | `browser` | `browser.ping`, `browser.info`, `browser.methods` |
 | `windows` | `windows.list`, `windows.get`, `windows.create`, `windows.update`, `windows.close` |
 | `tabs` | `tabs.list`, `tabs.get`, `tabs.active`, `tabs.create`, `tabs.navigate`, `tabs.reload`, `tabs.back`, `tabs.forward`, `tabs.focus`, `tabs.close`, `tabs.duplicate`, `tabs.screenshot` |
-| `page` | `page.eval`, `page.content`, `page.snapshot` |
+| `page` | `page.call`, `page.eval`, `page.content`, `page.snapshot` |
+| `piton` | `piton.resolveTab` |
 | `dom` | `dom.query`, `dom.click`, `dom.type`, `dom.press`, `dom.scroll`, `dom.waitFor` |
 | `cdp` | `cdp.attach`, `cdp.detach`, `cdp.targets`, `cdp.send` |
 | `cookies` | `cookies.getAll`, `cookies.set`, `cookies.remove` |
