@@ -12,6 +12,7 @@ import {
 import {
   deletePlatformAccount,
   fetchPlatformUsageSummary,
+  unlockPlatformStage2,
   mintPlatformEphemeralToken,
   reportPlatformLiveUsage,
   resolveVoiceAuthMode,
@@ -170,6 +171,21 @@ test('platform-auth-client signs in, fetches usage, mints ephemeral tokens, repo
     if (url.endsWith('/api/v1/live/usage')) {
       return new Response(JSON.stringify({ recorded: true }), { status: 200 });
     }
+    if (url.endsWith('/api/v1/onboarding/unlock-stage2')) {
+      return new Response(
+        JSON.stringify({
+          unlockedNow: true,
+          usage: {
+            tier: 'free',
+            tierName: 'Pax Free',
+            multiplierLabel: 'Starter',
+            freeStage2Unlocked: true,
+            primaryWindow: { percentUsed: 0, resetAt: '2026-12-31T00:00:00.000Z' },
+          },
+        }),
+        { status: 200 }
+      );
+    }
     if (url.endsWith('/api/v1/me') && init.method === 'DELETE') {
       return new Response(JSON.stringify({ deleted: true }), { status: 200 });
     }
@@ -220,6 +236,14 @@ test('platform-auth-client signs in, fetches usage, mints ephemeral tokens, repo
     fetchImpl: mockFetch,
   });
   assert.equal(rep.ok, true);
+
+  const unlocked = await unlockPlatformStage2({
+    baseUrl: session.baseUrl,
+    token: session.token,
+    fetchImpl: mockFetch,
+  });
+  assert.equal(unlocked.unlockedNow, true);
+  assert.equal(unlocked.usage.freeStage2Unlocked, true);
 
   const del = await deletePlatformAccount({
     baseUrl: session.baseUrl,
