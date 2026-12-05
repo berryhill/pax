@@ -8,6 +8,10 @@ import {
   normalizeExtractedChatGptThread,
 } from '../lib/chatgpt-extractor.js';
 import {
+  MAX_PICKED_ELEMENTS,
+  formatPickedElementLiveNotice,
+} from '../lib/element-picker.js';
+import {
   BridgeRegistry,
   LOCAL_PRIMARY_ID,
   isInsecureRemoteUrl,
@@ -31,6 +35,7 @@ import {
   TEXT_MODEL_PRESETS,
   fetchAvailableTextModels,
   formatActiveTabContextPrompt,
+  formatSelectedElementsContextPrompt,
   runTurnBasedChat,
 } from './lib/gemini-text-client.js';
 import {
@@ -64,6 +69,7 @@ const TEXT_SYSTEM_PROMPT = [
   '- Never claim you lack browser control tools — you ALWAYS have them in this extension.',
   'Fleet rules:',
   '- For multi-step coding, research, or command execution, call `dispatch_task(agent, prompt)` directly to the requested agent.',
+  '- When Selected Page Components are attached (picked by the user), treat them as read-only reference context for code, content, or both — do not mutate the live page unless explicitly asked. Always embed the relevant URL, framework component/source clues, selector, trimmed HTML, and text content directly inside `dispatch_task` prompts so dispatched agents receive complete context.',
   '- Keep responses crisp, direct, and cleanly formatted in markdown.',
 ].join('\n');
 
@@ -74,6 +80,7 @@ const VOICE_SYSTEM_PROMPT = [
   '- This Chrome Side Panel is a separate active conversation from phone calls, though you are the same Pax agent; call `recall_memory(source="phone")` whenever asked about prior phone calls.',
   '- Use `browser_command` immediately when asked to open tabs, navigate, click, type, or inspect pages — never say you lack browser tools.',
   '- For multi-step coding, research, or command execution, call `dispatch_task(agent, prompt)` directly to the requested agent, confirm briefly, and wait for the automatic fleet update.',
+  '- When Selected Page Components are attached (picked by the user), treat them as read-only reference context for code, content, or both — do not mutate the live page unless explicitly asked, and forward their URL, component/source clues, selector, HTML, and text content directly inside `dispatch_task` prompts.',
   '- When a [Fleet update ...] message arrives, summarize it naturally in one or two brief spoken sentences.',
 ].join('\n');
 
@@ -102,6 +109,12 @@ const els = {
 
   includeTabBtn: document.getElementById('includeTabBtn'),
   activeTabLabel: document.getElementById('activeTabLabel'),
+  pickElementBtn: document.getElementById('pickElementBtn'),
+  pickElementLabel: document.getElementById('pickElementLabel'),
+  pickedElementsBar: document.getElementById('pickedElementsBar'),
+  pickedElementsList: document.getElementById('pickedElementsList'),
+  clearPickedElementsBtn: document.getElementById('clearPickedElementsBtn'),
+  pickedElementPreview: document.getElementById('pickedElementPreview'),
   syncChatGptBtn: document.getElementById('syncChatGptBtn'),
   syncChatGptLabel: document.getElementById('syncChatGptLabel'),
   chatInput: document.getElementById('chatInput'),
@@ -179,6 +192,9 @@ let lastMcpAggregateState = null;
 let wasMcpConnected = false;
 let activeTabMeta = null;
 let includeActiveTab = false;
+let isPickingElement = false;
+let pickedElements = [];
+let previewPickedElementId = null;
 let isGeneratingText = false;
 let textAbortController = null;
 let pendingVoiceAfterMicGrant = false;
@@ -919,6 +935,184 @@ els.includeTabBtn.addEventListener('click', async () => {
   }
 });
 
+// ---------------------------------------------------------------------------
+// Element Picker Toggle & Selected Component Chips
+// ---------------------------------------------------------------------------
+function renderPickerButton() {
+  if (!els.pickElementBtn) return;
+  els.pickElementBtn.classList.toggle('active', isPickingElement);
+  els.pickElementBtn.setAttribute('aria-pressed', String(isPickingElement));
+  if (els.pickElementLabel) {
+    els.pickElementLabel.textContent = isPickingElement ? 'Picking... (Esc)' : 'Pick element';
+  }
+}
+
+function renderPickedElements() {
+  if (!els.pickedElementsBar || !els.pickedElementsList) return;
+  els.pickedElementsList.textContent = '';
+
+  const hasItems = pickedElements.length > 0;
+  els.pickedElementsBar.classList.toggle('hidden', !hasItems);
+  if (els.clearPickedElementsBtn) {
+    els.clearPickedElementsBtn.classList.toggle('hidden', pickedElements.length < 2);
+  }
+
+  if (!hasItems) {
+    previewPickedElementId = null;
+    if (els.pickedElementPreview) {
+      els.pickedElementPreview.classList.add('hidden');
+      els.pickedElementPreview.textContent = '';
+    }
+    return;
+  }
+
+  if (previewPickedElementId && !pickedElements.some((el) => el.id === previewPickedElementId)) {
+    previewPickedElementId = null;
+  }
+
+  for (const item of pickedElements) {
+    const chip = document.createElement('span');
+    chip.className = `picked-chip${previewPickedElementId === item.id ? ' selected' : ''}`;
+
+    const labelBtn = document.createElement('button');
+    labelBtn.type = 'button';
+    labelBtn.className = 'picked-chip-btn';
+    labelBtn.textContent = item.label || item.selector || item.tag || 'element';
+    const tooltipParts = [item.selector];
+    if (item.framework?.source?.fileName) {
+      tooltipParts.push(
+        `${item.framework.source.fileName}${
+          item.framework.source.lineNumber ? `:${item.framework.source.lineNumber}` : ''
+        }`
+      );
+    }
+    if (item.text) tooltipParts.push(item.text.slice(0, 120));
+    labelBtn.title = tooltipParts.filter(Boolean).join('\n');
+    labelBtn.addEventListener('click', () => {
+      previewPickedElementId = previewPickedElementId === item.id ? null : item.id;
+      renderPickedElements();
+    });
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'picked-chip-remove';
+    removeBtn.textContent = '×';
+    removeBtn.title = `Remove ${item.label || item.selector} from context`;
+    removeBtn.setAttribute('aria-label', `Remove ${item.label || item.selector}`);
+    removeBtn.addEventListener('click', () => {
+      pickedElements = pickedElements.filter((el) => el.id !== item.id);
+      if (previewPickedElementId === item.id) previewPickedElementId = null;
+      renderPickedElements();
+    });
+
+    chip.append(labelBtn, removeBtn);
+    els.pickedElementsList.appendChild(chip);
+  }
+
+  if (els.pickedElementPreview) {
+    const previewItem = pickedElements.find((el) => el.id === previewPickedElementId);
+    if (!previewItem) {
+      els.pickedElementPreview.classList.add('hidden');
+      els.pickedElementPreview.textContent = '';
+    } else {
+      els.pickedElementPreview.classList.remove('hidden');
+      els.pickedElementPreview.textContent = '';
+
+      const meta = document.createElement('div');
+      meta.className = 'picked-preview-meta';
+      const metaBits = [previewItem.selector];
+      if (previewItem.framework?.componentStack?.length) {
+        metaBits.unshift(
+          `${previewItem.framework.framework}: ${previewItem.framework.componentStack.join(' > ')}`
+        );
+      }
+      if (previewItem.framework?.source?.fileName) {
+        metaBits.push(
+          `${previewItem.framework.source.fileName}${
+            previewItem.framework.source.lineNumber ? `:${previewItem.framework.source.lineNumber}` : ''
+          }`
+        );
+      }
+      meta.textContent = metaBits.filter(Boolean).join(' • ');
+      els.pickedElementPreview.appendChild(meta);
+
+      if (previewItem.text) {
+        const textEl = document.createElement('div');
+        textEl.className = 'picked-preview-text';
+        textEl.textContent = previewItem.text.slice(0, 320);
+        els.pickedElementPreview.appendChild(textEl);
+      }
+    }
+  }
+}
+
+function attachPickedElement(element, { multi = false } = {}) {
+  if (!element || typeof element !== 'object') return;
+  const dedupeIdx = pickedElements.findIndex(
+    (existing) => existing.url === element.url && existing.selector === element.selector
+  );
+  if (dedupeIdx >= 0) {
+    pickedElements[dedupeIdx] = element;
+  } else {
+    pickedElements.push(element);
+    if (pickedElements.length > MAX_PICKED_ELEMENTS) {
+      pickedElements = pickedElements.slice(-MAX_PICKED_ELEMENTS);
+    }
+  }
+  renderPickedElements();
+
+  if (liveClient.isActive) {
+    const notice = formatPickedElementLiveNotice(element);
+    if (notice) {
+      liveClient.sendText(notice);
+    }
+    store.addMessage({
+      role: 'system',
+      mode: 'system',
+      text: `Attached component to Live voice context: ${element.label || element.selector}`,
+    });
+    store.save();
+  }
+
+  if (!multi && els.chatInput) {
+    els.chatInput.focus();
+  }
+}
+
+if (els.pickElementBtn) {
+  els.pickElementBtn.addEventListener('click', async () => {
+    const res = await sendBgAction('toggleElementPicker').catch((err) => ({
+      ok: false,
+      active: false,
+      error: err?.message || String(err),
+    }));
+    isPickingElement = Boolean(res?.active);
+    renderPickerButton();
+    if (!res?.ok && res?.error) {
+      showBanner(res.error, { level: 'warn' });
+    } else if (res?.ok) {
+      syncChatStatusBanner();
+    }
+  });
+}
+
+if (els.clearPickedElementsBtn) {
+  els.clearPickedElementsBtn.addEventListener('click', () => {
+    pickedElements = [];
+    previewPickedElementId = null;
+    renderPickedElements();
+  });
+}
+
+window.addEventListener('keydown', (evt) => {
+  if (evt.key === 'Escape' && isPickingElement) {
+    evt.preventDefault();
+    isPickingElement = false;
+    renderPickerButton();
+    sendBgAction('stopElementPicker').catch(() => {});
+  }
+});
+
 async function buildSystemPrompt({ voice = false } = {}) {
   const sections = [voice ? VOICE_SYSTEM_PROMPT : TEXT_SYSTEM_PROMPT];
   if (mcpClient.instructions) {
@@ -946,6 +1140,10 @@ async function buildSystemPrompt({ voice = false } = {}) {
     } catch {
       // Non-fatal active tab inspection failure
     }
+  }
+  if (pickedElements.length > 0) {
+    const pickedBlock = formatSelectedElementsContextPrompt(pickedElements);
+    if (pickedBlock) sections.push(pickedBlock);
   }
   return sections.join('\n\n');
 }
@@ -1954,6 +2152,14 @@ els.clearChatBtn.addEventListener('click', async () => {
   if (isGeneratingText && textAbortController) {
     textAbortController.abort();
   }
+  if (isPickingElement) {
+    isPickingElement = false;
+    renderPickerButton();
+    sendBgAction('stopElementPicker').catch(() => {});
+  }
+  pickedElements = [];
+  previewPickedElementId = null;
+  renderPickedElements();
   await store.clear();
 });
 
@@ -2092,6 +2298,15 @@ function connectBackgroundPort() {
       } else if (msg?.type === 'activeTab') {
         activeTabMeta = msg.tab || null;
         renderActiveTabChip();
+      } else if (msg?.type === 'pickerState') {
+        isPickingElement = Boolean(msg.active);
+        renderPickerButton();
+      } else if (msg?.type === 'elementPicked' && msg.element) {
+        attachPickedElement(msg.element, { multi: Boolean(msg.multi) });
+      } else if (msg?.type === 'pickerError' && msg.error) {
+        isPickingElement = false;
+        renderPickerButton();
+        showBanner(msg.error, { level: 'warn' });
       } else if (msg?.type === 'micPermissionGranted' && pendingVoiceAfterMicGrant) {
         pendingVoiceAfterMicGrant = false;
         startVoiceSession();
@@ -2112,6 +2327,9 @@ window.addEventListener('beforeunload', () => {
   if (bgPortReconnectTimer !== null) {
     clearTimeout(bgPortReconnectTimer);
     bgPortReconnectTimer = null;
+  }
+  if (isPickingElement) {
+    sendBgAction('stopElementPicker').catch(() => {});
   }
   micCapture.stop();
   playbackQueue.close();

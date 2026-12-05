@@ -42,6 +42,12 @@
         "default": "Alt+P"
       },
       "description": "Toggle the Pax Side Panel"
+    },
+    "pick-element": {
+      "suggested_key": {
+        "default": "Alt+Shift+P"
+      },
+      "description": "Pick a page component into Pax context"
     }
   },
   "icons": {

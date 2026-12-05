@@ -5,6 +5,7 @@ import {
   fetchAvailableTextModels,
   filterAndSortGeminiTextModels,
   formatActiveTabContextPrompt,
+  formatSelectedElementsContextPrompt,
   runTurnBasedChat,
 } from '../extension/sidepanel/lib/gemini-text-client.js';
 
@@ -193,6 +194,45 @@ test('formatActiveTabContextPrompt formats tab metadata, text excerpt, and compa
   assert.match(prompt, /URL: https:\/\/example\.org\/docs/);
   assert.match(prompt, /Welcome to the documentation\./);
   assert.match(prompt, /#search \| input \| Search docs/);
+});
+
+test('formatSelectedElementsContextPrompt formats read-only component clues, content, and dispatch guidance', () => {
+  assert.equal(formatSelectedElementsContextPrompt([]), '');
+
+  const prompt = formatSelectedElementsContextPrompt([
+    {
+      label: '<PricingCard>',
+      title: 'Pricing — Example',
+      url: 'https://example.com/pricing',
+      selector: '#pricing-pro',
+      breadcrumb: 'main > section#pricing > div#pricing-pro',
+      rect: { x: 0, y: 0, width: 320, height: 440 },
+      attributes: { 'data-testid': 'pro-plan', role: 'region' },
+      framework: {
+        framework: 'react',
+        componentName: 'PricingCard',
+        componentStack: ['PricingCard', 'PricingSection', 'App'],
+        source: { fileName: 'src/components/PricingCard.tsx', lineNumber: 42, columnNumber: 5 },
+      },
+      text: 'Pro Plan\n$29/mo',
+      links: [{ text: 'Get Started', href: 'https://example.com/signup' }],
+      images: [{ alt: 'Badge', src: 'https://example.com/badge.png' }],
+      fields: [{ tag: 'input', type: 'password', name: 'pw', value: '[REDACTED]', redacted: true }],
+      html: '<div id="pricing-pro"><p>Pro Plan</p></div>',
+    },
+  ]);
+
+  assert.match(prompt, /## Selected Page Components \(user picked, read-only reference\)/);
+  assert.match(prompt, /Do NOT mutate the live webpage DOM/);
+  assert.match(prompt, /dispatch_task\(agent, prompt\)/);
+  assert.match(prompt, /### Component 1: <PricingCard>/);
+  assert.match(prompt, /Component: \[react\] PricingCard \(stack: PricingCard > PricingSection > App\)/);
+  assert.match(prompt, /Source hint: src\/components\/PricingCard\.tsx:42:5/);
+  assert.match(prompt, /Selector: #pricing-pro/);
+  assert.match(prompt, /Pro Plan\n\$29\/mo/);
+  assert.match(prompt, /Get Started -> https:\/\/example\.com\/signup/);
+  assert.match(prompt, /value="\[REDACTED\]"/);
+  assert.match(prompt, /```html\n<div id="pricing-pro"><p>Pro Plan<\/p><\/div>\n```/);
 });
 
 test('globalThis.fetch receiver guard: McpSseClient and runTurnBasedChat bind fetch to globalThis', async () => {

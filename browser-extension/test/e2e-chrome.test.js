@@ -636,3 +636,386 @@ test('E2E: Side Panel connects MCP SSE without Illegal invocation, defaults to g
     await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('E2E: Element Picker highlights DOM, steps parent with ArrowUp, swallows link clicks, extracts React clues + redacts passwords, and feeds Side Panel prompt', async (t) => {
+  const chromeBin = await findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary found on system');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pax-picker-e2e-'));
+  const extDir = path.join(tmpDir, 'extension');
+  const profileDir = path.join(tmpDir, 'profile');
+  await fs.cp(EXTENSION_SRC, extDir, { recursive: true });
+  await fs.mkdir(profileDir, { recursive: true });
+
+  await fs.writeFile(
+    path.join(extDir, 'config.json'),
+    JSON.stringify({ bridgeUrl: '', token: '', autoConnect: false, streamEvents: false }, null, 2)
+  );
+
+  const fixtureHtml = `<!doctype html>
+<html>
+  <head><meta charset="utf-8"><title>Pricing Fixture</title></head>
+  <body style="margin:0; padding:32px; font-family:sans-serif;">
+    <main>
+      <section id="pricing-card" data-testid="pro-card" style="padding:20px; border:1px solid #ccc; width:300px;">
+        <h2>Pro Plan</h2>
+        <p>Fast local agents for $29/mo.</p>
+        <svg viewBox="0 0 24 24" width="24" height="24"><path d="M0 0 L24 24"></path></svg>
+        <input id="pw-field" type="password" name="secret_pass" value="super-secret-123" />
+        <a id="signup-link" href="#navigated" style="display:inline-block; padding:8px 14px;">Start Trial</a>
+      </section>
+      <footer id="site-footer" style="margin-top:40px; padding:12px;">Footer content here</footer>
+    </main>
+    <script>
+      function PricingCard() {}
+      function App() {}
+      const fiber = {
+        type: 'section',
+        _debugSource: { fileName: 'src/components/PricingCard.tsx', lineNumber: 42, columnNumber: 5 },
+        return: { type: PricingCard, return: { type: App, return: null } },
+      };
+      document.getElementById('pricing-card').__reactFiber$e2e = fiber;
+      document.getElementById('signup-link').__reactFiber$e2e = { type: 'a', return: fiber };
+    </script>
+  </body>
+</html>`;
+
+  const fixtureServer = http.createServer((_req, res) => {
+    res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+    res.end(fixtureHtml);
+  });
+  await new Promise((resolve) => fixtureServer.listen(0, '127.0.0.1', resolve));
+  const fixtureUrl = `http://127.0.0.1:${fixtureServer.address().port}/pricing`;
+
+  const chromeProc = spawn(
+    chromeBin,
+    [
+      '--headless=new',
+      '--no-sandbox',
+      '--disable-gpu',
+      '--disable-dev-shm-usage',
+      '--no-first-run',
+      '--no-default-browser-check',
+      '--remote-debugging-port=0',
+      '--enable-unsafe-extension-debugging',
+      `--user-data-dir=${profileDir}`,
+      'about:blank',
+    ],
+    { stdio: ['ignore', 'pipe', 'pipe'] }
+  );
+
+  let chromeStderr = '';
+  let cdp = null;
+
+  try {
+    const devtoolsWsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Chrome timeout:\n${chromeStderr}`)), 10000);
+      chromeProc.stderr.on('data', (chunk) => {
+        chromeStderr += chunk.toString('utf8');
+        const m = chromeStderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+    });
+
+    cdp = new WebSocket(devtoolsWsUrl);
+    await new Promise((resolve, reject) => {
+      cdp.addEventListener('open', resolve, { once: true });
+      cdp.addEventListener('error', () => reject(new Error('CDP WS error')), { once: true });
+    });
+
+    let seq = 0;
+    const callCdp = (method, params = {}, sessionId = undefined) =>
+      new Promise((resolve, reject) => {
+        const id = ++seq;
+        const onMsg = (e) => {
+          const msg = JSON.parse(String(e.data));
+          if (msg.id === id) {
+            cdp.removeEventListener('message', onMsg);
+            if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+            else resolve(msg.result);
+          }
+        };
+        cdp.addEventListener('message', onMsg);
+        cdp.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      });
+
+    const loadResp = await callCdp('Extensions.loadUnpacked', { path: extDir });
+    assert.ok(loadResp.id);
+
+    const { targetId: pageTargetId } = await callCdp('Target.createTarget', { url: fixtureUrl });
+    const { sessionId: pageSessionId } = await callCdp('Target.attachToTarget', {
+      targetId: pageTargetId,
+      flatten: true,
+    });
+    await callCdp('Runtime.enable', {}, pageSessionId);
+
+    // Wait for fixture page DOM to finish loading
+    for (let i = 0; i < 30; i += 1) {
+      const check = await callCdp(
+        'Runtime.evaluate',
+        { expression: 'Boolean(document.getElementById("signup-link"))', returnByValue: true },
+        pageSessionId
+      );
+      if (check.result?.value) break;
+      await new Promise((r) => setTimeout(r, 100));
+    }
+
+    const { targetId: spTargetId } = await callCdp('Target.createTarget', {
+      url: `chrome-extension://${loadResp.id}/sidepanel/sidepanel.html`,
+    });
+    const { sessionId: spSessionId } = await callCdp('Target.attachToTarget', {
+      targetId: spTargetId,
+      flatten: true,
+    });
+    await callCdp('Runtime.enable', {}, spSessionId);
+
+    const geminiRequests = [];
+    const runtimeExceptions = [];
+    await callCdp(
+      'Fetch.enable',
+      { patterns: [{ urlPattern: 'https://generativelanguage.googleapis.com/*' }] },
+      spSessionId
+    );
+    cdp.addEventListener('message', (e) => {
+      const msg = JSON.parse(String(e.data));
+      if (msg.method === 'Runtime.exceptionThrown') {
+        runtimeExceptions.push(msg.params);
+      }
+      if (msg.method === 'Fetch.requestPaused' && msg.sessionId === spSessionId) {
+        const { requestId, request } = msg.params;
+        if (request.method === 'GET' && request.url.includes('/v1beta/models')) {
+          callCdp(
+            'Fetch.fulfillRequest',
+            {
+              requestId,
+              responseCode: 200,
+              responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+              body: Buffer.from(JSON.stringify({ models: [] })).toString('base64'),
+            },
+            spSessionId
+          ).catch(() => {});
+          return;
+        }
+        const reqBody = request.postData ? JSON.parse(request.postData) : null;
+        geminiRequests.push({ url: request.url, body: reqBody });
+        callCdp(
+          'Fetch.fulfillRequest',
+          {
+            requestId,
+            responseCode: 200,
+            responseHeaders: [{ name: 'Content-Type', value: 'application/json' }],
+            body: Buffer.from(
+              JSON.stringify({
+                candidates: [
+                  {
+                    content: {
+                      role: 'model',
+                      parts: [{ text: 'Ready to dispatch agent with PricingCard context.' }],
+                    },
+                    finishReason: 'STOP',
+                  },
+                ],
+              })
+            ).toString('base64'),
+          },
+          spSessionId
+        ).catch(() => {});
+      }
+    });
+
+    // Wait for sidepanel port bootstrap and start element picker on the fixture tab
+    const startRes = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          for (let i = 0; i < 30; i++) {
+            const tabTxt = document.getElementById('activeTabLabel')?.textContent || '';
+            if (tabTxt && tabTxt !== 'Detecting tab...') break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          const tabs = await chrome.tabs.query({});
+          const fixtureTab = tabs.find((t) => (t.url || '').includes('/pricing'));
+          const res = await chrome.runtime.sendMessage({ action: 'startElementPicker', tabId: fixtureTab.id });
+          let pickLabel = document.getElementById('pickElementLabel')?.textContent;
+          for (let i = 0; i < 20 && pickLabel !== 'Picking... (Esc)'; i++) {
+            await new Promise((r) => setTimeout(r, 50));
+            pickLabel = document.getElementById('pickElementLabel')?.textContent;
+          }
+          const state = await chrome.runtime.sendMessage({ action: 'getState' });
+          return {
+            res,
+            fixtureTabId: fixtureTab.id,
+            attachedCount: (state.attachedTabs || []).length,
+            pickLabel,
+          };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      spSessionId
+    );
+
+    assert.equal(startRes.result.value.res.ok, true);
+    assert.equal(startRes.result.value.res.active, true);
+    assert.equal(startRes.result.value.attachedCount, 0);
+    assert.equal(startRes.result.value.pickLabel, 'Picking... (Esc)');
+
+    // Hover #signup-link, step up to #pricing-card with ArrowUp, then click (must swallow link navigation!)
+    const pickInteraction = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          const hostExistsBefore = Boolean(document.getElementById('__pax-element-picker-host'));
+          const link = document.getElementById('signup-link');
+          const r = link.getBoundingClientRect();
+          const cx = Math.round(r.left + r.width / 2);
+          const cy = Math.round(r.top + r.height / 2);
+          window.dispatchEvent(new MouseEvent('mousemove', { clientX: cx, clientY: cy, bubbles: true }));
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true, cancelable: true }));
+          link.dispatchEvent(new MouseEvent('click', { clientX: cx, clientY: cy, bubbles: true, cancelable: true }));
+          return {
+            hostExistsBefore,
+            hostExistsAfter: Boolean(document.getElementById('__pax-element-picker-host')),
+            hashAfterClick: window.location.hash,
+          };
+        })()`,
+        returnByValue: true,
+      },
+      pageSessionId
+    );
+
+    assert.equal(pickInteraction.result.value.hostExistsBefore, true);
+    assert.equal(pickInteraction.result.value.hostExistsAfter, false);
+    assert.equal(pickInteraction.result.value.hashAfterClick, '');
+
+    // Wait for <PricingCard> chip in Side Panel, then test Shift+Click multi-pick + Esc cancel on #site-footer
+    const chipRes = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          for (let i = 0; i < 30; i++) {
+            const chips = Array.from(document.querySelectorAll('.picked-chip-btn')).map((b) => b.textContent);
+            if (chips.length > 0) {
+              return {
+                chips,
+                pickLabel: document.getElementById('pickElementLabel')?.textContent,
+              };
+            }
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          return { chips: [], pickLabel: document.getElementById('pickElementLabel')?.textContent };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      spSessionId
+    );
+
+    assert.deepEqual(chipRes.result.value.chips, ['<PricingCard>']);
+    assert.equal(chipRes.result.value.pickLabel, 'Pick element');
+
+    // Re-arm picker, Shift+Click footer (stays active), then press Escape to cancel cleanly
+    await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `chrome.runtime.sendMessage({ action: 'startElementPicker', tabId: ${startRes.result.value.fixtureTabId} })`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      spSessionId
+    );
+
+    const multiInteraction = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(() => {
+          const footer = document.getElementById('site-footer');
+          const r = footer.getBoundingClientRect();
+          const cx = Math.round(r.left + 10);
+          const cy = Math.round(r.top + 10);
+          window.dispatchEvent(new MouseEvent('mousemove', { clientX: cx, clientY: cy, bubbles: true }));
+          footer.dispatchEvent(new MouseEvent('click', { clientX: cx, clientY: cy, shiftKey: true, bubbles: true, cancelable: true }));
+          const stillActiveAfterShiftClick = Boolean(document.getElementById('__pax-element-picker-host'));
+          window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }));
+          const activeAfterEscape = Boolean(document.getElementById('__pax-element-picker-host'));
+          return { stillActiveAfterShiftClick, activeAfterEscape };
+        })()`,
+        returnByValue: true,
+      },
+      pageSessionId
+    );
+
+    assert.equal(multiInteraction.result.value.stillActiveAfterShiftClick, true);
+    assert.equal(multiInteraction.result.value.activeAfterEscape, false);
+
+    // Wait for 2nd chip, then send a message and inspect the real Gemini systemInstruction payload
+    const chatRes = await callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          for (let i = 0; i < 30; i++) {
+            const chips = Array.from(document.querySelectorAll('.picked-chip-btn')).map((b) => b.textContent);
+            if (chips.length === 2) break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          const chips = Array.from(document.querySelectorAll('.picked-chip-btn')).map((b) => b.textContent);
+          const keyEl = document.getElementById('geminiApiKey');
+          keyEl.value = 'e2e-picker-key';
+          keyEl.dispatchEvent(new Event('input', { bubbles: true }));
+
+          const chatEl = document.getElementById('chatInput');
+          chatEl.value = 'Dispatch an agent to update this pricing card';
+          chatEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+
+          for (let i = 0; i < 40; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const text = document.getElementById('timeline')?.textContent || '';
+            if (text.includes('Ready to dispatch agent with PricingCard context.')) {
+              return { chips, done: true };
+            }
+          }
+          return { chips, done: false };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      spSessionId
+    );
+
+    assert.deepEqual(chatRes.result.value.chips, ['<PricingCard>', 'footer#site-footer']);
+    assert.equal(chatRes.result.value.done, true);
+    assert.equal(runtimeExceptions.length, 0);
+    assert.equal(geminiRequests.length, 1);
+
+    const sysPrompt = geminiRequests[0].body?.systemInstruction?.parts?.[0]?.text || '';
+    assert.match(sysPrompt, /## Selected Page Components \(user picked, read-only reference\)/);
+    assert.match(sysPrompt, /\[react\] PricingCard \(stack: PricingCard > App\)/);
+    assert.match(sysPrompt, /src\/components\/PricingCard\.tsx:42:5/);
+    assert.match(sysPrompt, /Fast local agents for \$29\/mo\./);
+    assert.match(sysPrompt, /Footer content here/);
+    assert.match(sysPrompt, /\[REDACTED\]/);
+    assert.doesNotMatch(sysPrompt, /super-secret-123/);
+    assert.match(sysPrompt, /dispatch_task/);
+  } finally {
+    cdp?.close();
+    chromeProc.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        chromeProc.kill('SIGKILL');
+        resolve();
+      }, 3000);
+      chromeProc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    await new Promise((resolve) => fixtureServer.close(resolve));
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

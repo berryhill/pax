@@ -4,6 +4,12 @@ import {
   extractChatGptTurnsFromPage,
   isChatGptConversationUrl,
 } from './lib/chatgpt-extractor.js';
+import {
+  MAX_PICKED_ELEMENTS,
+  injectElementPickerController,
+  normalizePickedElement,
+  probeFrameworkMetadataInMainWorld,
+} from './lib/element-picker.js';
 import { EventForwarder } from './lib/event-forwarder.js';
 import { createCommandRouter } from './lib/command-router.js';
 
@@ -45,6 +51,11 @@ commandRouter = createCommandRouter({ cdpManager, eventForwarder });
 // Track live sidepanel and popup ports for real-time UI updates
 const uiPorts = new Set();
 const UI_PORT_NAMES = new Set(['pax-sidepanel', 'pax-popup']);
+
+// Element picker runtime state (in-memory; buffered if triggered while sidepanel is opening)
+let activePickerTabId = null;
+let pendingPickedElements = [];
+let pendingPickerError = null;
 
 function configureSidePanelBehavior() {
   if (chrome.sidePanel?.setPanelBehavior) {
@@ -126,6 +137,140 @@ async function broadcastActiveTab() {
   broadcastToUiPorts({ type: 'activeTab', tab });
 }
 
+function broadcastPickerState() {
+  broadcastToUiPorts({
+    type: 'pickerState',
+    active: activePickerTabId !== null,
+    tabId: activePickerTabId,
+  });
+}
+
+async function stopPickerOnTab(tabId) {
+  if (tabId == null) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'ISOLATED',
+      func: injectElementPickerController,
+      args: ['stop'],
+    });
+  } catch {
+    // Tab may have navigated, closed, or been restricted
+  }
+}
+
+async function resolvePickerTargetTab(explicitTabId = null) {
+  if (explicitTabId != null && chrome.tabs?.get) {
+    try {
+      return await chrome.tabs.get(Number(explicitTabId));
+    } catch {
+      return null;
+    }
+  }
+  return await getActiveTabMetadata();
+}
+
+async function controlElementPicker(mode = 'toggle', { tabId = null } = {}) {
+  if (mode === 'stop') {
+    const prevTabId = activePickerTabId;
+    activePickerTabId = null;
+    if (prevTabId !== null) {
+      await stopPickerOnTab(prevTabId);
+    }
+    broadcastPickerState();
+    return { ok: true, active: false, tabId: null };
+  }
+
+  const tab = await resolvePickerTargetTab(tabId);
+  if (!tab || tab.id == null) {
+    return { ok: false, active: false, error: 'No active browser tab found.' };
+  }
+
+  if (mode === 'toggle' && activePickerTabId === tab.id) {
+    activePickerTabId = null;
+    await stopPickerOnTab(tab.id);
+    broadcastPickerState();
+    return { ok: true, active: false, tabId: null };
+  }
+
+  if (!isInspectableTabUrl(tab.url)) {
+    if (activePickerTabId !== null) {
+      const prev = activePickerTabId;
+      activePickerTabId = null;
+      await stopPickerOnTab(prev);
+      broadcastPickerState();
+    }
+    return {
+      ok: false,
+      active: false,
+      error: 'Element picker works on http(s) pages only (Chrome restricts chrome:// and extension pages).',
+    };
+  }
+
+  if (activePickerTabId !== null && activePickerTabId !== tab.id) {
+    await stopPickerOnTab(activePickerTabId);
+    activePickerTabId = null;
+  }
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: 'ISOLATED',
+      func: injectElementPickerController,
+      args: [mode === 'toggle' ? 'toggle' : 'start'],
+    });
+    const active = Boolean(results?.[0]?.result?.active);
+    activePickerTabId = active ? tab.id : null;
+    broadcastPickerState();
+    return { ok: true, active, tabId: activePickerTabId };
+  } catch (err) {
+    activePickerTabId = null;
+    broadcastPickerState();
+    return {
+      ok: false,
+      active: false,
+      error: `Cannot activate element picker on this page (${err?.message || 'restricted page'}).`,
+    };
+  }
+}
+
+async function handleElementPickedFromPage(message, sender) {
+  const tab = sender?.tab || (await getActiveTabMetadata());
+  let framework = null;
+  if (tab?.id != null && isInspectableTabUrl(tab.url)) {
+    try {
+      const probeRes = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        world: 'MAIN',
+        func: probeFrameworkMetadataInMainWorld,
+        args: [message?.element?.selector || '', message?.element?.point || null],
+      });
+      framework = probeRes?.[0]?.result || null;
+    } catch {
+      // Non-fatal: page CSP or transient navigation
+    }
+  }
+
+  const normalized = normalizePickedElement(message.element, { tab, framework });
+  const multi = Boolean(message.multi);
+
+  if (!multi) {
+    activePickerTabId = null;
+    broadcastPickerState();
+  }
+
+  if (uiPorts.size > 0) {
+    broadcastToUiPorts({ type: 'elementPicked', element: normalized, multi });
+  } else {
+    pendingPickedElements.push(normalized);
+    if (pendingPickedElements.length > MAX_PICKED_ELEMENTS) {
+      pendingPickedElements = pendingPickedElements.slice(-MAX_PICKED_ELEMENTS);
+    }
+  }
+
+  return { ok: true, element: normalized, multi };
+}
+
 bridgeClient.onStateChange(broadcastUiState);
 cdpManager.onDetach(broadcastUiState);
 
@@ -144,14 +289,64 @@ chrome.runtime.onStartup.addListener(() => {
   bridgeClient.init();
 });
 
+if (chrome.commands?.onCommand) {
+  chrome.commands.onCommand.addListener((command, tab) => {
+    if (command !== 'pick-element') return;
+
+    // Preserve user gesture by opening the Side Panel synchronously when closed
+    if (uiPorts.size === 0 && chrome.sidePanel?.open) {
+      const openOpts =
+        tab?.windowId != null
+          ? { windowId: tab.windowId }
+          : tab?.id != null
+            ? { tabId: tab.id }
+            : null;
+      if (openOpts) {
+        chrome.sidePanel.open(openOpts).catch(() => {});
+      }
+    }
+
+    controlElementPicker('toggle', { tabId: tab?.id ?? null })
+      .then((res) => {
+        if (!res?.ok && res?.error) {
+          if (uiPorts.size > 0) {
+            broadcastToUiPorts({ type: 'pickerError', error: res.error });
+          } else {
+            pendingPickerError = res.error;
+          }
+        }
+      })
+      .catch(() => {});
+  });
+}
+
 if (chrome.tabs?.onActivated) {
-  chrome.tabs.onActivated.addListener(() => {
+  chrome.tabs.onActivated.addListener((activeInfo) => {
+    if (activePickerTabId !== null && activePickerTabId !== activeInfo?.tabId) {
+      const prevTabId = activePickerTabId;
+      activePickerTabId = null;
+      stopPickerOnTab(prevTabId);
+      broadcastPickerState();
+    }
     broadcastActiveTab();
   });
 }
 
+if (chrome.tabs?.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    if (tabId === activePickerTabId) {
+      activePickerTabId = null;
+      broadcastPickerState();
+    }
+  });
+}
+
 if (chrome.tabs?.onUpdated) {
-  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+  chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
+    if (tabId === activePickerTabId && changeInfo.status === 'loading') {
+      activePickerTabId = null;
+      broadcastPickerState();
+    }
     if (tab?.active && (changeInfo.title || changeInfo.url || changeInfo.status === 'complete')) {
       broadcastActiveTab();
     }
@@ -175,13 +370,29 @@ chrome.runtime.onConnect.addListener((port) => {
       port.postMessage({ type: 'state', state: getFullUiState() });
       const tab = await getActiveTabMetadata();
       port.postMessage({ type: 'activeTab', tab });
+      port.postMessage({
+        type: 'pickerState',
+        active: activePickerTabId !== null,
+        tabId: activePickerTabId,
+      });
+      if (pendingPickerError) {
+        const errText = pendingPickerError;
+        pendingPickerError = null;
+        port.postMessage({ type: 'pickerError', error: errText });
+      }
+      if (pendingPickedElements.length > 0) {
+        const queued = pendingPickedElements.splice(0, pendingPickedElements.length);
+        for (const el of queued) {
+          port.postMessage({ type: 'elementPicked', element: el, multi: false });
+        }
+      }
     } catch {
       uiPorts.delete(port);
     }
   });
 });
 
-chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
+chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   (async () => {
     await bridgeClient.init();
     switch (message?.action) {
@@ -239,6 +450,22 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
         const result = await commandRouter.dispatch(method, message.params || {});
         return { result };
       }
+      case 'startElementPicker':
+        return await controlElementPicker('start', { tabId: message.tabId ?? null });
+      case 'stopElementPicker':
+        return await controlElementPicker('stop');
+      case 'toggleElementPicker':
+        return await controlElementPicker('toggle', { tabId: message.tabId ?? null });
+      case 'getElementPickerState':
+        return { active: activePickerTabId !== null, tabId: activePickerTabId };
+      case 'elementPicked':
+        return await handleElementPickedFromPage(message, sender);
+      case 'elementPickerCancelled':
+        if (activePickerTabId === sender?.tab?.id || sender?.tab == null) {
+          activePickerTabId = null;
+          broadcastPickerState();
+        }
+        return { ok: true, active: false };
       case 'micPermissionGranted':
         broadcastToUiPorts({ type: 'micPermissionGranted' });
         return { ok: true };
