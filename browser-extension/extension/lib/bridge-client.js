@@ -6,8 +6,14 @@ import {
   buildResponseError,
   buildEvent,
 } from './protocol.js';
+import {
+  BRIDGE_SETTINGS_STORAGE_KEY,
+  hasMeaningfulBridgeSettings,
+  readCredentialKey,
+  writeCredentialKey,
+} from './credential-storage.js';
 
-const STORAGE_KEY = 'paxBridgeSettings';
+const STORAGE_KEY = BRIDGE_SETTINGS_STORAGE_KEY;
 const WATCHDOG_ALARM = 'pax-bridge-watchdog';
 const HEARTBEAT_INTERVAL_MS = 20000;
 const MAX_BACKOFF_MS = 15000;
@@ -142,8 +148,8 @@ export class BridgeClient {
 
     this._initPromise = (async () => {
       const defaults = await loadBundledDefaults();
-      const stored = await chrome.storage.local.get(STORAGE_KEY);
-      const saved = stored?.[STORAGE_KEY] || {};
+      const { value: savedRaw, restored } = await readCredentialKey(STORAGE_KEY);
+      const saved = savedRaw && typeof savedRaw === 'object' ? savedRaw : {};
 
       this.settings = {
         bridgeUrl: saved.bridgeUrl || defaults.bridgeUrl || DEFAULT_BRIDGE_URL,
@@ -154,9 +160,13 @@ export class BridgeClient {
         clientId: saved.clientId || generateClientId(),
       };
 
-      // Persist clientId and initial defaults so clientId stays stable across worker restarts
+      // Persist clientId and initial defaults locally without clobbering synced credentials
       if (!saved.clientId) {
-        await chrome.storage.local.set({ [STORAGE_KEY]: this.settings });
+        await writeCredentialKey(STORAGE_KEY, this.settings, { forceSync: false });
+      }
+
+      if (restored) {
+        this._log('info', 'Restored bridge settings from Chrome Sync');
       }
 
       await this._ensureWatchdogAlarm();
@@ -216,7 +226,7 @@ export class BridgeClient {
       ...(patch.clientId ? { clientId: String(patch.clientId).trim() } : {}),
     };
 
-    await chrome.storage.local.set({ [STORAGE_KEY]: this.settings });
+    await writeCredentialKey(STORAGE_KEY, this.settings, { forceSync: true });
     this._emitState();
 
     const connectionChanged = prevUrl !== this.settings.bridgeUrl || prevToken !== this.settings.token;
@@ -227,6 +237,35 @@ export class BridgeClient {
       this.reconnect();
     }
     return this.getState();
+  }
+
+  /**
+   * Hydrate bridge settings if Chrome Sync finishes pulling saved credentials after startup
+   * while this instance only has unconfigured defaults.
+   */
+  async handleSyncStorageChange() {
+    await this.init();
+    if (hasMeaningfulBridgeSettings(this.settings)) return false;
+
+    const { value: synced, source } = await readCredentialKey(STORAGE_KEY);
+    if (source !== 'sync' || !hasMeaningfulBridgeSettings(synced)) return false;
+
+    this.settings = {
+      ...this.settings,
+      bridgeUrl: synced.bridgeUrl || this.settings.bridgeUrl,
+      httpUrl: synced.httpUrl !== undefined ? String(synced.httpUrl) : this.settings.httpUrl,
+      token: synced.token !== undefined ? String(synced.token) : this.settings.token,
+      autoConnect: synced.autoConnect !== undefined ? Boolean(synced.autoConnect) : this.settings.autoConnect,
+      streamEvents: synced.streamEvents !== undefined ? Boolean(synced.streamEvents) : this.settings.streamEvents,
+      clientId: synced.clientId || this.settings.clientId,
+    };
+
+    this._authRejected = false;
+    this._log('info', 'Hydrated bridge settings from Chrome Sync');
+    if (this.settings.autoConnect && !this._manualDisconnect) {
+      this.reconnect();
+    }
+    return true;
   }
 
   connect() {

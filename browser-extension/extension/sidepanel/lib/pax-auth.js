@@ -17,8 +17,14 @@ export const DOMAIN_PAIR_REQUEST = 'pax-pair-request-v1';
 export const DOMAIN_PAIR_RESPONSE = 'pax-pair-response-v1';
 export const DOMAIN_HTTP_REQUEST = 'pax-http-v1';
 
+import {
+  DEVICE_IDENTITY_STORAGE_KEY as SHARED_DEVICE_IDENTITY_KEY,
+  readCredentialKey,
+  writeCredentialKey,
+} from '../../lib/credential-storage.js';
+
 export const DEFAULT_CLIENT_TYPE = 'chrome-extension';
-export const DEVICE_IDENTITY_STORAGE_KEY = 'paxDeviceIdentity';
+export const DEVICE_IDENTITY_STORAGE_KEY = SHARED_DEVICE_IDENTITY_KEY;
 
 const DEVICE_ID_RE = /^[A-Za-z0-9._-]{4,64}$/;
 const NONCE_RE = /^[A-Za-z0-9._-]{16,64}$/;
@@ -241,15 +247,27 @@ export async function importPublicKeyRaw(pubkeyBytes) {
 }
 
 /**
- * Load or create the extension's persistent Ed25519 device identity in storage.
+ * Load or create the extension's persistent Ed25519 device identity in storage
+ * (with automatic Chrome Sync fallback & mirroring).
  */
 export async function getOrCreateDeviceIdentity(
-  storage = globalThis.chrome?.storage?.local,
-  { deviceName = 'Chrome Side Panel' } = {}
+  storage = undefined,
+  { syncStorage = undefined, deviceName = 'Chrome Side Panel' } = {}
 ) {
-  if (storage && typeof storage.get === 'function') {
-    const stored = await storage.get(DEVICE_IDENTITY_STORAGE_KEY);
-    const saved = stored?.[DEVICE_IDENTITY_STORAGE_KEY];
+  const customLocalProvided = storage !== undefined;
+  const local = customLocalProvided ? storage : globalThis.chrome?.storage?.local || null;
+  const sync =
+    syncStorage !== undefined
+      ? syncStorage
+      : customLocalProvided
+        ? null
+        : globalThis.chrome?.storage?.sync || null;
+
+  if (local && typeof local.get === 'function') {
+    const { value: saved } = await readCredentialKey(DEVICE_IDENTITY_STORAGE_KEY, {
+      local,
+      sync,
+    });
     if (
       saved &&
       typeof saved.deviceId === 'string' &&
@@ -268,8 +286,10 @@ export async function getOrCreateDeviceIdentity(
   }
 
   const created = await generateDeviceIdentity({ deviceName });
-  if (storage && typeof storage.set === 'function') {
-    await storage.set({
+  if (local && typeof local.set === 'function') {
+    // Store newly generated identity locally first; mirror to Chrome Sync once paired
+    // so an async post-install sync pull never gets overwritten by an unused keypair.
+    await local.set({
       [DEVICE_IDENTITY_STORAGE_KEY]: {
         deviceId: created.deviceId,
         deviceName: created.deviceName,
@@ -279,6 +299,34 @@ export async function getOrCreateDeviceIdentity(
     });
   }
   return created;
+}
+
+/**
+ * Persist an active Ed25519 device identity to both `storage.local` and `storage.sync`
+ * (called after successful pairing so the trusted identity survives extension updates).
+ */
+export async function syncDeviceIdentity(
+  identity,
+  { local = globalThis.chrome?.storage?.local || null, sync = globalThis.chrome?.storage?.sync || null } = {}
+) {
+  if (
+    !identity ||
+    typeof identity.deviceId !== 'string' ||
+    typeof identity.publicKeyB64Url !== 'string' ||
+    typeof identity.privateKeyPkcs8B64Url !== 'string'
+  ) {
+    return { ok: false, synced: false };
+  }
+  return writeCredentialKey(
+    DEVICE_IDENTITY_STORAGE_KEY,
+    {
+      deviceId: identity.deviceId,
+      deviceName: identity.deviceName || 'Chrome Side Panel',
+      publicKeyB64Url: identity.publicKeyB64Url,
+      privateKeyPkcs8B64Url: identity.privateKeyPkcs8B64Url,
+    },
+    { local, sync, forceSync: true }
+  );
 }
 
 export async function ed25519Sign(privateKey, message) {

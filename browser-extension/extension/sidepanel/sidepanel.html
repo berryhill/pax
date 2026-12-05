@@ -308,7 +308,10 @@
               <h2>Local Browser Automation</h2>
               <span id="clientId" class="sub">pax-ext-...</span>
             </div>
-            <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
+            <div class="card-header-actions">
+              <span id="bridgeSettingsSaved" class="saved-hint hidden">Saved</span>
+              <span id="bridgeStatusBadge" class="badge badge-disconnected">Disconnected</span>
+            </div>
           </div>
 
           <div id="bridgeErrorBanner" class="error-banner hidden"></div>
@@ -347,6 +350,30 @@
             <button id="toggleBridgeBtn" class="btn btn-primary" type="button">Connect</button>
             <button id="reconnectBridgeBtn" class="btn btn-secondary" type="button">Reconnect</button>
           </div>
+        </section>
+
+        <section class="card">
+          <div class="card-header">
+            <h2>Credential Sync &amp; Backup</h2>
+            <span id="credentialSyncBadge" class="sub">Chrome Sync</span>
+          </div>
+
+          <div class="toggles">
+            <label class="checkbox">
+              <input id="credentialSyncEnabled" type="checkbox" checked />
+              <span>Sync credentials across extension updates (Chrome profile sync)</span>
+            </label>
+          </div>
+          <div id="credentialSyncStatus" class="field-hint">
+            Mirrors bridge tokens, paired bridges, Gemini API key, and Ed25519 device identity.
+          </div>
+
+          <div class="actions">
+            <button id="exportBackupBtn" class="btn btn-secondary" type="button">Export Backup</button>
+            <button id="restoreBackupBtn" class="btn btn-secondary" type="button">Restore Backup</button>
+            <input id="restoreBackupInput" class="hidden" type="file" accept=".json,application/json" />
+          </div>
+          <div id="backupStatusText" class="field-hint hidden"></div>
         </section>
 
         <section class="card">

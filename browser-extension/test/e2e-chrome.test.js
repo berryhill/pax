@@ -1019,3 +1019,217 @@ test('E2E: Element Picker highlights DOM, steps parent with ArrowUp, swallows li
     await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 });
+
+test('E2E: Pinned manifest key keeps stable Extension ID across distinct unpacked folders, auto-saves token on blur, and recovers credentials from Chrome Sync after local wipe', async (t) => {
+  const chromeBin = await findChromeBinary();
+  if (!chromeBin) {
+    t.skip('No Chrome/Chromium binary found on system');
+    return;
+  }
+
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'pax-persist-e2e-'));
+  const extDirV1 = path.join(tmpDir, 'pax-browser-extension-v0.5.3');
+  const extDirV2 = path.join(tmpDir, 'pax-browser-extension-v0.5.4');
+  const profileDir = path.join(tmpDir, 'profile');
+  await fs.cp(EXTENSION_SRC, extDirV1, { recursive: true });
+  await fs.cp(EXTENSION_SRC, extDirV2, { recursive: true });
+  await fs.mkdir(profileDir, { recursive: true });
+
+  for (const dir of [extDirV1, extDirV2]) {
+    await fs.writeFile(
+      path.join(dir, 'config.json'),
+      JSON.stringify({ bridgeUrl: 'ws://127.0.0.1:8765/ws/extension', token: '', autoConnect: false, streamEvents: false }, null, 2)
+    );
+  }
+
+  const launchAndAttach = async (extPath) => {
+    const proc = spawn(
+      chromeBin,
+      [
+        '--headless=new',
+        '--no-sandbox',
+        '--disable-gpu',
+        '--disable-dev-shm-usage',
+        '--no-first-run',
+        '--no-default-browser-check',
+        '--remote-debugging-port=0',
+        '--enable-unsafe-extension-debugging',
+        `--user-data-dir=${profileDir}`,
+        'about:blank',
+      ],
+      { stdio: ['ignore', 'pipe', 'pipe'] }
+    );
+    let stderr = '';
+    const devtoolsWsUrl = await new Promise((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error(`Chrome timeout:\n${stderr}`)), 10000);
+      proc.stderr.on('data', (chunk) => {
+        stderr += chunk.toString('utf8');
+        const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+        if (m) {
+          clearTimeout(timer);
+          resolve(m[1]);
+        }
+      });
+    });
+    const cdp = new WebSocket(devtoolsWsUrl);
+    await new Promise((resolve, reject) => {
+      cdp.addEventListener('open', resolve, { once: true });
+      cdp.addEventListener('error', () => reject(new Error('CDP WS error')), { once: true });
+    });
+    let seq = 0;
+    const callCdp = (method, params = {}, sessionId = undefined) =>
+      new Promise((resolve, reject) => {
+        const id = ++seq;
+        const onMsg = (e) => {
+          const msg = JSON.parse(String(e.data));
+          if (msg.id === id) {
+            cdp.removeEventListener('message', onMsg);
+            if (msg.error) reject(new Error(JSON.stringify(msg.error)));
+            else resolve(msg.result);
+          }
+        };
+        cdp.addEventListener('message', onMsg);
+        cdp.send(JSON.stringify({ id, method, params, ...(sessionId ? { sessionId } : {}) }));
+      });
+    const loadResp = await callCdp('Extensions.loadUnpacked', { path: extPath });
+    return { proc, cdp, callCdp, extensionId: loadResp.id };
+  };
+
+  const stopChrome = async (handle) => {
+    if (!handle) return;
+    handle.cdp?.close();
+    handle.proc.kill('SIGTERM');
+    await new Promise((resolve) => {
+      const timer = setTimeout(() => {
+        handle.proc.kill('SIGKILL');
+        resolve();
+      }, 3000);
+      handle.proc.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+  };
+
+  let run1 = null;
+  let run2 = null;
+  try {
+    // 1. Load v0.5.3 from first directory, save Gemini key + blur-save bridge token
+    run1 = await launchAndAttach(extDirV1);
+    assert.equal(run1.extensionId, 'npahpkpmnkdcgakjgolnncgboflmemgh');
+
+    const { targetId: sp1 } = await run1.callCdp('Target.createTarget', {
+      url: `chrome-extension://${run1.extensionId}/sidepanel/sidepanel.html`,
+    });
+    const { sessionId: sp1Session } = await run1.callCdp('Target.attachToTarget', {
+      targetId: sp1,
+      flatten: true,
+    });
+    await run1.callCdp('Runtime.enable', {}, sp1Session);
+
+    const savedInRun1 = await run1.callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          for (let i = 0; i < 40; i++) {
+            const badge = document.getElementById('credentialSyncBadge')?.textContent || '';
+            const tabTxt = document.getElementById('activeTabLabel')?.textContent || '';
+            if (badge && badge !== 'Chrome Sync' && tabTxt && tabTxt !== 'Detecting tab...') break;
+            await new Promise((r) => setTimeout(r, 100));
+          }
+          const geminiEl = document.getElementById('geminiApiKey');
+          geminiEl.value = 'e2e-persisted-gemini-key';
+          geminiEl.dispatchEvent(new Event('input', { bubbles: true }));
+
+          // Paste bridge token and blur WITHOUT clicking Save (verifies blur auto-save)
+          const tokenEl = document.getElementById('token');
+          tokenEl.value = 'e2e-persisted-bridge-token';
+          tokenEl.dispatchEvent(new Event('input', { bubbles: true }));
+          tokenEl.dispatchEvent(new Event('blur', { bubbles: false }));
+
+          let lastSync = null;
+          for (let i = 0; i < 30; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const syncStore = await chrome.storage.sync.get(['paxBridgeSettings', 'paxSidePanelSettings']);
+            lastSync = syncStore;
+            if (
+              syncStore?.paxBridgeSettings?.token === 'e2e-persisted-bridge-token' &&
+              syncStore?.paxSidePanelSettings?.geminiApiKey === 'e2e-persisted-gemini-key'
+            ) {
+              // Simulate chrome.storage.local wipe (e.g. reinstall) while storage.sync remains intact
+              await chrome.storage.local.clear();
+              const localAfterClear = await chrome.storage.local.get(['paxBridgeSettings', 'paxSidePanelSettings']);
+              return {
+                syncedToken: syncStore.paxBridgeSettings.token,
+                syncedGeminiKey: syncStore.paxSidePanelSettings.geminiApiKey,
+                localCleared: !localAfterClear.paxBridgeSettings && !localAfterClear.paxSidePanelSettings,
+              };
+            }
+          }
+          return { syncedToken: null, syncedGeminiKey: null, localCleared: false, lastSync };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      sp1Session
+    );
+
+    assert.equal(savedInRun1.result.value.syncedToken, 'e2e-persisted-bridge-token');
+    assert.equal(savedInRun1.result.value.syncedGeminiKey, 'e2e-persisted-gemini-key');
+    assert.equal(savedInRun1.result.value.localCleared, true);
+
+    await stopChrome(run1);
+    run1 = null;
+
+    // 2. Load v0.5.4 from a DIFFERENT directory path into the same profile — must get SAME Extension ID and auto-recover credentials from storage.sync!
+    run2 = await launchAndAttach(extDirV2);
+    assert.equal(run2.extensionId, 'npahpkpmnkdcgakjgolnncgboflmemgh');
+
+    const { targetId: sp2 } = await run2.callCdp('Target.createTarget', {
+      url: `chrome-extension://${run2.extensionId}/sidepanel/sidepanel.html`,
+    });
+    const { sessionId: sp2Session } = await run2.callCdp('Target.attachToTarget', {
+      targetId: sp2,
+      flatten: true,
+    });
+    await run2.callCdp('Runtime.enable', {}, sp2Session);
+
+    const recoveredInRun2 = await run2.callCdp(
+      'Runtime.evaluate',
+      {
+        expression: `(async () => {
+          for (let i = 0; i < 30; i++) {
+            await new Promise((r) => setTimeout(r, 100));
+            const tok = document.getElementById('token')?.value || '';
+            const key = document.getElementById('geminiApiKey')?.value || '';
+            if (tok === 'e2e-persisted-bridge-token' && key === 'e2e-persisted-gemini-key') {
+              const localHydrated = await chrome.storage.local.get(['paxBridgeSettings', 'paxSidePanelSettings']);
+              return {
+                uiToken: tok,
+                uiGeminiKey: key,
+                localHydratedToken: localHydrated?.paxBridgeSettings?.token || '',
+                localHydratedGeminiKey: localHydrated?.paxSidePanelSettings?.geminiApiKey || '',
+              };
+            }
+          }
+          return {
+            uiToken: document.getElementById('token')?.value || '',
+            uiGeminiKey: document.getElementById('geminiApiKey')?.value || '',
+          };
+        })()`,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      sp2Session
+    );
+
+    assert.equal(recoveredInRun2.result.value.uiToken, 'e2e-persisted-bridge-token');
+    assert.equal(recoveredInRun2.result.value.uiGeminiKey, 'e2e-persisted-gemini-key');
+    assert.equal(recoveredInRun2.result.value.localHydratedToken, 'e2e-persisted-bridge-token');
+    assert.equal(recoveredInRun2.result.value.localHydratedGeminiKey, 'e2e-persisted-gemini-key');
+  } finally {
+    await stopChrome(run1);
+    await stopChrome(run2);
+    await fs.rm(tmpDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});

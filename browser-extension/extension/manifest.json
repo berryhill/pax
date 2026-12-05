@@ -2,6 +2,7 @@
   "manifest_version": 3,
   "name": "Pax Bridge Control",
   "version": "0.5.3",
+  "key": "MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEApx1uxEyMyJ5TPN569wpypatEcKnVF1DmkFJhkxoqj+DWfJB8JC403Zz1/Dw19CpeiQZG35vqGyBVsDgSFeIYOwhPOmUVn7jkbxkpwFMxnDxw3rDyVKZqmZ1x/hN8MsPZtNlnixclMdMdlfTnYNTr0bOaGOlFLivRQy4AggCFwBTvLMwSOaOb/mbqqoBzPDn9JLXol3thaUtlbA3zVsk8qdXomS/FduO+6mVH0s4D9XrOUVX8xxjdYP9IveaQCP91rezlz5lUfv3bxdErTpke6LYahY+F1aQnDjJ9uOHdVV/qrAVG/4rE3PfDVKN+klV9Z9Qvbs24bx6cMJVaq3M5AQIDAQAB",
   "description": "Persistent Pax Side Panel with turn-based text chat, pure Gemini Live voice, and full Pax Fleet Bridge browser automation.",
   "permissions": [
     "sidePanel",

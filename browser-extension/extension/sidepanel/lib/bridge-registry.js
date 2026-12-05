@@ -7,8 +7,13 @@
  */
 
 import { deriveBridgeHttpUrl } from './mcp-client.js';
+import {
+  PAIRED_BRIDGES_STORAGE_KEY as SHARED_PAIRED_BRIDGES_KEY,
+  readCredentialKey,
+  writeCredentialKey,
+} from '../../lib/credential-storage.js';
 
-export const PAIRED_BRIDGES_STORAGE_KEY = 'paxPairedBridges';
+export const PAIRED_BRIDGES_STORAGE_KEY = SHARED_PAIRED_BRIDGES_KEY;
 export const LOCAL_PRIMARY_ID = 'local-primary';
 
 function invokeFetch(fetchImpl, url, init) {
@@ -146,8 +151,15 @@ export async function probeBridgeHealth(
 }
 
 export class BridgeRegistry {
-  constructor({ storage = globalThis.chrome?.storage?.local, onChange = null } = {}) {
-    this.storage = storage;
+  constructor({ storage = undefined, syncStorage = undefined, onChange = null } = {}) {
+    const customLocalProvided = storage !== undefined;
+    this.storage = customLocalProvided ? storage : globalThis.chrome?.storage?.local || null;
+    this.syncStorage =
+      syncStorage !== undefined
+        ? syncStorage
+        : customLocalProvided
+          ? null
+          : globalThis.chrome?.storage?.sync || null;
     this.onChange = onChange;
     this.bridges = [];
     this.loaded = false;
@@ -181,24 +193,32 @@ export class BridgeRegistry {
     }
   }
 
-  async save() {
+  async save({ forceSync = true } = {}) {
     this._ensurePrimaryMemoryInvariant();
     if (this.storage && typeof this.storage.set === 'function') {
-      await this.storage.set({ [PAIRED_BRIDGES_STORAGE_KEY]: this.bridges });
+      await writeCredentialKey(PAIRED_BRIDGES_STORAGE_KEY, this.bridges, {
+        local: this.storage,
+        sync: this.syncStorage,
+        forceSync,
+      });
     }
     this._notify();
   }
 
   /**
-   * Load paired bridges from storage; performs automatic one-time migration
-   * from legacy single-bridge `paxBridgeSettings` if no registry exists yet.
+   * Load paired bridges from storage (with automatic Chrome Sync recovery);
+   * performs automatic one-time migration from legacy single-bridge `paxBridgeSettings`
+   * if no registry exists yet.
    */
   async load({ legacyBridgeSettings = null } = {}) {
     let rawList = null;
     if (this.storage && typeof this.storage.get === 'function') {
-      const stored = await this.storage.get(PAIRED_BRIDGES_STORAGE_KEY);
-      if (Array.isArray(stored?.[PAIRED_BRIDGES_STORAGE_KEY])) {
-        rawList = stored[PAIRED_BRIDGES_STORAGE_KEY];
+      const { value } = await readCredentialKey(PAIRED_BRIDGES_STORAGE_KEY, {
+        local: this.storage,
+        sync: this.syncStorage,
+      });
+      if (Array.isArray(value)) {
+        rawList = value;
       }
     }
 
@@ -236,7 +256,7 @@ export class BridgeRegistry {
 
     this._ensurePrimaryMemoryInvariant();
     this.loaded = true;
-    await this.save();
+    await this.save({ forceSync: false });
     return this.getBridges();
   }
 

@@ -12,6 +12,22 @@ import {
   formatPickedElementLiveNotice,
 } from '../lib/element-picker.js';
 import {
+  BRIDGE_SETTINGS_STORAGE_KEY,
+  CHAT_SETTINGS_STORAGE_KEY,
+  DEVICE_IDENTITY_STORAGE_KEY,
+  PAIRED_BRIDGES_STORAGE_KEY,
+  buildCredentialBackup,
+  detectChangedCredentialKeysFromSync,
+  getCredentialSyncSummary,
+  hasMeaningfulDeviceIdentity,
+  hasMeaningfulPairedBridges,
+  readCredentialKey,
+  readSyncValue,
+  restoreCredentialBackup,
+  setCredentialSyncEnabled,
+  writeCredentialKey,
+} from '../lib/credential-storage.js';
+import {
   BridgeRegistry,
   LOCAL_PRIMARY_ID,
   isInsecureRemoteUrl,
@@ -27,6 +43,7 @@ import {
   completeBridgePairing,
   createPaxRequestSigner,
   getOrCreateDeviceIdentity,
+  syncDeviceIdentity,
 } from './lib/pax-auth.js';
 import { ConversationStore } from './lib/conversation-store.js';
 import { renderMarkdownSafe } from './lib/markdown.js';
@@ -51,7 +68,6 @@ import {
 } from './lib/gemini-live-client.js';
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
-const CHAT_SETTINGS_STORAGE_KEY = 'paxSidePanelSettings';
 const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
 const CHAT_SETTINGS_VERSION = 3;
 const LEGACY_DEFAULT_TEXT_MODEL = 'gemini-2.5-flash';
@@ -165,6 +181,7 @@ const els = {
   // Local browser automation bridge settings (full popup parity)
   bridgeStatusDot: document.getElementById('bridgeStatusDot'),
   bridgeStatusBadge: document.getElementById('bridgeStatusBadge'),
+  bridgeSettingsSaved: document.getElementById('bridgeSettingsSaved'),
   clientId: document.getElementById('clientId'),
   bridgeErrorBanner: document.getElementById('bridgeErrorBanner'),
   bridgeUrl: document.getElementById('bridgeUrl'),
@@ -176,6 +193,13 @@ const els = {
   saveBridgeBtn: document.getElementById('saveBridgeBtn'),
   toggleBridgeBtn: document.getElementById('toggleBridgeBtn'),
   reconnectBridgeBtn: document.getElementById('reconnectBridgeBtn'),
+  credentialSyncEnabled: document.getElementById('credentialSyncEnabled'),
+  credentialSyncBadge: document.getElementById('credentialSyncBadge'),
+  credentialSyncStatus: document.getElementById('credentialSyncStatus'),
+  exportBackupBtn: document.getElementById('exportBackupBtn'),
+  restoreBackupBtn: document.getElementById('restoreBackupBtn'),
+  restoreBackupInput: document.getElementById('restoreBackupInput'),
+  backupStatusText: document.getElementById('backupStatusText'),
   mcpStatusText: document.getElementById('mcpStatusText'),
   reconnectMcpBtn: document.getElementById('reconnectMcpBtn'),
   detachAllBtn: document.getElementById('detachAllBtn'),
@@ -272,6 +296,9 @@ function switchTab(name) {
   const isChat = name === 'chat';
   if (isChat && chatSettingsDirty) {
     saveChatSettings({ showIndicator: false });
+  }
+  if (isChat && bridgeFormDirty) {
+    saveBridgeFormSettings({ showIndicator: false });
   }
   els.tabChatBtn.classList.toggle('active', isChat);
   els.tabSettingsBtn.classList.toggle('active', !isChat);
@@ -1619,16 +1646,17 @@ async function refreshAvailableTextModels({ force = false } = {}) {
 async function loadChatSettings() {
   let needsMigrationSave = false;
   try {
-    const stored = await chrome.storage.local.get([
-      CHAT_SETTINGS_STORAGE_KEY,
-      TEXT_MODELS_CACHE_KEY,
+    const [cachedModelsRes, chatStoredRes] = await Promise.all([
+      chrome.storage.local.get(TEXT_MODELS_CACHE_KEY),
+      readCredentialKey(CHAT_SETTINGS_STORAGE_KEY),
     ]);
-    const cachedModels = stored?.[TEXT_MODELS_CACHE_KEY];
+    const cachedModels = cachedModelsRes?.[TEXT_MODELS_CACHE_KEY];
     if (Array.isArray(cachedModels) && cachedModels.length > 0) {
       availableTextModels = cachedModels;
     }
 
-    const saved = stored?.[CHAT_SETTINGS_STORAGE_KEY] || {};
+    const saved =
+      chatStoredRes?.value && typeof chatStoredRes.value === 'object' ? chatStoredRes.value : {};
     const savedVersion = Number(saved.settingsVersion || 0);
     let textModel =
       typeof saved.textModel === 'string' && saved.textModel.trim()
@@ -1668,7 +1696,7 @@ async function loadChatSettings() {
     };
 
     if (needsMigrationSave) {
-      await chrome.storage.local.set({ [CHAT_SETTINGS_STORAGE_KEY]: chatSettings });
+      await writeCredentialKey(CHAT_SETTINGS_STORAGE_KEY, chatSettings, { forceSync: false });
     }
   } catch {
     // Use defaults
@@ -1724,7 +1752,7 @@ async function saveChatSettings({ showIndicator = true } = {}) {
     memorySync: Boolean(els.memorySync.checked),
   };
 
-  await chrome.storage.local.set({ [CHAT_SETTINGS_STORAGE_KEY]: chatSettings });
+  await writeCredentialKey(CHAT_SETTINGS_STORAGE_KEY, chatSettings, { forceSync: true });
   if (showIndicator) {
     els.chatSettingsSaved.classList.remove('hidden');
     setTimeout(() => els.chatSettingsSaved.classList.add('hidden'), 1800);
@@ -1735,6 +1763,7 @@ async function saveChatSettings({ showIndicator = true } = {}) {
   }
   syncChatStatusBanner();
   syncMcpConfigAndConnect();
+  renderCredentialSyncStatus().catch(() => {});
 }
 
 function scheduleChatSettingsAutoSave() {
@@ -1889,7 +1918,7 @@ function redirectPastedPairingUri(rawUri) {
   els.addBridgePanel.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
 }
 
-async function saveBridgeFormSettings() {
+async function saveBridgeFormSettings({ showIndicator = true } = {}) {
   if (looksLikePairingUri(els.token.value)) {
     const pastedUri = els.token.value;
     els.token.value = bridgeState?.settings?.token || '';
@@ -1918,7 +1947,132 @@ async function saveBridgeFormSettings() {
     });
   }
   renderBridgeState(next);
+  if (showIndicator && els.bridgeSettingsSaved) {
+    els.bridgeSettingsSaved.classList.remove('hidden');
+    setTimeout(() => els.bridgeSettingsSaved.classList.add('hidden'), 1800);
+  }
   await syncMcpConfigAndConnect({ forceReconnect: true });
+  renderCredentialSyncStatus().catch(() => {});
+}
+
+// ---------------------------------------------------------------------------
+// Credential Sync & Backup / Restore
+// ---------------------------------------------------------------------------
+async function renderCredentialSyncStatus() {
+  if (!els.credentialSyncEnabled || !els.credentialSyncStatus) return;
+  try {
+    const summary = await getCredentialSyncSummary();
+    els.credentialSyncEnabled.checked = summary.enabled;
+    if (!summary.syncAvailable) {
+      if (els.credentialSyncBadge) els.credentialSyncBadge.textContent = 'Local only';
+      els.credentialSyncStatus.textContent =
+        'Chrome Sync storage is unavailable in this browser; use Export/Restore Backup to keep credentials across reinstalls.';
+      return;
+    }
+    if (summary.enabled) {
+      const count = summary.syncedKeys.length;
+      if (els.credentialSyncBadge) {
+        els.credentialSyncBadge.textContent = count > 0 ? `Synced (${count}/4)` : 'Enabled';
+      }
+      els.credentialSyncStatus.textContent =
+        count > 0
+          ? `Synced ${count} credential store${count === 1 ? '' : 's'} to your Chrome profile (survives extension updates and reinstalls).`
+          : 'Enabled — bridge tokens, paired bridges, Gemini API key, and paired device identity will mirror automatically once saved.';
+    } else {
+      if (els.credentialSyncBadge) els.credentialSyncBadge.textContent = 'Off';
+      els.credentialSyncStatus.textContent =
+        'Chrome Sync mirroring is off. Credentials are stored locally only; export a backup before removing the extension.';
+    }
+  } catch {
+    // Non-fatal UI refresh failure
+  }
+}
+
+async function handleExportBackup() {
+  try {
+    const manifestVersion = chrome.runtime.getManifest?.()?.version || '';
+    const backup = await buildCredentialBackup({ extensionVersion: manifestVersion });
+    const count = Object.keys(backup.credentials).length;
+    if (count === 0) {
+      setFormStatus(els.backupStatusText, 'No saved credentials to export yet.', 'err');
+      return;
+    }
+    const json = JSON.stringify(backup, null, 2);
+    const blob = new Blob([json], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const dateStamp = new Date().toISOString().slice(0, 10);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `pax-extension-backup-${dateStamp}.json`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    setFormStatus(
+      els.backupStatusText,
+      `Exported ${count} credential store${count === 1 ? '' : 's'}. Keep this file private (contains tokens & keys).`,
+      'ok'
+    );
+  } catch (err) {
+    setFormStatus(els.backupStatusText, `Export failed: ${err?.message || String(err)}`, 'err');
+  }
+}
+
+async function handleRestoreBackupFile(file) {
+  if (!file) return;
+  try {
+    const rawText = await file.text();
+    const restored = await restoreCredentialBackup(rawText);
+
+    // Re-hydrate in-memory service worker + side panel state from restored stores
+    if (restored.credentials[BRIDGE_SETTINGS_STORAGE_KEY]) {
+      const bSettings = restored.credentials[BRIDGE_SETTINGS_STORAGE_KEY];
+      bridgeFormDirty = false;
+      const nextState = await sendBgAction('updateSettings', { settings: bSettings }).catch(
+        () => null
+      );
+      if (nextState) {
+        if (nextState.settings) {
+          lastSyncedBgBridgeSettings = JSON.stringify({
+            bridgeUrl: nextState.settings.bridgeUrl || '',
+            httpUrl: nextState.settings.httpUrl || '',
+            token: nextState.settings.token || '',
+          });
+        }
+        renderBridgeState(nextState);
+      }
+    }
+
+    if (restored.credentials[DEVICE_IDENTITY_STORAGE_KEY]) {
+      deviceIdentity = null;
+      await ensureDeviceIdentity().catch(() => null);
+    }
+
+    if (restored.credentials[CHAT_SETTINGS_STORAGE_KEY]) {
+      await loadChatSettings();
+    }
+
+    await bridgeRegistry.load({
+      legacyBridgeSettings: restored.credentials[BRIDGE_SETTINGS_STORAGE_KEY] || bridgeState?.settings || null,
+    });
+    renderPairedBridgesList();
+    await syncMcpConfigAndConnect({ forceReconnect: true });
+    await renderCredentialSyncStatus();
+
+    setFormStatus(
+      els.backupStatusText,
+      `Restored ${restored.restoredKeys.length} credential store${
+        restored.restoredKeys.length === 1 ? '' : 's'
+      } and reconnected.`,
+      'ok'
+    );
+  } catch (err) {
+    setFormStatus(els.backupStatusText, `Restore failed: ${err?.message || String(err)}`, 'err');
+  } finally {
+    if (els.restoreBackupInput) {
+      els.restoreBackupInput.value = '';
+    }
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -2026,6 +2180,7 @@ async function handleCompletePairing() {
     }
 
     await bridgeRegistry.upsertBridge(bridgeEntry);
+    await syncDeviceIdentity(identity).catch(() => {});
 
     if (bootstrapGeminiApiKey && !chatSettings.geminiApiKey) {
       els.geminiApiKey.value = bootstrapGeminiApiKey;
@@ -2038,6 +2193,7 @@ async function handleCompletePairing() {
       'ok'
     );
     await syncMcpConfigAndConnect({ forceReconnect: false });
+    renderCredentialSyncStatus().catch(() => {});
     setTimeout(() => closeAddBridgeForm(), 700);
   } catch (err) {
     setFormStatus(els.pairFormStatus, err?.message || String(err), 'err');
@@ -2132,6 +2288,7 @@ async function handleTestAndSaveManualBridge() {
     }
 
     await syncMcpConfigAndConnect();
+    renderCredentialSyncStatus().catch(() => {});
     setTimeout(() => closeAddBridgeForm(), probe.ok ? 600 : 1400);
   } catch (err) {
     setFormStatus(els.manualFormStatus, err?.message || String(err), 'err');
@@ -2231,9 +2388,77 @@ for (const input of [els.bridgeUrl, els.bridgeHttpUrl, els.token, els.autoConnec
   });
 }
 
+for (const input of [els.bridgeUrl, els.bridgeHttpUrl, els.token]) {
+  input.addEventListener('blur', () => {
+    if (bridgeFormDirty) {
+      saveBridgeFormSettings({ showIndicator: true });
+    }
+  });
+}
+
+for (const toggle of [els.autoConnect, els.streamEvents]) {
+  toggle.addEventListener('change', () => {
+    saveBridgeFormSettings({ showIndicator: true });
+  });
+}
+
 els.saveBridgeBtn.addEventListener('click', () => {
-  saveBridgeFormSettings();
+  saveBridgeFormSettings({ showIndicator: true });
 });
+
+if (els.credentialSyncEnabled) {
+  els.credentialSyncEnabled.addEventListener('change', async () => {
+    await setCredentialSyncEnabled(els.credentialSyncEnabled.checked).catch(() => {});
+    await renderCredentialSyncStatus();
+  });
+}
+
+if (els.exportBackupBtn) {
+  els.exportBackupBtn.addEventListener('click', () => handleExportBackup());
+}
+
+if (els.restoreBackupBtn && els.restoreBackupInput) {
+  els.restoreBackupBtn.addEventListener('click', () => els.restoreBackupInput.click());
+  els.restoreBackupInput.addEventListener('change', () => {
+    const file = els.restoreBackupInput.files?.[0];
+    if (file) handleRestoreBackupFile(file);
+  });
+}
+
+// Hydrate credentials automatically if Chrome Sync delivers saved keys after startup
+if (chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'sync') return;
+    const changedKeys = detectChangedCredentialKeysFromSync(changes);
+    if (changedKeys.length === 0) return;
+
+    (async () => {
+      if (changedKeys.includes(CHAT_SETTINGS_STORAGE_KEY) && !chatSettings.geminiApiKey) {
+        await loadChatSettings();
+      }
+      if (changedKeys.includes(DEVICE_IDENTITY_STORAGE_KEY)) {
+        const syncedId = await readSyncValue(chrome.storage.sync, DEVICE_IDENTITY_STORAGE_KEY);
+        if (hasMeaningfulDeviceIdentity(syncedId) && syncedId.deviceId !== deviceIdentity?.deviceId) {
+          await chrome.storage.local.set({ [DEVICE_IDENTITY_STORAGE_KEY]: syncedId }).catch(() => {});
+          deviceIdentity = null;
+          await ensureDeviceIdentity().catch(() => null);
+          if (bridgeRegistry.getBridges().some((b) => b.authMode === 'ed25519')) {
+            await syncMcpConfigAndConnect({ forceReconnect: true });
+          }
+        }
+      }
+      if (
+        changedKeys.includes(PAIRED_BRIDGES_STORAGE_KEY) &&
+        !hasMeaningfulPairedBridges(bridgeRegistry.getBridges())
+      ) {
+        await bridgeRegistry.load({ legacyBridgeSettings: bridgeState?.settings || null });
+        renderPairedBridgesList();
+        await syncMcpConfigAndConnect();
+      }
+      await renderCredentialSyncStatus();
+    })().catch(() => {});
+  });
+}
 
 els.toggleBridgeBtn.addEventListener('click', async () => {
   if (bridgeFormDirty) {
@@ -2357,6 +2582,7 @@ window.addEventListener('beforeunload', () => {
   renderPairedBridgesList();
   await syncMcpConfigAndConnect();
   syncChatStatusBanner();
+  renderCredentialSyncStatus().catch(() => {});
   const tabRes = await sendBgAction('getActiveTab').catch(() => null);
   if (tabRes?.tab) {
     activeTabMeta = tabRes.tab;
