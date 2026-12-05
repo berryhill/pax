@@ -178,3 +178,14 @@ skills:
     platforms:
       - linux
       - macos
+  - name: granola
+    version: "1.0.0"
+    path: granola/SKILL.md
+    locality: local-bridge
+    default_active: false
+    required_local_tools: []
+    required_mcp: []
+    prompt_budget_tier: on-demand
+    platforms:
+      - linux
+      - macos
