@@ -11,6 +11,7 @@ test('manifest.json configures MV3 sidePanel, toolbar action, and keyboard comma
   const manifest = JSON.parse(fs.readFileSync(path.join(EXT_DIR, 'manifest.json'), 'utf8'));
 
   assert.equal(manifest.manifest_version, 3);
+  assert.ok(typeof manifest.key === 'string' && manifest.key.length > 200, 'manifest must pin public key for stable extension ID');
   assert.ok(Array.isArray(manifest.permissions), 'permissions must be an array');
   assert.ok(manifest.permissions.includes('sidePanel'), 'manifest must declare sidePanel permission');
   assert.deepEqual(manifest.side_panel, { default_path: 'sidepanel/sidepanel.html' });
@@ -82,4 +83,5 @@ test('background.js enables openPanelOnActionClick and supports sidepanel + popu
   assert.match(bgSrc, /commands\.onCommand/);
   assert.match(bgSrc, /toggleElementPicker/);
   assert.match(bgSrc, /elementPicked/);
+  assert.match(bgSrc, /storage\.onChanged/);
 });

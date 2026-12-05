@@ -39,6 +39,11 @@ Start the Pax Fleet Bridge on port `8765` (`../bridge/start.sh`).
    - Paste your `FLEET_BEARER_TOKEN` from `../bridge/.env`
    - Click **Save** and **Connect** — the badge turns green (`ON`)
 
+### Updating Without Losing Credentials
+- `extension/manifest.json` pins a deterministic public `"key"` so Chrome assigns the **same Extension ID** across unpacked folder paths and release zip updates (preventing Chrome from creating a blank storage bucket on version/directory changes).
+- Bridge tokens, paired bridges, Gemini API key, and Ed25519 device identity automatically mirror to `chrome.storage.sync` (configurable in **Bridge → Credential Sync & Backup**) and auto-recover if `chrome.storage.local` is cleared on reinstall.
+- For Chrome profiles without Google Sync (or moving across browsers), use **Export Backup / Restore Backup** in **Bridge → Credential Sync & Backup**.
+
 ### 3. Control Your Browser
 
 **Via Pax Voice / MCP Tools** (`browser_status`, `browser_inspect`, `browser_command`, plus the bundled `browser-control` skill) automatically exposed on `/mcp_server/sse`.

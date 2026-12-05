@@ -10,6 +10,10 @@ import {
   normalizePickedElement,
   probeFrameworkMetadataInMainWorld,
 } from './lib/element-picker.js';
+import {
+  BRIDGE_SETTINGS_STORAGE_KEY,
+  detectChangedCredentialKeysFromSync,
+} from './lib/credential-storage.js';
 import { EventForwarder } from './lib/event-forwarder.js';
 import { createCommandRouter } from './lib/command-router.js';
 
@@ -278,6 +282,16 @@ cdpManager.onDetach(broadcastUiState);
 chrome.alarms.onAlarm.addListener((alarm) => {
   bridgeClient.handleAlarm(alarm);
 });
+
+if (chrome.storage?.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName !== 'sync') return;
+    const changedKeys = detectChangedCredentialKeysFromSync(changes);
+    if (changedKeys.includes(BRIDGE_SETTINGS_STORAGE_KEY)) {
+      bridgeClient.handleSyncStorageChange().catch(() => {});
+    }
+  });
+}
 
 chrome.runtime.onInstalled.addListener(() => {
   configureSidePanelBehavior();
