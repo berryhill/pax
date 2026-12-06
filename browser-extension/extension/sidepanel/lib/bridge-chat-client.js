@@ -280,7 +280,7 @@ export async function streamBridgeChat({
 // ---------------------------------------------------------------------------
 async function bridgeJsonRequest(
   bridge,
-  { method = 'GET', path, body = undefined, authSigner = null, fetchImpl = null }
+  { method = 'GET', path, body = undefined, incognito = false, authSigner = null, fetchImpl = null }
 ) {
   const base = String(bridge?.httpUrl || '').replace(/\/+$/, '');
   if (!base) throw new Error('Bridge URL not configured');
@@ -292,6 +292,7 @@ async function bridgeJsonRequest(
     body: serialized,
     token: bridge?.authMode === 'bearer' ? bridge.token || '' : '',
     authSigner: bridge?.authMode === 'ed25519' ? authSigner : null,
+    incognito: Boolean(incognito),
     extra: {
       Accept: 'application/json',
       ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
@@ -373,6 +374,193 @@ export function exportBridgeMemory(bridge, opts = {}) {
 
 export function clearBridgeMemory(bridge, opts = {}) {
   return bridgeJsonRequest(bridge, { method: 'DELETE', path: '/api/v1/memory', ...opts });
+}
+
+// ---------------------------------------------------------------------------
+// Fleet Sessions & Jobs REST helpers (/api/v1/sessions, /api/v1/jobs, /api/v1/agents)
+// ---------------------------------------------------------------------------
+
+export function normalizeBridgeSession(raw, bridge = null) {
+  if (!raw || typeof raw !== 'object') return null;
+  const jobId = String(raw.job_id || raw.jobId || raw.id || '').trim();
+  if (!jobId) return null;
+  const status = String(raw.status || 'unknown').trim().toLowerCase();
+  const title = String(raw.title || raw.task_preview || raw.prompt || '').trim();
+  return {
+    jobId,
+    handle: String(raw.handle || '').trim(),
+    agent: String(raw.agent || 'agent').trim(),
+    title: title || jobId,
+    status,
+    elapsedSeconds:
+      typeof raw.elapsed_seconds === 'number' && Number.isFinite(raw.elapsed_seconds)
+        ? raw.elapsed_seconds
+        : null,
+    currentStep: String(raw.current_step || '').trim(),
+    stepsCompleted:
+      typeof raw.steps_completed === 'number' && Number.isFinite(raw.steps_completed)
+        ? raw.steps_completed
+        : 0,
+    summary: String(raw.summary || '').trim(),
+    rawOutput: typeof raw.raw_output === 'string' ? raw.raw_output : '',
+    error: String(raw.error || '').trim(),
+    workdir: String(raw.workdir || '').trim(),
+    branch: String(raw.branch || '').trim(),
+    links: Array.isArray(raw.links) ? raw.links.filter((l) => typeof l === 'string' && l.trim()) : [],
+    bridgeId: bridge?.id || raw.bridgeId || raw.bridge_id || '',
+    bridgeName:
+      bridge?.name ||
+      bridge?.lastSeenBridgeName ||
+      raw.bridgeName ||
+      raw.bridge_name ||
+      'Bridge',
+    isSynthetic: Boolean(raw.isSynthetic),
+  };
+}
+
+export function mergeMultiBridgeSessions(perBridgeResults = []) {
+  const seen = new Set();
+  const merged = [];
+
+  for (const entry of Array.isArray(perBridgeResults) ? perBridgeResults : []) {
+    const bridge = entry?.bridge || null;
+    const rawList = Array.isArray(entry?.sessions)
+      ? entry.sessions
+      : Array.isArray(entry?.jobs)
+        ? entry.jobs
+        : [];
+    for (const raw of rawList) {
+      const normalized = normalizeBridgeSession(raw, bridge);
+      if (!normalized) continue;
+      const dedupeKey = `${normalized.bridgeId || 'default'}:${normalized.jobId}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      merged.push(normalized);
+    }
+  }
+
+  const statusRank = (status) => {
+    if (status === 'running') return 0;
+    if (status === 'queued' || status === 'pending') return 1;
+    if (status === 'failed' || status === 'error') return 2;
+    if (status === 'completed' || status === 'done') return 3;
+    return 4;
+  };
+
+  merged.sort((a, b) => {
+    const rankDiff = statusRank(a.status) - statusRank(b.status);
+    if (rankDiff !== 0) return rankDiff;
+    if (a.isSynthetic !== b.isSynthetic) return a.isSynthetic ? -1 : 1;
+    return 0;
+  });
+
+  const runningCount = merged.filter((s) => s.status === 'running' || s.status === 'queued').length;
+  return {
+    sessions: merged,
+    runningCount,
+    totalCount: merged.length,
+  };
+}
+
+export async function fetchBridgeSessions(
+  bridge,
+  { status = '', agent = '', limit = 20, incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const params = new URLSearchParams();
+  params.set('limit', String(Math.max(1, Math.min(50, Number(limit) || 20))));
+  if (status) params.set('status', String(status));
+  if (agent) params.set('agent', String(agent));
+  const data = await bridgeJsonRequest(bridge, {
+    method: 'GET',
+    path: `/api/v1/sessions?${params.toString()}`,
+    incognito,
+    authSigner,
+    fetchImpl,
+  });
+  const list = Array.isArray(data?.sessions)
+    ? data.sessions
+    : Array.isArray(data?.jobs)
+      ? data.jobs
+      : [];
+  return {
+    sessions: list.map((item) => normalizeBridgeSession(item, bridge)).filter(Boolean),
+    activeCount: Number(data?.active_count || 0),
+    undeliveredCount: Number(data?.undelivered_count || 0),
+  };
+}
+
+export async function fetchBridgeSessionDetail(
+  bridge,
+  ref,
+  { incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const cleanRef = String(ref || '').trim();
+  if (!cleanRef) throw new Error('Session reference is required');
+  const data = await bridgeJsonRequest(bridge, {
+    method: 'GET',
+    path: `/api/v1/sessions/${encodeURIComponent(cleanRef)}`,
+    incognito,
+    authSigner,
+    fetchImpl,
+  });
+  const raw = data?.session || data?.job || data;
+  return normalizeBridgeSession(raw, bridge);
+}
+
+export async function cancelBridgeSession(
+  bridge,
+  ref,
+  { incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const cleanRef = String(ref || '').trim();
+  if (!cleanRef) throw new Error('Session reference is required');
+  return bridgeJsonRequest(bridge, {
+    method: 'POST',
+    path: `/api/v1/sessions/${encodeURIComponent(cleanRef)}/cancel`,
+    body: {},
+    incognito,
+    authSigner,
+    fetchImpl,
+  });
+}
+
+export async function dispatchBridgeJob(
+  bridge,
+  { agent = 'hermes', prompt, workdir = '', skills = null },
+  { incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const cleanPrompt = String(prompt || '').trim();
+  if (!cleanPrompt) throw new Error('Prompt is required');
+  const payload = {
+    agent: String(agent || 'hermes').trim() || 'hermes',
+    prompt: cleanPrompt,
+    ...(workdir && String(workdir).trim() ? { workdir: String(workdir).trim() } : {}),
+    ...(Array.isArray(skills) && skills.length > 0 ? { skills } : {}),
+  };
+  const data = await bridgeJsonRequest(bridge, {
+    method: 'POST',
+    path: '/api/v1/jobs',
+    body: payload,
+    incognito,
+    authSigner,
+    fetchImpl,
+  });
+  const raw = data?.session || data?.job || data;
+  return normalizeBridgeSession(raw, bridge);
+}
+
+export async function fetchBridgeAgents(
+  bridge,
+  { incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const data = await bridgeJsonRequest(bridge, {
+    method: 'GET',
+    path: '/api/v1/agents',
+    incognito,
+    authSigner,
+    fetchImpl,
+  });
+  return Array.isArray(data?.agents) ? data.agents : [];
 }
 
 /**
