@@ -97,7 +97,19 @@ import {
   resetBridgeConfig,
   resolveTextChatRoute,
   streamBridgeChat,
+  uploadBridgeAttachment,
 } from './lib/bridge-chat-client.js';
+import {
+  MAX_STAGED_ATTACHMENTS,
+  buildCloudAttachmentParts,
+  buildStagedAttachment,
+  buildStagedAttachmentFromDataUrl,
+  extractFilesFromClipboard,
+  extractFilesFromDataTransfer,
+  formatBytes,
+  prepareLiveImageFrame,
+  toPersistedAttachmentSummary,
+} from './lib/attachment-utils.js';
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
@@ -163,6 +175,7 @@ const els = {
   tabSettingsBtn: document.getElementById('tabSettingsBtn'),
   clearChatBtn: document.getElementById('clearChatBtn'),
   chatTab: document.getElementById('chatTab'),
+  dropZoneOverlay: document.getElementById('dropZoneOverlay'),
   activityTab: document.getElementById('activityTab'),
   settingsTab: document.getElementById('settingsTab'),
 
@@ -185,6 +198,9 @@ const els = {
   dispatchAgentSelect: document.getElementById('dispatchAgentSelect'),
   dispatchWorkdirInput: document.getElementById('dispatchWorkdirInput'),
   dispatchPromptInput: document.getElementById('dispatchPromptInput'),
+  dispatchAttachBtn: document.getElementById('dispatchAttachBtn'),
+  dispatchFileInput: document.getElementById('dispatchFileInput'),
+  dispatchAttachmentsList: document.getElementById('dispatchAttachmentsList'),
   dispatchJobStatus: document.getElementById('dispatchJobStatus'),
   submitDispatchJobBtn: document.getElementById('submitDispatchJobBtn'),
   activityFilterAllBtn: document.getElementById('activityFilterAllBtn'),
@@ -223,6 +239,14 @@ const els = {
   pickedElementPreview: document.getElementById('pickedElementPreview'),
   syncChatGptBtn: document.getElementById('syncChatGptBtn'),
   syncChatGptLabel: document.getElementById('syncChatGptLabel'),
+  stagedAttachmentsBar: document.getElementById('stagedAttachmentsBar'),
+  stagedAttachmentsList: document.getElementById('stagedAttachmentsList'),
+  clearAttachmentsBtn: document.getElementById('clearAttachmentsBtn'),
+  attachBtn: document.getElementById('attachBtn'),
+  attachMenu: document.getElementById('attachMenu'),
+  attachFilesMenuBtn: document.getElementById('attachFilesMenuBtn'),
+  captureTabMenuBtn: document.getElementById('captureTabMenuBtn'),
+  fileUploadInput: document.getElementById('fileUploadInput'),
   chatInput: document.getElementById('chatInput'),
   voiceBtn: document.getElementById('voiceBtn'),
   stopGenBtn: document.getElementById('stopGenBtn'),
@@ -483,6 +507,168 @@ let activityFilter = 'all';
 let selectedSessionRef = null;
 let selectedSessionDetail = null;
 let sessionsPollTimer = null;
+let stagedAttachments = [];
+let dispatchAttachments = [];
+let chatDragDepth = 0;
+
+function closeAttachMenu() {
+  els.attachMenu?.classList.add('hidden');
+  els.attachBtn?.setAttribute('aria-expanded', 'false');
+}
+
+function getFileBadgeLabel(name, mimeType) {
+  const base = String(name || '').trim();
+  const dot = base.lastIndexOf('.');
+  if (dot !== -1 && dot < base.length - 1) {
+    return base.slice(dot + 1, dot + 6).toUpperCase();
+  }
+  const cleanMime = String(mimeType || '').split(';')[0].trim().toLowerCase();
+  if (cleanMime === 'application/pdf') return 'PDF';
+  if (cleanMime.startsWith('text/')) return 'TXT';
+  if (cleanMime.startsWith('audio/')) return 'AUD';
+  if (cleanMime.startsWith('video/')) return 'VID';
+  return 'FILE';
+}
+
+function renderAttachmentTray(listEl, items, onRemove) {
+  if (!listEl) return;
+  listEl.textContent = '';
+  for (const att of items) {
+    const chip = document.createElement('div');
+    chip.className = 'staged-att-chip';
+    chip.title = `${att.name} (${att.mimeType}, ${formatBytes(att.sizeBytes)})`;
+
+    if (att.isImage && att.thumbDataUrl) {
+      const img = document.createElement('img');
+      img.className = 'staged-att-thumb';
+      img.src = att.thumbDataUrl;
+      img.alt = att.name;
+      chip.appendChild(img);
+    } else {
+      const icon = document.createElement('span');
+      icon.className = 'staged-att-icon';
+      icon.textContent = getFileBadgeLabel(att.name, att.mimeType);
+      chip.appendChild(icon);
+    }
+
+    const meta = document.createElement('div');
+    meta.className = 'staged-att-meta';
+    const nameSpan = document.createElement('span');
+    nameSpan.className = 'staged-att-name';
+    nameSpan.textContent = att.name;
+    const sizeSpan = document.createElement('span');
+    sizeSpan.className = 'staged-att-size';
+    sizeSpan.textContent = formatBytes(att.sizeBytes);
+    meta.append(nameSpan, sizeSpan);
+
+    const removeBtn = document.createElement('button');
+    removeBtn.type = 'button';
+    removeBtn.className = 'staged-att-remove';
+    removeBtn.setAttribute('aria-label', `Remove ${att.name}`);
+    removeBtn.textContent = '×';
+    removeBtn.addEventListener('click', () => onRemove(att.id));
+
+    chip.append(meta, removeBtn);
+    listEl.appendChild(chip);
+  }
+}
+
+function renderStagedAttachments() {
+  if (!els.stagedAttachmentsBar || !els.stagedAttachmentsList) return;
+  const hasItems = stagedAttachments.length > 0;
+  els.stagedAttachmentsBar.classList.toggle('hidden', !hasItems);
+  renderAttachmentTray(els.stagedAttachmentsList, stagedAttachments, (id) => {
+    stagedAttachments = stagedAttachments.filter((a) => a.id !== id);
+    renderStagedAttachments();
+  });
+}
+
+function renderDispatchAttachments() {
+  renderAttachmentTray(els.dispatchAttachmentsList, dispatchAttachments, (id) => {
+    dispatchAttachments = dispatchAttachments.filter((a) => a.id !== id);
+    renderDispatchAttachments();
+  });
+}
+
+async function stageAttachmentEntries(entries, target = 'chat') {
+  const list = target === 'dispatch' ? dispatchAttachments : stagedAttachments;
+  const errors = [];
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    if (list.length >= MAX_STAGED_ATTACHMENTS) {
+      errors.push(`Up to ${MAX_STAGED_ATTACHMENTS} files can be attached per message.`);
+      break;
+    }
+    try {
+      const staged = await buildStagedAttachment(entry);
+      list.push(staged);
+    } catch (err) {
+      errors.push(err?.message || String(err));
+    }
+  }
+  if (target === 'dispatch') {
+    renderDispatchAttachments();
+    if (errors.length > 0) setFormStatus(els.dispatchJobStatus, errors[0], 'err');
+  } else {
+    renderStagedAttachments();
+    if (errors.length > 0) showBanner(errors[0], { level: 'warn' });
+  }
+}
+
+async function captureVisibleTabScreenshot() {
+  closeAttachMenu();
+  if (stagedAttachments.length >= MAX_STAGED_ATTACHMENTS) {
+    showBanner(`Up to ${MAX_STAGED_ATTACHMENTS} files can be attached per message.`, { level: 'warn' });
+    return;
+  }
+  try {
+    const dataUrl = await new Promise((resolve, reject) => {
+      chrome.tabs.captureVisibleTab(null, { format: 'png' }, (url) => {
+        if (chrome.runtime.lastError) {
+          reject(new Error(chrome.runtime.lastError.message));
+          return;
+        }
+        resolve(url);
+      });
+    });
+    const tabTitle = (activeTabMeta?.title || 'tab')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 32);
+    const staged = await buildStagedAttachmentFromDataUrl(dataUrl, {
+      name: `${tabTitle || 'tab'}-screenshot.png`,
+    });
+    stagedAttachments.push(staged);
+    renderStagedAttachments();
+    els.chatInput?.focus();
+  } catch (err) {
+    showBanner(
+      `Could not capture tab screenshot: ${err?.message || String(err)} (chrome:// pages cannot be captured).`,
+      { level: 'warn' }
+    );
+  }
+}
+
+async function uploadAttachmentsToBridge(bridge, attachments, authSigner) {
+  const uploaded = [];
+  for (const att of attachments) {
+    const rec = await uploadBridgeAttachment(
+      bridge,
+      {
+        bytes: att.bytes,
+        filename: att.name,
+        mimeType: att.mimeType,
+        ephemeral: Boolean(chatSettings.incognitoMode),
+      },
+      {
+        incognito: Boolean(chatSettings.incognitoMode),
+        authSigner,
+      }
+    );
+    uploaded.push({ id: rec.id, filename: rec.filename, path: rec.path });
+  }
+  return uploaded;
+}
 
 function renderIncognitoBadge() {
   if (!els.incognitoHeaderBadge) return;
@@ -694,7 +880,31 @@ function renderTimeline() {
 
     const bubble = document.createElement('div');
     bubble.className = `bubble bubble-${msg.role === 'user' ? 'user' : 'assistant'}`;
-    bubble.innerHTML = renderMarkdownSafe(msg.text);
+    if (Array.isArray(msg.attachments) && msg.attachments.length > 0) {
+      const attWrap = document.createElement('div');
+      attWrap.className = 'msg-attachments';
+      for (const att of msg.attachments) {
+        if (att.isImage && att.thumbDataUrl) {
+          const img = document.createElement('img');
+          img.className = 'msg-att-thumb';
+          img.src = att.thumbDataUrl;
+          img.alt = att.name || 'Attached image';
+          img.title = `${att.name || 'image'} (${formatBytes(att.sizeBytes)})`;
+          attWrap.appendChild(img);
+        } else {
+          const pill = document.createElement('span');
+          pill.className = 'msg-att-pill';
+          pill.textContent = `${att.name || 'file'} · ${formatBytes(att.sizeBytes)}`;
+          attWrap.appendChild(pill);
+        }
+      }
+      bubble.appendChild(attWrap);
+    }
+    if (msg.text) {
+      const textWrap = document.createElement('div');
+      textWrap.innerHTML = renderMarkdownSafe(msg.text);
+      bubble.appendChild(textWrap);
+    }
 
     row.append(meta, bubble);
     els.timeline.appendChild(row);
@@ -1404,24 +1614,37 @@ async function handleDispatchJobSubmit() {
     setFormStatus(els.dispatchJobStatus, 'Pair and enable a Pax Bridge first.', 'err');
     return;
   }
-  if (!prompt) {
-    setFormStatus(els.dispatchJobStatus, 'Enter a task prompt to dispatch.', 'err');
+  if (!prompt && dispatchAttachments.length === 0) {
+    setFormStatus(els.dispatchJobStatus, 'Enter a task prompt or attach a file to dispatch.', 'err');
     return;
   }
 
   els.submitDispatchJobBtn.disabled = true;
-  setFormStatus(els.dispatchJobStatus, `Dispatching to ${agent} on ${bridge.name || 'Bridge'}...`, 'ok');
+  const filesToUpload = dispatchAttachments.slice();
+  setFormStatus(
+    els.dispatchJobStatus,
+    filesToUpload.length > 0
+      ? `Uploading ${filesToUpload.length} file(s) and dispatching to ${agent}...`
+      : `Dispatching to ${agent} on ${bridge.name || 'Bridge'}...`,
+    'ok'
+  );
   try {
     const authSigner =
       bridge.authMode === 'ed25519'
         ? createPaxRequestSigner(await ensureDeviceIdentity())
         : null;
+    const uploadedRefs =
+      filesToUpload.length > 0
+        ? await uploadAttachmentsToBridge(bridge, filesToUpload, authSigner)
+        : [];
     const spawned = await dispatchBridgeJob(
       bridge,
-      { agent, prompt, workdir },
+      { agent, prompt, workdir, attachments: uploadedRefs },
       { incognito: Boolean(chatSettings.incognitoMode), authSigner }
     );
     els.dispatchPromptInput.value = '';
+    dispatchAttachments = [];
+    renderDispatchAttachments();
     els.dispatchJobForm?.classList.add('hidden');
     setFormStatus(els.dispatchJobStatus, '', '');
     await refreshFleetSessions({ silent: true });
@@ -2354,19 +2577,47 @@ async function handleSendMessage() {
   }
 
   const text = els.chatInput.value.trim();
-  if (!text) return;
+  const attachmentsToSend = stagedAttachments.slice();
+  if (!text && attachmentsToSend.length === 0) return;
 
-  // Mid-call text injection into active Gemini Live session
+  // Mid-call text & image injection into active Gemini Live session
   if (liveClient.isActive) {
     els.chatInput.value = '';
     autoResizeInput();
+    stagedAttachments = [];
+    renderStagedAttachments();
+
+    let sentImages = 0;
+    const nonImageNames = [];
+    for (const att of attachmentsToSend) {
+      if (att.isImage) {
+        const frame = await prepareLiveImageFrame(att);
+        if (frame?.base64) {
+          liveClient.sendVideoFrame(frame.base64, frame.mimeType);
+          sentImages += 1;
+        }
+      } else {
+        nonImageNames.push(att.name);
+      }
+    }
+    if (nonImageNames.length > 0) {
+      showBanner(
+        `Live Voice streams images/screenshots directly; send non-image files (${nonImageNames.join(', ')}) in text chat via a paired Bridge.`,
+        { level: 'warn' }
+      );
+    }
+
+    const voicePrompt = text || (sentImages > 0 ? 'Please look at the attached image(s).' : '');
     const userMsg = store.addMessage({
       role: 'user',
       mode: 'voice',
       text,
+      attachments: attachmentsToSend.map(toPersistedAttachmentSummary),
       synced: false,
     });
-    liveClient.sendText(text);
+    if (voicePrompt) {
+      liveClient.sendText(voicePrompt);
+    }
     await store.save();
     flushTurnsToBridgeMemory([userMsg]);
     return;
@@ -2402,6 +2653,8 @@ async function handleSendMessage() {
   syncChatStatusBanner();
   els.chatInput.value = '';
   autoResizeInput();
+  stagedAttachments = [];
+  renderStagedAttachments();
 
   // Capture prior history BEFORE adding current user turn
   const priorHistory = store.toGeminiHistory({ maxTurns: 24 });
@@ -2414,6 +2667,7 @@ async function handleSendMessage() {
     role: 'user',
     mode: 'text',
     text,
+    attachments: attachmentsToSend.map(toPersistedAttachmentSummary),
     synced: false,
   });
   await store.save();
@@ -2450,15 +2704,21 @@ async function handleSendMessage() {
       let streamingMsg = null;
       const bridgeDisplayName =
         targetBridge.name || targetBridge.lastSeenBridgeName || 'Bridge';
-      activeTextThinkingLabel = `Pax • Local (${bridgeDisplayName})`;
+      activeTextThinkingLabel =
+        attachmentsToSend.length > 0
+          ? `Pax • Uploading ${attachmentsToSend.length} file(s) to ${bridgeDisplayName}...`
+          : `Pax • Local (${bridgeDisplayName})`;
       activeLocalChatSession = {
         jobId: `chat_${Date.now()}`,
         handle: 'live-chat',
         agent: 'local',
-        title: text.slice(0, 120),
+        title: (text || attachmentsToSend.map((a) => a.name).join(', ')).slice(0, 120),
         status: 'running',
         elapsedSeconds: 0,
-        currentStep: `Streaming on ${bridgeDisplayName}...`,
+        currentStep:
+          attachmentsToSend.length > 0
+            ? `Uploading ${attachmentsToSend.length} attachment(s) to ${bridgeDisplayName}...`
+            : `Streaming on ${bridgeDisplayName}...`,
         stepsCompleted: 0,
         summary: '',
         rawOutput: '',
@@ -2473,19 +2733,53 @@ async function handleSendMessage() {
       renderSessionsUi();
       renderTimeline();
 
+      let uploadedBridgeRefs = [];
+      let attachmentUploadFallback = false;
+      if (attachmentsToSend.length > 0) {
+        try {
+          uploadedBridgeRefs = await uploadAttachmentsToBridge(
+            targetBridge,
+            attachmentsToSend,
+            authSigner
+          );
+          activeTextThinkingLabel = `Pax • Local (${bridgeDisplayName})`;
+          if (activeLocalChatSession) {
+            activeLocalChatSession.currentStep = `Streaming on ${bridgeDisplayName}...`;
+            renderSessionsUi();
+          }
+        } catch (upErr) {
+          if (upErr?.status === 404 && hasByokKey) {
+            attachmentUploadFallback = true;
+          } else {
+            activeLocalChatSession = null;
+            activeTextThinkingLabel = '';
+            renderSessionsUi();
+            throw upErr;
+          }
+        }
+      }
+
       let bridgeRes;
       try {
-        bridgeRes = await streamBridgeChat({
-          httpUrl: targetBridge.httpUrl,
-          token: targetBridge.authMode === 'bearer' ? targetBridge.token : '',
-          authSigner,
-          message: text,
-          threadId: store.sessionId,
-          conversationId: bridgeConversationIds.get(targetBridge.id) || undefined,
-          context: contextParts.join('\n\n'),
-          history: priorBridgeHistory,
-          incognito: Boolean(chatSettings.incognitoMode),
-          signal: textAbortController.signal,
+        if (attachmentUploadFallback) {
+          bridgeRes = {
+            ok: false,
+            fallbackRecommended: true,
+            error: 'Bridge does not support /api/v1/attachments yet (update pax-bridge)',
+          };
+        } else {
+          bridgeRes = await streamBridgeChat({
+            httpUrl: targetBridge.httpUrl,
+            token: targetBridge.authMode === 'bearer' ? targetBridge.token : '',
+            authSigner,
+            message: text,
+            threadId: store.sessionId,
+            conversationId: bridgeConversationIds.get(targetBridge.id) || undefined,
+            context: contextParts.join('\n\n'),
+            history: priorBridgeHistory,
+            attachments: uploadedBridgeRefs,
+            incognito: Boolean(chatSettings.incognitoMode),
+            signal: textAbortController.signal,
           onMeta: (meta) => {
             if (meta?.agent) {
               activeTextThinkingLabel = `Pax • Local (${meta.agent})`;
@@ -2524,7 +2818,8 @@ async function handleSendMessage() {
             }
             renderTimeline();
           },
-        });
+          });
+        }
       } finally {
         activeLocalChatSession = null;
         activeTextThinkingLabel = '';
@@ -2567,6 +2862,14 @@ async function handleSendMessage() {
       if (!hasByokKey) {
         throw new Error('Bridge offline and no Cloud fallback Gemini API key is configured.');
       }
+      const cloudAtt = buildCloudAttachmentParts(attachmentsToSend);
+      if (cloudAtt.skippedNames.length > 0) {
+        showBanner(
+          `Skipped ${cloudAtt.skippedNames.join(', ')} in Cloud mode — pair a Pax Bridge to upload arbitrary files to local agents.`,
+          { level: 'warn' }
+        );
+      }
+      const cloudPrompt = [text, cloudAtt.textAppendix].filter(Boolean).join('\n\n');
       const systemInstruction = await buildSystemPrompt({ voice: false });
       const effectiveTools = buildEffectiveGeminiTools(mcpClient.tools);
       const result = await runTurnBasedChat({
@@ -2574,7 +2877,8 @@ async function handleSendMessage() {
         model: chatSettings.textModel,
         systemInstruction,
         history: priorHistory,
-        userMessage: text,
+        userMessage: cloudPrompt,
+        userInlineParts: cloudAtt.inlineParts,
         tools: effectiveTools,
         signal: textAbortController.signal,
         onToolCall: async ({ name, args }) => {
@@ -4229,6 +4533,131 @@ els.muteVoiceBtn.addEventListener('click', () => {
 
 els.endVoiceBtn.addEventListener('click', () => {
   stopVoiceSession();
+});
+
+// Attachment CTA (+ menu), File Picker, Tab Screenshot Capture, Clipboard Paste & Drag-Drop
+els.attachBtn?.addEventListener('click', (e) => {
+  e.stopPropagation();
+  const opening = els.attachMenu?.classList.contains('hidden');
+  els.attachMenu?.classList.toggle('hidden', !opening);
+  els.attachBtn.setAttribute('aria-expanded', opening ? 'true' : 'false');
+});
+
+els.attachFilesMenuBtn?.addEventListener('click', () => {
+  closeAttachMenu();
+  els.fileUploadInput?.click();
+});
+
+els.captureTabMenuBtn?.addEventListener('click', () => {
+  captureVisibleTabScreenshot();
+});
+
+els.fileUploadInput?.addEventListener('change', async () => {
+  const files = Array.from(els.fileUploadInput.files || []);
+  els.fileUploadInput.value = '';
+  if (files.length > 0) {
+    await stageAttachmentEntries(
+      files.map((file) => ({ file, name: file.name, mimeType: file.type })),
+      'chat'
+    );
+    els.chatInput?.focus();
+  }
+});
+
+els.clearAttachmentsBtn?.addEventListener('click', () => {
+  stagedAttachments = [];
+  renderStagedAttachments();
+});
+
+document.addEventListener('click', (e) => {
+  if (
+    els.attachMenu &&
+    !els.attachMenu.classList.contains('hidden') &&
+    !els.attachMenu.contains(e.target) &&
+    e.target !== els.attachBtn
+  ) {
+    closeAttachMenu();
+  }
+});
+
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeAttachMenu();
+  }
+});
+
+// Paste screenshots or copied files directly into Chat composer / Chat tab
+els.chatTab?.addEventListener('paste', async (e) => {
+  const extracted = extractFilesFromClipboard(e.clipboardData);
+  if (extracted.length === 0) return;
+  const plainText = e.clipboardData?.getData?.('text/plain')?.trim() || '';
+  if (!plainText) {
+    e.preventDefault();
+  }
+  await stageAttachmentEntries(extracted, 'chat');
+});
+
+// Drag & drop files/images anywhere onto Chat tab
+const hasDraggedFiles = (e) =>
+  Array.from(e.dataTransfer?.types || []).includes('Files');
+
+els.chatTab?.addEventListener('dragenter', (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  chatDragDepth += 1;
+  els.dropZoneOverlay?.classList.remove('hidden');
+});
+
+els.chatTab?.addEventListener('dragover', (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  if (e.dataTransfer) e.dataTransfer.dropEffect = 'copy';
+});
+
+els.chatTab?.addEventListener('dragleave', (e) => {
+  if (!hasDraggedFiles(e)) return;
+  chatDragDepth = Math.max(0, chatDragDepth - 1);
+  if (chatDragDepth === 0) {
+    els.dropZoneOverlay?.classList.add('hidden');
+  }
+});
+
+els.chatTab?.addEventListener('drop', async (e) => {
+  if (!hasDraggedFiles(e)) return;
+  e.preventDefault();
+  chatDragDepth = 0;
+  els.dropZoneOverlay?.classList.add('hidden');
+  const extracted = extractFilesFromDataTransfer(e.dataTransfer);
+  if (extracted.length > 0) {
+    await stageAttachmentEntries(extracted, 'chat');
+    els.chatInput?.focus();
+  }
+});
+
+// Activity tab + Dispatch attachments (file picker + screenshot paste)
+els.dispatchAttachBtn?.addEventListener('click', () => {
+  els.dispatchFileInput?.click();
+});
+
+els.dispatchFileInput?.addEventListener('change', async () => {
+  const files = Array.from(els.dispatchFileInput.files || []);
+  els.dispatchFileInput.value = '';
+  if (files.length > 0) {
+    await stageAttachmentEntries(
+      files.map((file) => ({ file, name: file.name, mimeType: file.type })),
+      'dispatch'
+    );
+  }
+});
+
+els.dispatchPromptInput?.addEventListener('paste', async (e) => {
+  const extracted = extractFilesFromClipboard(e.clipboardData);
+  if (extracted.length === 0) return;
+  const plainText = e.clipboardData?.getData?.('text/plain')?.trim() || '';
+  if (!plainText) {
+    e.preventDefault();
+  }
+  await stageAttachmentEntries(extracted, 'dispatch');
 });
 
 els.textModelSelect.addEventListener('change', () => {

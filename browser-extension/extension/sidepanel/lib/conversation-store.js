@@ -95,6 +95,9 @@ export class ConversationStore {
       ...(msg.toolArgs !== undefined ? { toolArgs: msg.toolArgs } : {}),
       ...(msg.toolResult !== undefined ? { toolResult: msg.toolResult } : {}),
       ...(msg.isError !== undefined ? { isError: Boolean(msg.isError) } : {}),
+      ...(Array.isArray(msg.attachments) && msg.attachments.length > 0
+        ? { attachments: msg.attachments }
+        : {}),
       ...(msg.meta ? { meta: msg.meta } : {}),
     };
 

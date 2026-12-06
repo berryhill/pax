@@ -50,6 +50,12 @@
 
       <!-- CHAT TAB -->
       <main id="chatTab" class="tab-panel active">
+        <div id="dropZoneOverlay" class="drop-zone-overlay hidden" aria-hidden="true">
+          <div class="drop-zone-card">
+            <strong>Drop files, images, or screenshots</strong>
+            <span>Attached directly to Pax (up to 25 MB each)</span>
+          </div>
+        </div>
         <!-- Pinned Top Bridges & Active Sessions Strip (matches Android/iOS parity) -->
         <section id="sessionsTopBar" class="sessions-top-bar" aria-label="Connected bridges and active sessions">
           <div class="top-bridges-row">
@@ -144,11 +150,45 @@
           </div>
           <div id="pickedElementPreview" class="picked-preview hidden"></div>
 
+          <div id="stagedAttachmentsBar" class="staged-attachments-bar hidden" aria-label="Staged file and image attachments">
+            <div id="stagedAttachmentsList" class="staged-attachments-list"></div>
+            <button
+              id="clearAttachmentsBtn"
+              class="btn-link picked-clear-btn"
+              type="button"
+              title="Remove all staged attachments"
+            >
+              Clear
+            </button>
+          </div>
+
           <div class="composer">
+            <div class="attach-cta-wrap">
+              <button
+                id="attachBtn"
+                class="btn-circle btn-attach"
+                type="button"
+                aria-haspopup="menu"
+                aria-expanded="false"
+                title="Attach files, images, or capture tab screenshot (Ctrl/Cmd+V or drop anywhere)"
+                aria-label="Attach files or capture screenshot"
+              >
+                +
+              </button>
+              <div id="attachMenu" class="attach-menu hidden" role="menu" aria-label="Attach options">
+                <button id="attachFilesMenuBtn" class="attach-menu-item" type="button" role="menuitem">
+                  Upload files / images...
+                </button>
+                <button id="captureTabMenuBtn" class="attach-menu-item" type="button" role="menuitem">
+                  Capture visible tab
+                </button>
+              </div>
+              <input id="fileUploadInput" type="file" multiple class="hidden" aria-hidden="true" />
+            </div>
             <textarea
               id="chatInput"
               rows="1"
-              placeholder="Ask Pax anything..."
+              placeholder="Ask Pax anything... (paste or drop files/screenshots)"
               aria-label="Message Pax"
             ></textarea>
             <div class="composer-actions">
@@ -222,7 +262,12 @@
             </div>
             <div class="field">
               <label for="dispatchPromptInput">Task Prompt</label>
-              <textarea id="dispatchPromptInput" rows="3" placeholder="Describe the task to run on your paired computer..."></textarea>
+              <textarea id="dispatchPromptInput" rows="3" placeholder="Describe the task to run on your paired computer (paste screenshots/files too)..."></textarea>
+            </div>
+            <div class="dispatch-attach-row">
+              <button id="dispatchAttachBtn" class="btn btn-secondary btn-sm" type="button">+ Attach files</button>
+              <input id="dispatchFileInput" type="file" multiple class="hidden" aria-hidden="true" />
+              <div id="dispatchAttachmentsList" class="staged-attachments-list"></div>
             </div>
             <div id="dispatchJobStatus" class="field-hint hidden"></div>
             <div class="actions">

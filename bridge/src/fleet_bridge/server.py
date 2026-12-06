@@ -15,7 +15,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, StreamingResponse
@@ -25,6 +25,11 @@ from .adapters import (
     build_default_registry,
     discover_local_hermes_profiles,
     list_local_agy_conversations,
+)
+from .attachments import (
+    AttachmentError,
+    AttachmentStore,
+    format_attachments_prompt_block,
 )
 from .auth import BridgeAuthVerifier, is_loopback_host
 from .browser_hub import BrowserHub, BrowserHubError
@@ -1335,6 +1340,7 @@ def _audit_event(event_type: str, data: dict[str, Any]) -> None:
             "extensions_reloaded",
             "force",
             "media_id",
+            "attachment_id",
             "filename",
             "size_bytes",
         ):
@@ -1548,6 +1554,7 @@ def create_app(
         termux_mode=base_cfg.termux_mode,
     )
     captures_dir = base_cfg.captures_dir or (data_dir / "captures")
+    attachment_store = AttachmentStore(data_dir / "attachments")
     discovered_local_agents = (
         discover_local_hermes_profiles(cfg.hermes_bin)
         if cfg.discover_local_profiles
@@ -1894,6 +1901,7 @@ def create_app(
     app.state.oauth_store = oauth
     app.state.voice_previews = voice_previews
     app.state.captures_dir = captures_dir
+    app.state.attachment_store = attachment_store
     app.state.updater = bridge_updater
     app.state.get_manager = manager
     app.state.get_room_manager = room_manager
@@ -2031,6 +2039,82 @@ def create_app(
         if caption_filename is not None:
             resp_body["caption_filename"] = caption_filename
         return JSONResponse(resp_body, status_code=201)
+
+    @app.post("/api/v1/attachments")
+    async def api_upload_attachment(
+        request: Request,
+        filename: str | None = Query(default=None),
+        sha256: str | None = Query(default=None),
+        ephemeral: bool = Query(default=False),
+    ) -> JSONResponse:
+        device = await verify_bridge_auth(request, current_cfg())
+        raw_body = await request.body()
+        incognito = request.headers.get("x-fleet-incognito") == "1"
+        raw_filename = filename or request.headers.get("x-pax-filename")
+        if isinstance(raw_filename, str) and "%" in raw_filename:
+            raw_filename = unquote(raw_filename)
+        expected_sha = sha256 or request.headers.get("x-pax-sha256")
+        mime_type = request.headers.get("content-type") or "application/octet-stream"
+        try:
+            rec = attachment_store.save(
+                raw_body,
+                filename=raw_filename,
+                mime_type=mime_type,
+                expected_sha256=expected_sha,
+                ephemeral=bool(ephemeral or incognito),
+            )
+        except AttachmentError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+
+        _audit_event(
+            "attachment_upload",
+            {
+                "caller": _format_caller_identity(device, transport="rest"),
+                "attachment_id": rec.id,
+                "filename": rec.filename,
+                "size_bytes": rec.size_bytes,
+            },
+        )
+        return JSONResponse(
+            {
+                **rec.to_api_dict(),
+                "bridge_id": identity.bridge_id,
+                "bridge_name": bridge_display_name,
+            },
+            status_code=201,
+        )
+
+    @app.get("/api/v1/attachments/{attachment_id}")
+    async def api_get_attachment(
+        request: Request,
+        attachment_id: str,
+        download: bool = Query(default=False),
+    ) -> Response:
+        await verify_bridge_auth(request, current_cfg())
+        rec = attachment_store.resolve(attachment_id)
+        if rec is None:
+            raise HTTPException(status_code=404, detail=f"Attachment '{attachment_id}' not found.")
+        if download:
+            data = Path(rec.path).read_bytes()
+            return Response(
+                content=data,
+                media_type=rec.mime_type,
+                headers={
+                    "Content-Disposition": f'attachment; filename="{rec.filename}"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        return JSONResponse(rec.to_api_dict())
+
+    @app.delete("/api/v1/attachments/{attachment_id}")
+    async def api_delete_attachment(
+        request: Request,
+        attachment_id: str,
+    ) -> JSONResponse:
+        await verify_bridge_auth(request, current_cfg())
+        if not attachment_store.delete(attachment_id):
+            raise HTTPException(status_code=404, detail=f"Attachment '{attachment_id}' not found.")
+        return JSONResponse({"deleted": True, "id": attachment_id})
 
     @app.get("/api/v1/voices")
     async def list_voices(request: Request) -> JSONResponse:
@@ -2588,9 +2672,14 @@ def create_app(
         private = request.headers.get("x-fleet-incognito") == "1"
         body = await request.json()
         agent = str(body.get("agent") or "hermes").strip()
+        resolved_attachments = attachment_store.resolve_refs(body.get("attachments"))
         prompt = str(body.get("prompt") or "").strip()
+        if not prompt and resolved_attachments:
+            prompt = "Please inspect the attached file(s)."
         if not prompt:
             raise HTTPException(status_code=422, detail="prompt is required")
+        attachments_block = format_attachments_prompt_block(resolved_attachments)
+        effective_prompt = f"{attachments_block}\n\n{prompt}" if attachments_block else prompt
         req_skills = body.get("skills")
         skills_list = [str(s) for s in req_skills] if isinstance(req_skills, list) else None
         workdir = str(body.get("workdir")).strip() if body.get("workdir") else None
@@ -2598,16 +2687,24 @@ def create_app(
         try:
             rec = pool_jobs.dispatch(
                 agent,
-                prompt,
+                effective_prompt,
                 skills=skills_list,
                 workdir=workdir,
                 origin_voice_session=session_id,
             )
+            if resolved_attachments and any(a.ephemeral for a in resolved_attachments):
+                job_task = getattr(rec, "task", None)
+                if job_task is not None:
+                    job_task.add_done_callback(
+                        lambda _t, recs=resolved_attachments: attachment_store.cleanup_ephemeral(recs)
+                    )
             job_dict = rec.to_status_dict(include_output=True)
             return JSONResponse({"job": job_dict, "session": job_dict}, status_code=202)
         except KeyError as exc:
+            attachment_store.cleanup_ephemeral(resolved_attachments)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except (RuntimeError, ValueError) as exc:
+            attachment_store.cleanup_ephemeral(resolved_attachments)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.post("/api/v1/chat/stream")
@@ -2625,6 +2722,9 @@ def create_app(
         except ChatValidationError as exc:
             raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+        resolved_attachments = attachment_store.resolve_refs(list(chat_req.attachments))
+        attachments_block = format_attachments_prompt_block(resolved_attachments)
+
         turn_source = _resolve_client_source(
             chat_req.source or request.headers.get("x-pax-client"),
             session_id=chat_req.thread_id,
@@ -2633,9 +2733,15 @@ def create_app(
         try:
             adapter = select_chat_adapter(pool_jobs, chat_req.agent)
         except KeyError as exc:
+            attachment_store.cleanup_ephemeral(resolved_attachments)
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ChatRuntimeUnavailableError as exc:
+            attachment_store.cleanup_ephemeral(resolved_attachments)
             raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+        def _cleanup_attachments() -> None:
+            if resolved_attachments:
+                attachment_store.cleanup_ephemeral(resolved_attachments)
 
         return StreamingResponse(
             stream_chat_events(
@@ -2649,6 +2755,8 @@ def create_app(
                 bridge_id=identity.bridge_id,
                 bridge_name=bridge_display_name,
                 is_disconnected=request.is_disconnected,
+                attachments_block=attachments_block,
+                on_cleanup=_cleanup_attachments,
             ),
             media_type="text/event-stream",
             headers={
@@ -2909,6 +3017,8 @@ def create_app(
                 ),
                 "ed25519_auth_enabled": True,
                 "chat_stream_enabled": True,
+                "attachments_enabled": True,
+                "max_attachment_bytes": attachment_store.max_bytes,
                 "legacy_bearer_enabled": bool(cfg.allow_legacy_bearer and cfg.bearer_token),
                 "memory_enabled": memory.settings(namespace)[0],
                 "fleet_context_chars": len(_load_fleet_instructions()),

@@ -253,16 +253,26 @@ function normalizeModelId(model) {
   return cleaned || DEFAULT_TEXT_MODEL;
 }
 
-function appendUserTurn(contents, text) {
+function appendUserTurn(contents, text, extraParts = []) {
   const next = contents.map((turn) => ({
     role: turn.role,
     parts: Array.isArray(turn.parts) ? turn.parts.map((p) => ({ ...p })) : [],
   }));
+  const newParts = [];
+  if (text) newParts.push({ text });
+  if (Array.isArray(extraParts) && extraParts.length > 0) {
+    newParts.push(...extraParts);
+  }
   const prev = next[next.length - 1];
-  if (prev && prev.role === 'user' && prev.parts.every((p) => typeof p.text === 'string')) {
-    prev.parts.push({ text });
+  if (
+    prev &&
+    prev.role === 'user' &&
+    extraParts.length === 0 &&
+    prev.parts.every((p) => typeof p.text === 'string')
+  ) {
+    prev.parts.push(...newParts);
   } else {
-    next.push({ role: 'user', parts: [{ text }] });
+    next.push({ role: 'user', parts: newParts });
   }
   return next;
 }
@@ -284,6 +294,7 @@ export async function runTurnBasedChat({
   systemInstruction = '',
   history = [],
   userMessage,
+  userInlineParts = [],
   tools = [],
   onToolCall = null,
   onToolResult = null,
@@ -297,8 +308,11 @@ export async function runTurnBasedChat({
     throw new Error('Gemini API key is not configured. Add it in the Bridge / Settings tab.');
   }
 
-  const promptText = String(userMessage || '').trim();
-  if (!promptText) {
+  const inlineParts = Array.isArray(userInlineParts) ? userInlineParts.filter(Boolean) : [];
+  const promptText =
+    String(userMessage || '').trim() ||
+    (inlineParts.length > 0 ? 'Please inspect the attached file(s).' : '');
+  if (!promptText && inlineParts.length === 0) {
     throw new Error('Message cannot be empty.');
   }
 
@@ -306,7 +320,7 @@ export async function runTurnBasedChat({
   const baseUrl = String(apiBaseUrl || GEMINI_API_BASE).replace(/\/+$/, '');
   const endpoint = `${baseUrl}/models/${encodeURIComponent(cleanModel)}:generateContent?key=${encodeURIComponent(trimmedKey)}`;
 
-  let contents = appendUserTurn(Array.isArray(history) ? history : [], promptText);
+  let contents = appendUserTurn(Array.isArray(history) ? history : [], promptText, inlineParts);
   const toolRecords = [];
   let lastText = '';
 
