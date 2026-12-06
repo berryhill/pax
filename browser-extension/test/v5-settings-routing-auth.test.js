@@ -20,7 +20,14 @@ import {
   signUpPlatformEmail,
 } from '../extension/sidepanel/lib/platform-auth-client.js';
 import {
+  cancelBridgeSession,
+  dispatchBridgeJob,
+  fetchBridgeAgents,
   fetchBridgeConfig,
+  fetchBridgeSessionDetail,
+  fetchBridgeSessions,
+  mergeMultiBridgeSessions,
+  normalizeBridgeSession,
   parseChatGptExportJson,
   patchBridgeConfig,
   resolveTextChatRoute,
@@ -29,6 +36,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SIDEPANEL_HTML_PATH = path.resolve(__dirname, '../extension/sidepanel/sidepanel.html');
+const SIDEPANEL_CSS_PATH = path.resolve(__dirname, '../extension/sidepanel/sidepanel.css');
 
 function makeTone(amplitude, samples = 320) {
   const arr = new Int16Array(samples);
@@ -443,4 +451,169 @@ test('sidepanel.html preserves recent features and exposes unified v5.2 settings
   assert.match(html, /id="deviceEd25519Value"/);
   assert.match(html, /id="themeSelect"/);
   assert.match(html, /id="exportDiagnosticsBtn"/);
+
+  // Active Sessions strip, Activity tab, and Incognito header pill (#155)
+  assert.match(html, /id="incognitoHeaderBadge"/);
+  assert.match(html, /id="tabActivityBtn"/);
+  assert.match(html, /id="activityTabBadge"/);
+  assert.match(html, /id="sessionsTopBar"/);
+  assert.match(html, /id="topBridgesList"/);
+  assert.match(html, /id="topSessionsSection"/);
+  assert.match(html, /id="topSessionsList"/);
+  assert.match(html, /id="activityTab"/);
+  assert.match(html, /id="dispatchJobForm"/);
+  assert.match(html, /id="activitySessionsList"/);
+  assert.match(html, /id="sessionDetailPanel"/);
+});
+
+test('Bridge sessions helpers normalize, merge across bridges, fetch, inspect, dispatch, cancel, and forward incognito', async () => {
+  const bridgeA = {
+    id: 'brg-a',
+    name: 'Studio',
+    httpUrl: 'https://studio.example:8765',
+    authMode: 'bearer',
+    token: 'tok-a',
+  };
+  const bridgeB = {
+    id: 'brg-b',
+    name: 'Laptop',
+    httpUrl: 'https://laptop.example:8765',
+    authMode: 'bearer',
+    token: 'tok-b',
+  };
+
+  const normalized = normalizeBridgeSession(
+    {
+      job_id: 'job_42',
+      handle: 'hermes-1',
+      agent: 'hermes',
+      title: 'Fix auth bug',
+      task_preview: 'Audit login flow',
+      status: 'running',
+      elapsed_seconds: 18,
+      current_step: 'Running pytest',
+    },
+    bridgeA
+  );
+  assert.equal(normalized.jobId, 'job_42');
+  assert.equal(normalized.handle, 'hermes-1');
+  assert.equal(normalized.title, 'Fix auth bug');
+  assert.equal(normalized.bridgeId, 'brg-a');
+  assert.equal(normalized.bridgeName, 'Studio');
+  assert.equal(normalized.currentStep, 'Running pytest');
+
+  const merged = mergeMultiBridgeSessions([
+    {
+      bridge: bridgeA,
+      sessions: [
+        { job_id: 'done-1', agent: 'hermes', status: 'completed', elapsed_seconds: 40 },
+        { job_id: 'run-2', agent: 'agy', status: 'running', elapsed_seconds: 5 },
+      ],
+    },
+    {
+      bridge: bridgeB,
+      sessions: [
+        { job_id: 'run-1', agent: 'codex', status: 'running', elapsed_seconds: 12 },
+      ],
+    },
+  ]);
+  assert.equal(merged.runningCount, 2);
+  assert.equal(merged.sessions.length, 3);
+  assert.equal(merged.sessions[0].status, 'running');
+  assert.equal(merged.sessions[1].status, 'running');
+  assert.equal(merged.sessions[2].jobId, 'done-1');
+
+  const seen = [];
+  const mockFetch = async (url, init = {}) => {
+    seen.push({ url, method: init.method || 'GET', headers: init.headers || {}, body: init.body });
+    if (url.endsWith('/api/v1/sessions?limit=25')) {
+      return new Response(
+        JSON.stringify({
+          sessions: [{ job_id: 'j1', handle: 'hermes-1', agent: 'hermes', status: 'running', elapsed_seconds: 9 }],
+          active_count: 1,
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith('/api/v1/sessions/hermes-1')) {
+      return new Response(
+        JSON.stringify({
+          session: {
+            job_id: 'j1',
+            handle: 'hermes-1',
+            agent: 'hermes',
+            status: 'running',
+            raw_output: 'Running unit tests...',
+          },
+        }),
+        { status: 200 }
+      );
+    }
+    if (url.endsWith('/api/v1/sessions/hermes-1/cancel')) {
+      return new Response(JSON.stringify({ cancelled: true }), { status: 200 });
+    }
+    if (url.endsWith('/api/v1/jobs')) {
+      return new Response(
+        JSON.stringify({
+          session: { job_id: 'j2', handle: 'agy-1', agent: 'agy', status: 'running', task_preview: 'Build app' },
+        }),
+        { status: 202 }
+      );
+    }
+    if (url.endsWith('/api/v1/agents')) {
+      return new Response(
+        JSON.stringify({ agents: [{ name: 'hermes' }, { name: 'agy' }], count: 2 }),
+        { status: 200 }
+      );
+    }
+    return new Response('{}', { status: 404 });
+  };
+
+  const list = await fetchBridgeSessions(bridgeA, { limit: 25, incognito: true, fetchImpl: mockFetch });
+  assert.equal(list.activeCount, 1);
+  assert.equal(list.sessions[0].handle, 'hermes-1');
+  assert.equal(seen[0].headers['X-Fleet-Incognito'], '1');
+
+  const detail = await fetchBridgeSessionDetail(bridgeA, 'hermes-1', { fetchImpl: mockFetch });
+  assert.equal(detail.rawOutput, 'Running unit tests...');
+
+  const cancelled = await cancelBridgeSession(bridgeA, 'hermes-1', { fetchImpl: mockFetch });
+  assert.equal(cancelled.cancelled, true);
+
+  const dispatched = await dispatchBridgeJob(
+    bridgeA,
+    { agent: 'agy', prompt: 'Build app', workdir: '/tmp/app' },
+    { incognito: true, fetchImpl: mockFetch }
+  );
+  assert.equal(dispatched.jobId, 'j2');
+  assert.equal(seen[3].headers['X-Fleet-Incognito'], '1');
+  assert.deepEqual(JSON.parse(seen[3].body), {
+    agent: 'agy',
+    prompt: 'Build app',
+    workdir: '/tmp/app',
+  });
+
+  const agents = await fetchBridgeAgents(bridgeA, { fetchImpl: mockFetch });
+  assert.deepEqual(
+    agents.map((a) => a.name),
+    ['hermes', 'agy']
+  );
+});
+
+test('sidepanel.css enforces Calm Nocturnal Precision design tokens and fixes Light Mode selectors', () => {
+  const css = fs.readFileSync(SIDEPANEL_CSS_PATH, 'utf8');
+
+  // Canonical Pax v3 Calm Nocturnal Precision tokens
+  assert.match(css, /--pax-bg:\s*#0b0f17/i);
+  assert.match(css, /--pax-surface:\s*#131a26/i);
+  assert.match(css, /--pax-accent:\s*#2dd4bf/i);
+  assert.match(css, /--pax-thought:\s*#a78bfa/i);
+
+  // Legacy royal blue accents removed
+  assert.doesNotMatch(css, /#2563eb/i);
+  assert.doesNotMatch(css, /#1d4ed8/i);
+
+  // Fixed Light Mode assistant bubble selector (no stale .msg-assistant .msg-bubble)
+  assert.match(css, /html\[data-theme="light"\]\s+\.bubble-assistant/);
+  assert.doesNotMatch(css, /\.msg-assistant\s+\.msg-bubble/);
 });

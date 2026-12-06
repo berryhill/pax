@@ -82,10 +82,16 @@ import {
 } from './lib/platform-auth-client.js';
 import {
   applyBridgeUpdate,
+  cancelBridgeSession,
   clearBridgeMemory,
+  dispatchBridgeJob,
   exportBridgeMemory,
+  fetchBridgeAgents,
   fetchBridgeConfig,
+  fetchBridgeSessionDetail,
+  fetchBridgeSessions,
   fetchBridgeUpdateStatus,
+  mergeMultiBridgeSessions,
   parseChatGptExportJson,
   patchBridgeConfig,
   resetBridgeConfig,
@@ -141,6 +147,7 @@ const VOICE_SYSTEM_PROMPT = [
 
 const els = {
   headerOrb: document.getElementById('headerOrb'),
+  incognitoHeaderBadge: document.getElementById('incognitoHeaderBadge'),
   routePill: document.getElementById('routePill'),
   routeDot: document.getElementById('routeDot'),
   routePillLabel: document.getElementById('routePillLabel'),
@@ -151,10 +158,50 @@ const els = {
   wsPill: document.getElementById('wsPill'),
 
   tabChatBtn: document.getElementById('tabChatBtn'),
+  tabActivityBtn: document.getElementById('tabActivityBtn'),
+  activityTabBadge: document.getElementById('activityTabBadge'),
   tabSettingsBtn: document.getElementById('tabSettingsBtn'),
   clearChatBtn: document.getElementById('clearChatBtn'),
   chatTab: document.getElementById('chatTab'),
+  activityTab: document.getElementById('activityTab'),
   settingsTab: document.getElementById('settingsTab'),
+
+  sessionsTopBar: document.getElementById('sessionsTopBar'),
+  topBridgesList: document.getElementById('topBridgesList'),
+  topPairBridgeBtn: document.getElementById('topPairBridgeBtn'),
+  topSessionsSection: document.getElementById('topSessionsSection'),
+  toggleTopSessionsBtn: document.getElementById('toggleTopSessionsBtn'),
+  topSessionsRunningBadge: document.getElementById('topSessionsRunningBadge'),
+  topSessionsChevron: document.getElementById('topSessionsChevron'),
+  openActivityFromTopBtn: document.getElementById('openActivityFromTopBtn'),
+  topSessionsList: document.getElementById('topSessionsList'),
+
+  activitySummaryText: document.getElementById('activitySummaryText'),
+  toggleDispatchFormBtn: document.getElementById('toggleDispatchFormBtn'),
+  refreshSessionsBtn: document.getElementById('refreshSessionsBtn'),
+  dispatchJobForm: document.getElementById('dispatchJobForm'),
+  cancelDispatchFormBtn: document.getElementById('cancelDispatchFormBtn'),
+  dispatchBridgeSelect: document.getElementById('dispatchBridgeSelect'),
+  dispatchAgentSelect: document.getElementById('dispatchAgentSelect'),
+  dispatchWorkdirInput: document.getElementById('dispatchWorkdirInput'),
+  dispatchPromptInput: document.getElementById('dispatchPromptInput'),
+  dispatchJobStatus: document.getElementById('dispatchJobStatus'),
+  submitDispatchJobBtn: document.getElementById('submitDispatchJobBtn'),
+  activityFilterAllBtn: document.getElementById('activityFilterAllBtn'),
+  activityFilterRunningBtn: document.getElementById('activityFilterRunningBtn'),
+  activityFilterDoneBtn: document.getElementById('activityFilterDoneBtn'),
+  activitySessionsList: document.getElementById('activitySessionsList'),
+
+  sessionDetailPanel: document.getElementById('sessionDetailPanel'),
+  sessionDetailTitle: document.getElementById('sessionDetailTitle'),
+  sessionDetailStatus: document.getElementById('sessionDetailStatus'),
+  closeSessionDetailBtn: document.getElementById('closeSessionDetailBtn'),
+  sessionDetailMeta: document.getElementById('sessionDetailMeta'),
+  sessionDetailStep: document.getElementById('sessionDetailStep'),
+  refreshSessionDetailBtn: document.getElementById('refreshSessionDetailBtn'),
+  copySessionOutputBtn: document.getElementById('copySessionOutputBtn'),
+  cancelSessionDetailBtn: document.getElementById('cancelSessionDetailBtn'),
+  sessionDetailOutput: document.getElementById('sessionDetailOutput'),
 
   chatBanner: document.getElementById('chatBanner'),
   timeline: document.getElementById('timeline'),
@@ -427,19 +474,49 @@ function showBanner(text, { level = 'warn', actionLabel = '', onAction = null } 
   }
 }
 
+let activeTabName = 'chat';
+let activeTextThinkingLabel = '';
+let activeLocalChatSession = null;
+let fleetSessionsState = { sessions: [], runningCount: 0, totalCount: 0, loading: false, lastError: '' };
+let topSessionsCollapsed = false;
+let activityFilter = 'all';
+let selectedSessionRef = null;
+let selectedSessionDetail = null;
+let sessionsPollTimer = null;
+
+function renderIncognitoBadge() {
+  if (!els.incognitoHeaderBadge) return;
+  els.incognitoHeaderBadge.classList.toggle('hidden', !chatSettings.incognitoMode);
+}
+
 function switchTab(name) {
-  const isChat = name === 'chat';
-  if (isChat && chatSettingsDirty) {
-    saveChatSettings({ showIndicator: false });
+  const prevTab = activeTabName;
+  activeTabName = name === 'activity' || name === 'settings' ? name : 'chat';
+  if (prevTab === 'settings' && activeTabName !== 'settings') {
+    if (chatSettingsDirty) {
+      saveChatSettings({ showIndicator: false });
+    }
+    if (bridgeFormDirty) {
+      saveBridgeFormSettings({ showIndicator: false });
+    }
   }
-  if (isChat && bridgeFormDirty) {
-    saveBridgeFormSettings({ showIndicator: false });
-  }
+  const isChat = activeTabName === 'chat';
+  const isActivity = activeTabName === 'activity';
+  const isSettings = activeTabName === 'settings';
+
   els.tabChatBtn.classList.toggle('active', isChat);
-  els.tabSettingsBtn.classList.toggle('active', !isChat);
+  els.tabActivityBtn?.classList.toggle('active', isActivity);
+  els.tabSettingsBtn.classList.toggle('active', isSettings);
+
   els.chatTab.classList.toggle('active', isChat);
-  els.settingsTab.classList.toggle('active', !isChat);
+  els.activityTab?.classList.toggle('active', isActivity);
+  els.settingsTab.classList.toggle('active', isSettings);
   els.clearChatBtn.classList.toggle('hidden', !isChat);
+
+  if (isActivity) {
+    populateDispatchFormOptions();
+    refreshFleetSessions({ silent: false }).catch(() => {});
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -459,13 +536,58 @@ function renderTimeline() {
   if (messages.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty-state';
+    const voiceMode = resolveVoiceAuthMode({
+      authMode: chatSettings.authMode,
+      platformSession,
+      geminiApiKey: chatSettings.geminiApiKey,
+    });
+    const enabledBridges = bridgeRegistry.getEnabled();
+
     const h2 = document.createElement('h2');
-    h2.textContent = 'Pax Side Panel';
     const p = document.createElement('p');
-    p.textContent =
-      'Chat in text with MCP tools or tap Mic for pure Gemini Live voice. Your thread persists seamlessly across tabs and voice handoffs.';
-    empty.append(h2, p);
+
+    if (voiceMode === 'unconfigured' && enabledBridges.length === 0) {
+      h2.textContent = 'Welcome to Pax';
+      p.textContent =
+        'Start talking right away with Managed Cloud voice, or pair your computer via Pax Bridge for $0 unlimited local text, open-tab context, and coding agents.';
+      const doorActions = document.createElement('div');
+      doorActions.className = 'empty-door-actions';
+
+      const door1Btn = document.createElement('button');
+      door1Btn.type = 'button';
+      door1Btn.className = 'btn btn-primary btn-sm';
+      door1Btn.textContent = 'Sign In / Set Up Voice';
+      door1Btn.addEventListener('click', () => switchTab('settings'));
+
+      const door2Btn = document.createElement('button');
+      door2Btn.type = 'button';
+      door2Btn.className = 'btn btn-secondary btn-sm';
+      door2Btn.textContent = 'Pair Computer (Pax Bridge)';
+      door2Btn.addEventListener('click', () => {
+        switchTab('settings');
+        openAddBridgeForm({ mode: 'pair' });
+      });
+
+      doorActions.append(door1Btn, door2Btn);
+      empty.append(h2, p, doorActions);
+    } else {
+      h2.textContent = 'Pax Side Panel';
+      p.textContent =
+        enabledBridges.length > 0
+          ? 'Local Bridge text & agents are ready ($0 cloud usage). Tap Mic anytime for hands-free live voice.'
+          : 'Live voice is ready — tap Mic to talk, or pair a Pax Bridge anytime for $0 unlimited local text, tabs, and agents.';
+      empty.append(h2, p);
+    }
+
     els.timeline.appendChild(empty);
+    if (els.localHistoryStats) {
+      els.localHistoryStats.textContent = 'On-Device History: 0 messages';
+    }
+    if (els.quickPromptsBar) {
+      const showQuick =
+        Array.isArray(chatSettings.quickPrompts) && chatSettings.quickPrompts.length > 0;
+      els.quickPromptsBar.classList.toggle('hidden', !showQuick);
+    }
     return;
   }
 
@@ -585,7 +707,7 @@ function renderTimeline() {
     const meta = document.createElement('div');
     meta.className = 'msg-meta';
     const label = document.createElement('span');
-    label.textContent = `Pax • ${chatSettings.textModel || DEFAULT_TEXT_MODEL}`;
+    label.textContent = activeTextThinkingLabel || `Pax • ${chatSettings.textModel || DEFAULT_TEXT_MODEL}`;
     meta.appendChild(label);
 
     const bubble = document.createElement('div');
@@ -781,7 +903,10 @@ async function flushTurnsToBridgeMemory(explicitTurns = null) {
 // Multi-Bridge Registry & MCP Aggregator
 // ---------------------------------------------------------------------------
 const bridgeRegistry = new BridgeRegistry({
-  onChange: () => renderPairedBridgesList(),
+  onChange: () => {
+    renderPairedBridgesList();
+    renderTopBridgesStrip();
+  },
 });
 
 const mcpClient = new MultiBridgeMcpManager({
@@ -793,9 +918,11 @@ const mcpClient = new MultiBridgeMcpManager({
     lastMcpAggregateState = aggState;
     renderMcpStatus(aggState);
     renderPairedBridgesList();
+    renderTopBridgesStrip();
     syncChatStatusBanner();
     if (becameConnected) {
       flushTurnsToBridgeMemory().catch(() => {});
+      refreshFleetSessions({ silent: true }).catch(() => {});
     }
   },
   onBridgeMetadata: (id, meta) => {
@@ -817,12 +944,496 @@ const mcpClient = new MultiBridgeMcpManager({
       },
     });
     store.save();
+    refreshFleetSessions({ silent: true }).catch(() => {});
 
     if (liveClient.isActive) {
       liveClient.sendText(update.voiceText);
     }
   },
 });
+
+function isSessionMutatingTool(name) {
+  const n = String(name || '').toLowerCase();
+  return (
+    n.includes('dispatch_task') ||
+    n.includes('cancel_job') ||
+    n.includes('cancel_session') ||
+    n.includes('send_to_session') ||
+    n.includes('resume_session') ||
+    n.includes('spawn') ||
+    n.includes('room_manage')
+  );
+}
+
+function formatSessionElapsed(seconds) {
+  if (typeof seconds !== 'number' || !Number.isFinite(seconds) || seconds < 0) return '';
+  if (seconds < 60) return `${Math.round(seconds)}s`;
+  const mins = Math.floor(seconds / 60);
+  const rem = Math.round(seconds % 60);
+  return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+}
+
+function sessionStatusClass(status) {
+  const s = String(status || '').toLowerCase();
+  if (s === 'running' || s === 'queued' || s === 'pending') return 'session-status-running';
+  if (s === 'completed' || s === 'done') return 'session-status-done';
+  if (s === 'failed' || s === 'error') return 'session-status-error';
+  return 'session-status-muted';
+}
+
+function renderTopBridgesStrip() {
+  if (!els.topBridgesList) return;
+  els.topBridgesList.textContent = '';
+  const bridges = bridgeRegistry.getAll();
+  const liveById = new Map();
+  for (const item of lastMcpAggregateState?.bridges || []) {
+    liveById.set(item.id, item);
+  }
+
+  if (bridges.length === 0) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'bridge-micro-chip';
+    const dot = document.createElement('span');
+    dot.className = 'dot dot-disconnected';
+    const label = document.createElement('span');
+    label.textContent = 'Standalone';
+    btn.append(dot, label);
+    btn.addEventListener('click', () => {
+      switchTab('settings');
+      openAddBridgeForm({ mode: 'pair' });
+    });
+    els.topBridgesList.appendChild(btn);
+    return;
+  }
+
+  for (const bridge of bridges) {
+    const live = liveById.get(bridge.id);
+    const online = bridge.enabled && live?.status === 'connected';
+    const chip = document.createElement('button');
+    chip.type = 'button';
+    chip.className = `bridge-micro-chip${online ? ' is-online' : ''}`;
+    chip.title = `${bridge.name || bridge.id}: ${online ? 'connected' : bridge.enabled ? live?.status || 'offline' : 'disabled'}`;
+    const dot = document.createElement('span');
+    dot.className = `dot ${online ? 'dot-connected' : 'dot-disconnected'}`;
+    const name = document.createElement('span');
+    name.textContent = bridge.name || bridge.lastSeenBridgeName || 'Bridge';
+    chip.append(dot, name);
+    chip.addEventListener('click', () => switchTab('settings'));
+    els.topBridgesList.appendChild(chip);
+  }
+}
+
+function getCombinedFleetSessions() {
+  const combined = activeLocalChatSession
+    ? [activeLocalChatSession, ...fleetSessionsState.sessions]
+    : [...fleetSessionsState.sessions];
+  const runningCount = combined.filter(
+    (s) => s.status === 'running' || s.status === 'queued' || s.status === 'pending'
+  ).length;
+  return { sessions: combined, runningCount };
+}
+
+function renderSessionsUi() {
+  const { sessions, runningCount } = getCombinedFleetSessions();
+
+  // Header Activity tab running badge
+  if (els.activityTabBadge) {
+    els.activityTabBadge.textContent = String(runningCount);
+    els.activityTabBadge.classList.toggle('hidden', runningCount === 0);
+  }
+  if (els.activitySummaryText) {
+    els.activitySummaryText.textContent = `${runningCount} running · ${sessions.length} total`;
+  }
+
+  // Pinned top sessions strip in Chat tab
+  if (els.topSessionsSection && els.topSessionsList) {
+    const showTop = sessions.length > 0;
+    els.topSessionsSection.classList.toggle('hidden', !showTop);
+    if (els.topSessionsRunningBadge) {
+      els.topSessionsRunningBadge.textContent =
+        runningCount > 0 ? `${runningCount} running` : `${sessions.length}`;
+      els.topSessionsRunningBadge.classList.toggle('is-running', runningCount > 0);
+    }
+    if (els.toggleTopSessionsBtn) {
+      els.toggleTopSessionsBtn.setAttribute('aria-expanded', String(!topSessionsCollapsed));
+    }
+    if (els.topSessionsChevron) {
+      els.topSessionsChevron.textContent = topSessionsCollapsed ? '▸' : '▾';
+    }
+
+    els.topSessionsList.classList.toggle('hidden', topSessionsCollapsed);
+    els.topSessionsList.textContent = '';
+
+    for (const s of sessions.slice(0, 3)) {
+      const row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'top-session-row';
+
+      const dot = document.createElement('span');
+      dot.className = `dot ${
+        s.status === 'running'
+          ? 'dot-connecting'
+          : s.status === 'completed' || s.status === 'done'
+            ? 'dot-connected'
+            : s.status === 'failed' || s.status === 'error'
+              ? 'dot-error'
+              : 'dot-disconnected'
+      }`;
+
+      const textWrap = document.createElement('span');
+      textWrap.className = 'top-session-text';
+      const titleText = s.currentStep ? `${s.agent} · ${s.currentStep}` : `${s.agent} · ${s.title}`;
+      textWrap.textContent = titleText;
+
+      const pill = document.createElement('span');
+      pill.className = `session-status-pill ${sessionStatusClass(s.status)}`;
+      pill.textContent = s.status;
+
+      row.append(dot, textWrap, pill);
+      row.addEventListener('click', () => {
+        if (s.isSynthetic) return;
+        switchTab('activity');
+        openSessionDetail(s.bridgeId, s.jobId);
+      });
+      els.topSessionsList.appendChild(row);
+    }
+  }
+
+  // Activity tab full session list
+  if (els.activitySessionsList) {
+    els.activitySessionsList.textContent = '';
+    const filtered = sessions.filter((s) => {
+      if (activityFilter === 'running') {
+        return s.status === 'running' || s.status === 'queued' || s.status === 'pending';
+      }
+      if (activityFilter === 'done') {
+        return s.status !== 'running' && s.status !== 'queued' && s.status !== 'pending';
+      }
+      return true;
+    });
+
+    if (bridgeRegistry.getEnabled().length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'standalone-callout';
+      empty.innerHTML =
+        '<strong>No Paired Machines</strong><div class="field-hint">Pair a workstation Pax Bridge in Settings to run background coding, research, and fleet agents.</div>';
+      els.activitySessionsList.appendChild(empty);
+      return;
+    }
+
+    if (filtered.length === 0) {
+      const empty = document.createElement('div');
+      empty.className = 'field-hint';
+      empty.textContent =
+        activityFilter === 'running'
+          ? 'No sessions currently running. Dispatch a task or ask Pax in Chat/Voice.'
+          : 'No sessions recorded on paired bridges yet.';
+      els.activitySessionsList.appendChild(empty);
+      return;
+    }
+
+    for (const s of filtered) {
+      const card = document.createElement('div');
+      card.className = 'session-card';
+
+      const head = document.createElement('div');
+      head.className = 'session-card-head';
+      const title = document.createElement('strong');
+      title.className = 'session-card-agent';
+      title.textContent = `${s.agent} · ${s.bridgeName}${s.handle ? ` (${s.handle})` : ''}`;
+      const statusPill = document.createElement('span');
+      statusPill.className = `session-status-pill ${sessionStatusClass(s.status)}`;
+      statusPill.textContent = s.status;
+      head.append(title, statusPill);
+
+      const preview = document.createElement('div');
+      preview.className = 'session-card-preview';
+      preview.textContent = s.title;
+
+      card.append(head, preview);
+
+      if (s.currentStep) {
+        const step = document.createElement('div');
+        step.className = 'session-step-line';
+        step.textContent = s.currentStep;
+        card.appendChild(step);
+      } else if (s.summary) {
+        const sum = document.createElement('div');
+        sum.className = 'field-hint';
+        sum.textContent = s.summary;
+        card.appendChild(sum);
+      }
+
+      const foot = document.createElement('div');
+      foot.className = 'session-card-foot';
+      const meta = document.createElement('span');
+      meta.className = 'muted';
+      const elapsed = formatSessionElapsed(s.elapsedSeconds);
+      meta.textContent = [s.jobId.slice(0, 12), elapsed, s.branch].filter(Boolean).join(' · ');
+
+      const actions = document.createElement('div');
+      actions.className = 'card-header-actions';
+      if (!s.isSynthetic) {
+        const inspectBtn = document.createElement('button');
+        inspectBtn.type = 'button';
+        inspectBtn.className = 'btn-link';
+        inspectBtn.textContent = 'Inspect';
+        inspectBtn.addEventListener('click', () => openSessionDetail(s.bridgeId, s.jobId));
+        actions.appendChild(inspectBtn);
+
+        if (s.status === 'running') {
+          const cancelBtn = document.createElement('button');
+          cancelBtn.type = 'button';
+          cancelBtn.className = 'btn-link btn-link-danger';
+          cancelBtn.textContent = 'Cancel';
+          cancelBtn.addEventListener('click', () => cancelSessionFromList(s.bridgeId, s.jobId));
+          actions.appendChild(cancelBtn);
+        }
+      }
+
+      foot.append(meta, actions);
+      card.appendChild(foot);
+      els.activitySessionsList.appendChild(card);
+    }
+  }
+}
+
+function scheduleSessionsPoll() {
+  if (sessionsPollTimer !== null) {
+    clearTimeout(sessionsPollTimer);
+    sessionsPollTimer = null;
+  }
+  const hasBridges = bridgeRegistry.getEnabled().length > 0;
+  if (!hasBridges) return;
+  const { runningCount } = getCombinedFleetSessions();
+  const intervalMs =
+    runningCount > 0 ? 3000 : activeTabName === 'activity' ? 12000 : 30000;
+  sessionsPollTimer = setTimeout(() => {
+    sessionsPollTimer = null;
+    if (document.visibilityState === 'hidden') {
+      scheduleSessionsPoll();
+      return;
+    }
+    refreshFleetSessions({ silent: true }).catch(() => {});
+  }, intervalMs);
+}
+
+async function refreshFleetSessions({ silent = true } = {}) {
+  const enabledBridges = bridgeRegistry.getEnabled().filter((b) => b.httpUrl);
+  renderTopBridgesStrip();
+  if (enabledBridges.length === 0) {
+    fleetSessionsState = { sessions: [], runningCount: 0, totalCount: 0, loading: false, lastError: '' };
+    renderSessionsUi();
+    return;
+  }
+
+  fleetSessionsState.loading = true;
+  try {
+    const perBridge = await Promise.all(
+      enabledBridges.map(async (bridge) => {
+        try {
+          const authSigner =
+            bridge.authMode === 'ed25519'
+              ? createPaxRequestSigner(await ensureDeviceIdentity())
+              : null;
+          const res = await fetchBridgeSessions(bridge, {
+            limit: 20,
+            incognito: Boolean(chatSettings.incognitoMode),
+            authSigner,
+          });
+          return { bridge, sessions: res.sessions };
+        } catch {
+          return { bridge, sessions: [] };
+        }
+      })
+    );
+    const merged = mergeMultiBridgeSessions(perBridge);
+    fleetSessionsState = { ...merged, loading: false, lastError: '' };
+  } catch (err) {
+    fleetSessionsState.loading = false;
+    fleetSessionsState.lastError = err?.message || String(err);
+    if (!silent) {
+      showBanner(`Could not load sessions: ${fleetSessionsState.lastError}`, { level: 'warn' });
+    }
+  }
+
+  renderSessionsUi();
+  if (
+    selectedSessionRef &&
+    els.sessionDetailPanel &&
+    !els.sessionDetailPanel.classList.contains('hidden') &&
+    selectedSessionDetail?.status === 'running'
+  ) {
+    refreshSelectedSessionDetail({ silent: true }).catch(() => {});
+  }
+  scheduleSessionsPoll();
+}
+
+async function openSessionDetail(bridgeId, jobId) {
+  selectedSessionRef = { bridgeId, jobId };
+  els.sessionDetailPanel?.classList.remove('hidden');
+  await refreshSelectedSessionDetail({ silent: false });
+}
+
+async function refreshSelectedSessionDetail({ silent = false } = {}) {
+  if (!selectedSessionRef) return;
+  const bridge = bridgeRegistry.getById(selectedSessionRef.bridgeId);
+  if (!bridge) return;
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519'
+        ? createPaxRequestSigner(await ensureDeviceIdentity())
+        : null;
+    const detail = await fetchBridgeSessionDetail(bridge, selectedSessionRef.jobId, {
+      incognito: Boolean(chatSettings.incognitoMode),
+      authSigner,
+    });
+    selectedSessionDetail = detail;
+    if (!detail) return;
+    if (els.sessionDetailTitle) {
+      els.sessionDetailTitle.textContent = `${detail.agent} · ${detail.handle || detail.jobId.slice(0, 12)}`;
+    }
+    if (els.sessionDetailStatus) {
+      els.sessionDetailStatus.className = `session-status-pill ${sessionStatusClass(detail.status)}`;
+      els.sessionDetailStatus.textContent = detail.status;
+    }
+    if (els.sessionDetailMeta) {
+      const elapsed = formatSessionElapsed(detail.elapsedSeconds);
+      els.sessionDetailMeta.textContent = [
+        detail.bridgeName,
+        detail.jobId,
+        elapsed,
+        detail.workdir,
+        detail.branch,
+      ]
+        .filter(Boolean)
+        .join(' · ');
+    }
+    if (els.sessionDetailStep) {
+      els.sessionDetailStep.textContent = detail.currentStep || '';
+      els.sessionDetailStep.classList.toggle('hidden', !detail.currentStep);
+    }
+    if (els.cancelSessionDetailBtn) {
+      els.cancelSessionDetailBtn.classList.toggle('hidden', detail.status !== 'running');
+    }
+    if (els.sessionDetailOutput) {
+      els.sessionDetailOutput.textContent =
+        detail.rawOutput || detail.error || detail.summary || detail.title || '(No output yet)';
+    }
+  } catch (err) {
+    if (!silent && els.sessionDetailOutput) {
+      els.sessionDetailOutput.textContent = `Error loading session: ${err?.message || String(err)}`;
+    }
+  }
+}
+
+async function cancelSessionFromList(bridgeId, jobId) {
+  const bridge = bridgeRegistry.getById(bridgeId);
+  if (!bridge) return;
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519'
+        ? createPaxRequestSigner(await ensureDeviceIdentity())
+        : null;
+    await cancelBridgeSession(bridge, jobId, {
+      incognito: Boolean(chatSettings.incognitoMode),
+      authSigner,
+    });
+    await refreshFleetSessions({ silent: true });
+    if (selectedSessionRef?.jobId === jobId) {
+      await refreshSelectedSessionDetail({ silent: true });
+    }
+  } catch (err) {
+    showBanner(`Cancel failed: ${err?.message || String(err)}`, { level: 'error' });
+  }
+}
+
+async function populateDispatchFormOptions() {
+  if (!els.dispatchBridgeSelect) return;
+  const enabledBridges = bridgeRegistry.getEnabled().filter((b) => b.httpUrl);
+  const prevBridgeId = els.dispatchBridgeSelect.value;
+  els.dispatchBridgeSelect.textContent = '';
+  for (const bridge of enabledBridges) {
+    const opt = document.createElement('option');
+    opt.value = bridge.id;
+    opt.textContent = bridge.name || bridge.lastSeenBridgeName || bridge.id;
+    els.dispatchBridgeSelect.appendChild(opt);
+  }
+  if (prevBridgeId && enabledBridges.some((b) => b.id === prevBridgeId)) {
+    els.dispatchBridgeSelect.value = prevBridgeId;
+  }
+
+  const activeBridge = bridgeRegistry.getById(els.dispatchBridgeSelect.value) || enabledBridges[0];
+  if (!activeBridge || !els.dispatchAgentSelect) return;
+  try {
+    const authSigner =
+      activeBridge.authMode === 'ed25519'
+        ? createPaxRequestSigner(await ensureDeviceIdentity())
+        : null;
+    const agents = await fetchBridgeAgents(activeBridge, {
+      incognito: Boolean(chatSettings.incognitoMode),
+      authSigner,
+    });
+    const usable = agents.filter((a) => a && a.available !== false && a.name);
+    if (usable.length > 0) {
+      const prevAgent = els.dispatchAgentSelect.value;
+      els.dispatchAgentSelect.textContent = '';
+      for (const a of usable) {
+        const opt = document.createElement('option');
+        opt.value = a.name;
+        opt.textContent = a.label ? `${a.name} (${a.label})` : a.name;
+        els.dispatchAgentSelect.appendChild(opt);
+      }
+      if (prevAgent && usable.some((a) => a.name === prevAgent)) {
+        els.dispatchAgentSelect.value = prevAgent;
+      }
+    }
+  } catch {
+    // Keep default options when offline
+  }
+}
+
+async function handleDispatchJobSubmit() {
+  const bridge = bridgeRegistry.getById(els.dispatchBridgeSelect?.value || '');
+  const agent = els.dispatchAgentSelect?.value || 'hermes';
+  const workdir = els.dispatchWorkdirInput?.value?.trim() || '';
+  const prompt = els.dispatchPromptInput?.value?.trim() || '';
+
+  if (!bridge) {
+    setFormStatus(els.dispatchJobStatus, 'Pair and enable a Pax Bridge first.', 'err');
+    return;
+  }
+  if (!prompt) {
+    setFormStatus(els.dispatchJobStatus, 'Enter a task prompt to dispatch.', 'err');
+    return;
+  }
+
+  els.submitDispatchJobBtn.disabled = true;
+  setFormStatus(els.dispatchJobStatus, `Dispatching to ${agent} on ${bridge.name || 'Bridge'}...`, 'ok');
+  try {
+    const authSigner =
+      bridge.authMode === 'ed25519'
+        ? createPaxRequestSigner(await ensureDeviceIdentity())
+        : null;
+    const spawned = await dispatchBridgeJob(
+      bridge,
+      { agent, prompt, workdir },
+      { incognito: Boolean(chatSettings.incognitoMode), authSigner }
+    );
+    els.dispatchPromptInput.value = '';
+    els.dispatchJobForm?.classList.add('hidden');
+    setFormStatus(els.dispatchJobStatus, '', '');
+    await refreshFleetSessions({ silent: true });
+    if (spawned?.jobId) {
+      await openSessionDetail(bridge.id, spawned.jobId);
+    }
+  } catch (err) {
+    setFormStatus(els.dispatchJobStatus, err?.message || String(err), 'err');
+  } finally {
+    els.submitDispatchJobBtn.disabled = false;
+  }
+}
 
 function renderMcpStatus(aggState) {
   const state = aggState || mcpClient.getAggregateState();
@@ -1508,6 +2119,9 @@ const liveClient = new GeminiLiveClient({
         isError: result.isError,
       });
       store.save();
+      if (isSessionMutatingTool(name)) {
+        refreshFleetSessions({ silent: true }).catch(() => {});
+      }
       return result;
     } catch (err) {
       const errMsg = err?.message || String(err);
@@ -1834,41 +2448,89 @@ async function handleSendMessage() {
           : null;
 
       let streamingMsg = null;
-      const bridgeRes = await streamBridgeChat({
-        httpUrl: targetBridge.httpUrl,
-        token: targetBridge.authMode === 'bearer' ? targetBridge.token : '',
-        authSigner,
-        message: text,
-        threadId: store.sessionId,
-        conversationId: bridgeConversationIds.get(targetBridge.id) || undefined,
-        context: contextParts.join('\n\n'),
-        history: priorBridgeHistory,
-        incognito: Boolean(chatSettings.incognitoMode),
-        signal: textAbortController.signal,
-        onTool: (evt) => {
-          store.addMessage({
-            role: 'tool',
-            mode: 'text',
-            toolName: `${evt.agent || 'local'}:step`,
-            toolArgs: { step: evt.step },
-            status: 'done',
-          });
-          renderTimeline();
-        },
-        onDelta: (_piece, fullSoFar) => {
-          if (!streamingMsg) {
-            streamingMsg = store.addMessage({
-              role: 'assistant',
+      const bridgeDisplayName =
+        targetBridge.name || targetBridge.lastSeenBridgeName || 'Bridge';
+      activeTextThinkingLabel = `Pax • Local (${bridgeDisplayName})`;
+      activeLocalChatSession = {
+        jobId: `chat_${Date.now()}`,
+        handle: 'live-chat',
+        agent: 'local',
+        title: text.slice(0, 120),
+        status: 'running',
+        elapsedSeconds: 0,
+        currentStep: `Streaming on ${bridgeDisplayName}...`,
+        stepsCompleted: 0,
+        summary: '',
+        rawOutput: '',
+        error: '',
+        workdir: '',
+        branch: '',
+        links: [],
+        bridgeId: targetBridge.id,
+        bridgeName: bridgeDisplayName,
+        isSynthetic: true,
+      };
+      renderSessionsUi();
+      renderTimeline();
+
+      let bridgeRes;
+      try {
+        bridgeRes = await streamBridgeChat({
+          httpUrl: targetBridge.httpUrl,
+          token: targetBridge.authMode === 'bearer' ? targetBridge.token : '',
+          authSigner,
+          message: text,
+          threadId: store.sessionId,
+          conversationId: bridgeConversationIds.get(targetBridge.id) || undefined,
+          context: contextParts.join('\n\n'),
+          history: priorBridgeHistory,
+          incognito: Boolean(chatSettings.incognitoMode),
+          signal: textAbortController.signal,
+          onMeta: (meta) => {
+            if (meta?.agent) {
+              activeTextThinkingLabel = `Pax • Local (${meta.agent})`;
+              if (activeLocalChatSession) {
+                activeLocalChatSession.agent = meta.agent;
+                renderSessionsUi();
+              }
+              renderTimeline();
+            }
+          },
+          onTool: (evt) => {
+            if (activeLocalChatSession && evt?.step) {
+              activeLocalChatSession.agent = evt.agent || activeLocalChatSession.agent;
+              activeLocalChatSession.currentStep = String(evt.step);
+              renderSessionsUi();
+            }
+            store.addMessage({
+              role: 'tool',
               mode: 'text',
-              text: fullSoFar,
-              synced: true,
+              toolName: `${evt.agent || 'local'}:step`,
+              toolArgs: { step: evt.step },
+              status: 'done',
             });
-          } else {
-            store.updateMessage(streamingMsg.id, { text: fullSoFar });
-          }
-          renderTimeline();
-        },
-      });
+            renderTimeline();
+          },
+          onDelta: (_piece, fullSoFar) => {
+            if (!streamingMsg) {
+              streamingMsg = store.addMessage({
+                role: 'assistant',
+                mode: 'text',
+                text: fullSoFar,
+                synced: true,
+              });
+            } else {
+              store.updateMessage(streamingMsg.id, { text: fullSoFar });
+            }
+            renderTimeline();
+          },
+        });
+      } finally {
+        activeLocalChatSession = null;
+        activeTextThinkingLabel = '';
+        renderSessionsUi();
+        refreshFleetSessions({ silent: true }).catch(() => {});
+      }
 
       if (bridgeRes.ok) {
         handledByBridge = true;
@@ -1931,6 +2593,9 @@ async function handleSendMessage() {
               isError: toolRes.isError,
             });
             store.save();
+            if (isSessionMutatingTool(name)) {
+              refreshFleetSessions({ silent: true }).catch(() => {});
+            }
             return toolRes;
           } catch (err) {
             const errMsg = err?.message || String(err);
@@ -2155,6 +2820,7 @@ async function loadChatSettings() {
   if (els.themeSelect) els.themeSelect.value = chatSettings.theme;
 
   applyTheme(chatSettings.theme);
+  renderIncognitoBadge();
   renderAuthModeTabs();
   renderQuickPrompts();
 
@@ -2216,6 +2882,7 @@ async function saveChatSettings({ showIndicator = true } = {}) {
 
   vadGate.setEnabled(chatSettings.clientVadEnabled);
   applyTheme(chatSettings.theme);
+  renderIncognitoBadge();
 
   await writeCredentialKey(CHAT_SETTINGS_STORAGE_KEY, chatSettings, { forceSync: true });
   if (showIndicator) {
@@ -3377,10 +4044,72 @@ function handleExportDiagnostics() {
 // Event Wiring (strict MV3 CSP — zero inline handlers)
 // ---------------------------------------------------------------------------
 els.tabChatBtn.addEventListener('click', () => switchTab('chat'));
+els.tabActivityBtn?.addEventListener('click', () => switchTab('activity'));
 els.tabSettingsBtn.addEventListener('click', () => switchTab('settings'));
 els.routePill?.addEventListener('click', () => switchTab('settings'));
 els.mcpPill.addEventListener('click', () => switchTab('settings'));
 els.wsPill.addEventListener('click', () => switchTab('settings'));
+
+els.topPairBridgeBtn?.addEventListener('click', () => {
+  switchTab('settings');
+  openAddBridgeForm({ mode: 'pair' });
+});
+els.toggleTopSessionsBtn?.addEventListener('click', () => {
+  topSessionsCollapsed = !topSessionsCollapsed;
+  renderSessionsUi();
+});
+els.openActivityFromTopBtn?.addEventListener('click', () => switchTab('activity'));
+
+els.refreshSessionsBtn?.addEventListener('click', () => refreshFleetSessions({ silent: false }));
+els.toggleDispatchFormBtn?.addEventListener('click', () => {
+  const opening = els.dispatchJobForm?.classList.contains('hidden');
+  els.dispatchJobForm?.classList.toggle('hidden');
+  if (opening) {
+    populateDispatchFormOptions();
+    els.dispatchPromptInput?.focus();
+  }
+});
+els.cancelDispatchFormBtn?.addEventListener('click', () => {
+  els.dispatchJobForm?.classList.add('hidden');
+});
+els.dispatchBridgeSelect?.addEventListener('change', () => populateDispatchFormOptions());
+els.submitDispatchJobBtn?.addEventListener('click', () => handleDispatchJobSubmit());
+
+for (const filterBtn of [
+  els.activityFilterAllBtn,
+  els.activityFilterRunningBtn,
+  els.activityFilterDoneBtn,
+]) {
+  filterBtn?.addEventListener('click', () => {
+    activityFilter = filterBtn.getAttribute('data-filter') || 'all';
+    for (const b of [
+      els.activityFilterAllBtn,
+      els.activityFilterRunningBtn,
+      els.activityFilterDoneBtn,
+    ]) {
+      b?.classList.toggle('active', b === filterBtn);
+    }
+    renderSessionsUi();
+  });
+}
+
+els.closeSessionDetailBtn?.addEventListener('click', () => {
+  selectedSessionRef = null;
+  selectedSessionDetail = null;
+  els.sessionDetailPanel?.classList.add('hidden');
+});
+els.refreshSessionDetailBtn?.addEventListener('click', () => refreshSelectedSessionDetail({ silent: false }));
+els.copySessionOutputBtn?.addEventListener('click', () => {
+  const txt = els.sessionDetailOutput?.textContent || '';
+  if (txt) {
+    navigator.clipboard?.writeText(txt).catch(() => {});
+  }
+});
+els.cancelSessionDetailBtn?.addEventListener('click', () => {
+  if (selectedSessionRef) {
+    cancelSessionFromList(selectedSessionRef.bridgeId, selectedSessionRef.jobId);
+  }
+});
 
 els.authModeManagedBtn?.addEventListener('click', () => {
   chatSettings.authMode = 'managed';
@@ -3711,6 +4440,10 @@ window.addEventListener('beforeunload', () => {
     clearTimeout(bgPortReconnectTimer);
     bgPortReconnectTimer = null;
   }
+  if (sessionsPollTimer !== null) {
+    clearTimeout(sessionsPollTimer);
+    sessionsPollTimer = null;
+  }
   if (isPickingElement) {
     sendBgAction('stopElementPicker').catch(() => {});
   }
@@ -3744,7 +4477,9 @@ window.addEventListener('beforeunload', () => {
   }
   if (state) renderBridgeState(state);
   renderPairedBridgesList();
+  renderTopBridgesStrip();
   await syncMcpConfigAndConnect();
+  refreshFleetSessions({ silent: true }).catch(() => {});
   syncChatStatusBanner();
   renderCredentialSyncStatus().catch(() => {});
   const tabRes = await sendBgAction('getActiveTab').catch(() => null);

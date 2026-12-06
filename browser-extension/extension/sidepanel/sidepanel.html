@@ -12,7 +12,10 @@
         <div class="topbar-left">
           <span id="headerOrb" class="header-orb orb-idle" title="Voice status"></span>
           <div class="brand-wrap">
-            <h1>Pax</h1>
+            <div class="brand-title-row">
+              <h1>Pax</h1>
+              <span id="incognitoHeaderBadge" class="incognito-pill hidden" title="Incognito Mode active — zero Bridge memory reads/writes">INCOGNITO</span>
+            </div>
             <div class="status-pills">
               <span class="status-pill" id="routePill" title="Active text &amp; coding execution route">
                 <span id="routeDot" class="dot dot-disconnected"></span>
@@ -33,6 +36,10 @@
         <div class="topbar-right">
           <nav class="tab-switcher" aria-label="Side panel sections">
             <button id="tabChatBtn" class="tab-btn active" type="button">Chat</button>
+            <button id="tabActivityBtn" class="tab-btn" type="button">
+              <span>Activity</span>
+              <span id="activityTabBadge" class="tab-count-badge hidden">0</span>
+            </button>
             <button id="tabSettingsBtn" class="tab-btn" type="button">Settings</button>
           </nav>
           <button id="clearChatBtn" class="icon-btn" type="button" title="Clear conversation">
@@ -43,6 +50,34 @@
 
       <!-- CHAT TAB -->
       <main id="chatTab" class="tab-panel active">
+        <!-- Pinned Top Bridges & Active Sessions Strip (matches Android/iOS parity) -->
+        <section id="sessionsTopBar" class="sessions-top-bar" aria-label="Connected bridges and active sessions">
+          <div class="top-bridges-row">
+            <span class="strip-kicker">BRIDGES</span>
+            <div id="topBridgesList" class="top-bridges-list"></div>
+            <button id="topPairBridgeBtn" class="strip-plus-btn" type="button" title="Pair a Pax Bridge">+</button>
+          </div>
+          <div id="topSessionsSection" class="top-sessions-section hidden">
+            <div class="top-sessions-head">
+              <button
+                id="toggleTopSessionsBtn"
+                class="top-sessions-toggle"
+                type="button"
+                aria-expanded="true"
+                aria-controls="topSessionsList"
+              >
+                <span class="strip-kicker">SESSIONS</span>
+                <span id="topSessionsRunningBadge" class="running-count-pill">0</span>
+                <span id="topSessionsChevron" class="strip-chevron" aria-hidden="true">▾</span>
+              </button>
+              <button id="openActivityFromTopBtn" class="btn-link strip-open-link" type="button">
+                Activity
+              </button>
+            </div>
+            <div id="topSessionsList" class="top-sessions-list"></div>
+          </div>
+        </section>
+
         <div id="chatBanner" class="banner hidden"></div>
 
         <section id="timeline" class="timeline" aria-live="polite"></section>
@@ -147,6 +182,80 @@
             </div>
           </div>
         </footer>
+      </main>
+
+      <!-- ACTIVITY / SESSIONS TAB -->
+      <main id="activityTab" class="tab-panel settings-panel">
+        <section class="card">
+          <div class="card-header">
+            <div class="bridge-title-row">
+              <h2>Active Sessions &amp; Jobs</h2>
+              <span id="activitySummaryText" class="sub">0 running</span>
+            </div>
+            <div class="card-header-actions">
+              <button id="toggleDispatchFormBtn" class="btn btn-primary btn-sm" type="button">+ Dispatch</button>
+              <button id="refreshSessionsBtn" class="btn-link" type="button">Refresh</button>
+            </div>
+          </div>
+
+          <div id="dispatchJobForm" class="add-bridge-panel hidden">
+            <div class="add-bridge-header">
+              <strong>Dispatch Background Task</strong>
+              <button id="cancelDispatchFormBtn" class="btn-link" type="button">Cancel</button>
+            </div>
+            <div class="field-row">
+              <div class="field">
+                <label for="dispatchBridgeSelect">Target Bridge</label>
+                <select id="dispatchBridgeSelect"></select>
+              </div>
+              <div class="field">
+                <label for="dispatchAgentSelect">Agent</label>
+                <select id="dispatchAgentSelect">
+                  <option value="hermes">hermes</option>
+                  <option value="agy">agy</option>
+                </select>
+              </div>
+            </div>
+            <div class="field">
+              <label for="dispatchWorkdirInput">Working Directory <span class="muted">(optional)</span></label>
+              <input id="dispatchWorkdirInput" type="text" placeholder="/path/to/repo (optional)" autocomplete="off" />
+            </div>
+            <div class="field">
+              <label for="dispatchPromptInput">Task Prompt</label>
+              <textarea id="dispatchPromptInput" rows="3" placeholder="Describe the task to run on your paired computer..."></textarea>
+            </div>
+            <div id="dispatchJobStatus" class="field-hint hidden"></div>
+            <div class="actions">
+              <button id="submitDispatchJobBtn" class="btn btn-primary btn-sm" type="button">Dispatch Task</button>
+            </div>
+          </div>
+
+          <div class="mode-tabs" id="activityFilterTabs" role="tablist" aria-label="Filter sessions">
+            <button id="activityFilterAllBtn" class="mode-tab active" type="button" data-filter="all">All</button>
+            <button id="activityFilterRunningBtn" class="mode-tab" type="button" data-filter="running">Running</button>
+            <button id="activityFilterDoneBtn" class="mode-tab" type="button" data-filter="done">Completed</button>
+          </div>
+
+          <div id="activitySessionsList" class="sessions-list"></div>
+        </section>
+
+        <section id="sessionDetailPanel" class="card hidden" aria-label="Session details">
+          <div class="card-header">
+            <div class="bridge-title-row">
+              <h2 id="sessionDetailTitle">Session</h2>
+              <span id="sessionDetailStatus" class="session-status-pill">running</span>
+            </div>
+            <button id="closeSessionDetailBtn" class="btn-link" type="button">Close</button>
+          </div>
+          <div id="sessionDetailMeta" class="field-hint"></div>
+          <div id="sessionDetailStep" class="session-step-line hidden"></div>
+          <div class="actions">
+            <button id="refreshSessionDetailBtn" class="btn btn-secondary btn-sm" type="button">Refresh</button>
+            <button id="copySessionOutputBtn" class="btn btn-secondary btn-sm" type="button">Copy Output</button>
+            <button id="cancelSessionDetailBtn" class="btn btn-danger btn-sm hidden" type="button">Cancel Session</button>
+          </div>
+          <pre id="sessionDetailOutput" class="session-output-pre"></pre>
+        </section>
       </main>
 
       <!-- UNIFIED v5 SETTINGS TAB -->
