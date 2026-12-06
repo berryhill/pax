@@ -111,6 +111,7 @@ export async function streamBridgeChat({
   conversationId = undefined,
   context = '',
   history = [],
+  attachments = [],
   incognito = false,
   signal = undefined,
   onMeta = null,
@@ -123,6 +124,12 @@ export async function streamBridgeChat({
     return { ok: false, fallbackRecommended: true, error: 'Bridge URL not configured' };
   }
 
+  const cleanAttachments = Array.isArray(attachments)
+    ? attachments
+        .map((a) => (typeof a === 'string' ? { id: a.trim() } : a && a.id ? { id: String(a.id).trim() } : null))
+        .filter((a) => a && a.id)
+    : [];
+
   const url = `${base}/api/v1/chat/stream`;
   const payload = {
     message: String(message || '').trim(),
@@ -131,6 +138,7 @@ export async function streamBridgeChat({
     ...(conversationId ? { conversation_id: conversationId } : {}),
     ...(context ? { context } : {}),
     ...(Array.isArray(history) && history.length > 0 ? { history } : {}),
+    ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
     source: 'chrome',
   };
   const body = JSON.stringify(payload);
@@ -526,16 +534,24 @@ export async function cancelBridgeSession(
 
 export async function dispatchBridgeJob(
   bridge,
-  { agent = 'hermes', prompt, workdir = '', skills = null },
+  { agent = 'hermes', prompt = '', workdir = '', skills = null, attachments = [] },
   { incognito = false, authSigner = null, fetchImpl = null } = {}
 ) {
+  const cleanAttachments = Array.isArray(attachments)
+    ? attachments
+        .map((a) => (typeof a === 'string' ? { id: a.trim() } : a && a.id ? { id: String(a.id).trim() } : null))
+        .filter((a) => a && a.id)
+    : [];
   const cleanPrompt = String(prompt || '').trim();
-  if (!cleanPrompt) throw new Error('Prompt is required');
+  if (!cleanPrompt && cleanAttachments.length === 0) {
+    throw new Error('Prompt or attachment is required');
+  }
   const payload = {
     agent: String(agent || 'hermes').trim() || 'hermes',
     prompt: cleanPrompt,
     ...(workdir && String(workdir).trim() ? { workdir: String(workdir).trim() } : {}),
     ...(Array.isArray(skills) && skills.length > 0 ? { skills } : {}),
+    ...(cleanAttachments.length > 0 ? { attachments: cleanAttachments } : {}),
   };
   const data = await bridgeJsonRequest(bridge, {
     method: 'POST',
@@ -547,6 +563,82 @@ export async function dispatchBridgeJob(
   });
   const raw = data?.session || data?.job || data;
   return normalizeBridgeSession(raw, bridge);
+}
+
+/**
+ * Upload an arbitrary binary/text/image attachment to a paired Bridge (`POST /api/v1/attachments`).
+ * Signs the raw bytes with Ed25519 (or Bearer) and includes SHA-256 verification when WebCrypto is available.
+ */
+export async function uploadBridgeAttachment(
+  bridge,
+  { bytes, filename = 'attachment.bin', mimeType = 'application/octet-stream', ephemeral = false },
+  { incognito = false, authSigner = null, fetchImpl = null } = {}
+) {
+  const base = String(bridge?.httpUrl || '').replace(/\/+$/, '');
+  if (!base) throw new Error('Bridge URL not configured');
+  const rawBytes = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes || 0);
+  if (rawBytes.byteLength === 0) throw new Error('Attachment body is empty');
+
+  const query = new URLSearchParams();
+  if (ephemeral || incognito) query.set('ephemeral', 'true');
+  const qs = query.toString();
+  const url = `${base}/api/v1/attachments${qs ? `?${qs}` : ''}`;
+
+  let sha256Hex = '';
+  if (globalThis.crypto?.subtle?.digest) {
+    try {
+      const digest = await globalThis.crypto.subtle.digest('SHA-256', rawBytes);
+      sha256Hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    } catch {
+      sha256Hex = '';
+    }
+  }
+
+  const headers = await buildBridgeHeaders({
+    method: 'POST',
+    url,
+    body: rawBytes,
+    token: bridge?.authMode === 'bearer' ? bridge.token || '' : '',
+    authSigner: bridge?.authMode === 'ed25519' ? authSigner : null,
+    incognito: Boolean(incognito),
+    extra: {
+      'Content-Type': String(mimeType || 'application/octet-stream').split(';')[0].trim() || 'application/octet-stream',
+      'X-Pax-Filename': encodeURIComponent(String(filename || 'attachment.bin')),
+      ...(sha256Hex ? { 'X-Pax-Sha256': sha256Hex } : {}),
+      Accept: 'application/json',
+    },
+  });
+
+  const res = await invokeFetch(fetchImpl, url, {
+    method: 'POST',
+    headers,
+    body: rawBytes,
+  });
+  const text = await res.text();
+  let data = {};
+  try {
+    data = text ? JSON.parse(text) : {};
+  } catch {
+    data = { raw: text };
+  }
+  if (!res.ok) {
+    const err = new Error(data?.detail || data?.error || `Attachment upload failed (HTTP ${res.status})`);
+    err.status = res.status;
+    throw err;
+  }
+  return data;
+}
+
+export function deleteBridgeAttachment(bridge, attachmentId, opts = {}) {
+  const cleanId = String(attachmentId || '').trim();
+  if (!cleanId) throw new Error('Attachment ID is required');
+  return bridgeJsonRequest(bridge, {
+    method: 'DELETE',
+    path: `/api/v1/attachments/${encodeURIComponent(cleanId)}`,
+    ...opts,
+  });
 }
 
 export async function fetchBridgeAgents(

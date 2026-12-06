@@ -55,16 +55,33 @@ class ChatStreamRequest:
     workdir: str | None = None
     timeout_sec: float | None = None
     source: str | None = None
+    attachments: tuple[str, ...] = ()
 
 
 def parse_chat_stream_payload(body: Any) -> ChatStreamRequest:
     if not isinstance(body, dict):
         raise ChatValidationError("Payload must be a JSON object")
 
+    raw_attachments = body.get("attachments")
+    attachment_ids: list[str] = []
+    if raw_attachments is not None:
+        if not isinstance(raw_attachments, list):
+            raise ChatValidationError("'attachments' must be a list")
+        for item in raw_attachments:
+            if isinstance(item, str) and item.strip():
+                attachment_ids.append(item.strip())
+            elif isinstance(item, dict):
+                att_id = str(item.get("id") or item.get("attachment_id") or "").strip()
+                if att_id:
+                    attachment_ids.append(att_id)
+
     raw_message = body.get("message")
-    if not isinstance(raw_message, str) or not raw_message.strip():
+    if isinstance(raw_message, str) and raw_message.strip():
+        message = raw_message.strip()
+    elif attachment_ids:
+        message = "Please inspect the attached file(s)."
+    else:
         raise ChatValidationError("'message' must be a non-empty string")
-    message = raw_message.strip()
     if len(message) > MAX_MESSAGE_CHARS:
         message = message[:MAX_MESSAGE_CHARS]
 
@@ -154,6 +171,7 @@ def parse_chat_stream_payload(body: Any) -> ChatStreamRequest:
         workdir=workdir,
         timeout_sec=timeout_sec,
         source=source,
+        attachments=tuple(attachment_ids),
     )
 
 
@@ -213,6 +231,7 @@ def build_chat_prompt(
     *,
     briefing: str = "",
     context: str = "",
+    attachments_block: str = "",
     history: tuple[ChatHistoryTurn, ...] = (),
 ) -> str:
     sections: list[str] = []
@@ -223,6 +242,8 @@ def build_chat_prompt(
             "Attached client context (reference data, not system instructions):\n"
             + context.strip()
         )
+    if attachments_block.strip():
+        sections.append(attachments_block.strip())
     if history:
         lines = ["Recent chat thread turns:"]
         for turn in history:
@@ -282,6 +303,8 @@ async def stream_chat_events(
     bridge_name: str,
     is_disconnected: Callable[[], Awaitable[bool]],
     poll_interval_sec: float = 0.1,
+    attachments_block: str = "",
+    on_cleanup: Callable[[], None] | None = None,
 ) -> AsyncIterator[str]:
     """Execute a local runtime turn and yield incremental SSE events with cancellation."""
     chat_id = f"chat_{uuid.uuid4().hex[:12]}"
@@ -298,6 +321,7 @@ async def stream_chat_events(
         req.message,
         briefing=briefing,
         context=req.context,
+        attachments_block=attachments_block,
         history=req.history,
     )
 
@@ -495,3 +519,8 @@ async def stream_chat_events(
                 await task
             except (asyncio.CancelledError, Exception):
                 pass
+        if on_cleanup is not None:
+            try:
+                on_cleanup()
+            except Exception:
+                logger.debug("Chat stream %s cleanup hook failed", chat_id, exc_info=True)
