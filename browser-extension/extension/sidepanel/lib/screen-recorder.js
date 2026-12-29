@@ -1,9 +1,11 @@
 /**
- * Screen / window / tab recording controller for the Pax Chrome Side Panel.
+ * Screen / window / tab recording controller with microphone voice narration
+ * for the Pax Chrome Side Panel.
  *
- * Uses standard `navigator.mediaDevices.getDisplayMedia()` + `MediaRecorder`
+ * Uses standard `navigator.mediaDevices.getDisplayMedia()` + optional
+ * `getUserMedia({ audio })` mixed via Web Audio `AudioContext` + `MediaRecorder`
  * (zero additional Chrome manifest permissions required) to capture compact
- * WebM recordings that plug straight into the Pax attachment pipeline
+ * narrated WebM recordings that plug straight into the Pax attachment pipeline
  * (25 MB local Bridge upload or 15 MB Cloud BYOK inline multimodal input).
  */
 
@@ -83,6 +85,18 @@ function isUserCancelledCaptureError(err) {
   );
 }
 
+function isMicPermissionError(err) {
+  const name = String(err?.name || '');
+  const message = String(err?.message || '').toLowerCase();
+  return (
+    name === 'NotAllowedError' ||
+    name === 'PermissionDeniedError' ||
+    name === 'SecurityError' ||
+    message.includes('permission denied') ||
+    message.includes('permission dismissed')
+  );
+}
+
 function computeAutoStopBytes(maxBytes, headroomBytes) {
   const limit = Math.max(1, Number(maxBytes) || DEFAULT_MAX_RECORDING_BYTES);
   const headroom =
@@ -119,10 +133,23 @@ async function concatChunksToBytes(chunks, mimeType) {
   return { blob: null, bytes };
 }
 
+function stopTracksOf(stream) {
+  if (!stream || typeof stream.getTracks !== 'function') return;
+  for (const track of stream.getTracks()) {
+    try {
+      track?.stop?.();
+    } catch {
+      // Ignore track cleanup errors
+    }
+  }
+}
+
 export class ScreenRecorder {
   constructor({
     mediaDevices = null,
     MediaRecorderCtor = null,
+    AudioContextCtor = null,
+    MediaStreamCtor = null,
     maxBytes = DEFAULT_MAX_RECORDING_BYTES,
     autoStopHeadroomBytes = DEFAULT_AUTO_STOP_HEADROOM_BYTES,
     maxDurationMs = DEFAULT_MAX_RECORDING_DURATION_MS,
@@ -141,6 +168,8 @@ export class ScreenRecorder {
   } = {}) {
     this._mediaDevices = mediaDevices;
     this._MediaRecorderCtor = MediaRecorderCtor;
+    this._AudioContextCtor = AudioContextCtor;
+    this._MediaStreamCtor = MediaStreamCtor;
     this.maxBytes = Math.max(1, Number(maxBytes) || DEFAULT_MAX_RECORDING_BYTES);
     this.autoStopBytes = computeAutoStopBytes(this.maxBytes, autoStopHeadroomBytes);
     this.maxDurationMs = Math.max(1000, Number(maxDurationMs) || DEFAULT_MAX_RECORDING_DURATION_MS);
@@ -160,6 +189,14 @@ export class ScreenRecorder {
     this.state = 'idle'; // 'idle' | 'starting' | 'recording' | 'stopping'
     this.target = 'chat';
     this._stream = null;
+    this._micStream = null;
+    this._micTrack = null;
+    this._micGainNode = null;
+    this._audioContext = null;
+    this._recordingStream = null;
+    this._micStatus = 'off'; // 'active' | 'muted' | 'off' | 'permission_required' | 'unavailable'
+    this._micMuted = false;
+    this._micError = '';
     this._recorder = null;
     this._chunks = [];
     this._bytesRecorded = 0;
@@ -184,6 +221,18 @@ export class ScreenRecorder {
     return this.state !== 'idle';
   }
 
+  get micActive() {
+    return Boolean(this._micTrack);
+  }
+
+  get micMuted() {
+    return this._micMuted;
+  }
+
+  get micStatus() {
+    return this._micStatus;
+  }
+
   getElapsedMs() {
     if (!this._startedAt) return 0;
     return Math.max(0, this._now() - this._startedAt);
@@ -197,7 +246,37 @@ export class ScreenRecorder {
       bytesRecorded: this._bytesRecorded,
       maxBytes: this.maxBytes,
       mimeType: this._mimeType,
+      micActive: Boolean(this._micTrack),
+      micMuted: this._micMuted,
+      micStatus: this._micStatus,
+      micError: this._micError,
     };
+  }
+
+  setMicMuted(muted) {
+    if (!this._micTrack) return false;
+    const nextMuted = Boolean(muted);
+    this._micMuted = nextMuted;
+    try {
+      this._micTrack.enabled = !nextMuted;
+    } catch {
+      // Ignore track toggle errors
+    }
+    if (this._micGainNode?.gain) {
+      try {
+        this._micGainNode.gain.value = nextMuted ? 0 : 1;
+      } catch {
+        // Ignore gain errors
+      }
+    }
+    this._micStatus = nextMuted ? 'muted' : 'active';
+    this._emitProgress();
+    return this._micMuted;
+  }
+
+  toggleMicMuted() {
+    if (!this._micTrack) return false;
+    return this.setMicMuted(!this._micMuted);
   }
 
   _setState(nextState) {
@@ -243,16 +322,27 @@ export class ScreenRecorder {
 
   _stopStreamTracks() {
     this._detachTrackListener();
-    if (this._stream && typeof this._stream.getTracks === 'function') {
-      for (const track of this._stream.getTracks()) {
-        try {
-          track?.stop?.();
-        } catch {
-          // Ignore track cleanup errors
+    stopTracksOf(this._stream);
+    stopTracksOf(this._micStream);
+    if (this._audioContext) {
+      try {
+        const res = this._audioContext.close?.();
+        if (res && typeof res.catch === 'function') {
+          res.catch(() => {});
         }
+      } catch {
+        // Ignore AudioContext cleanup errors
       }
     }
     this._stream = null;
+    this._micStream = null;
+    this._micTrack = null;
+    this._micGainNode = null;
+    this._audioContext = null;
+    this._recordingStream = null;
+    this._micMuted = false;
+    this._micStatus = 'off';
+    this._micError = '';
   }
 
   _createMediaRecorder(stream, preferredMime) {
@@ -324,7 +414,117 @@ export class ScreenRecorder {
     }
   }
 
-  async start({ target = 'chat', includeAudio = true, filenamePrefix = 'screen-recording' } = {}) {
+  async _acquireMicStream() {
+    const md = this._mediaDevices || globalThis.navigator?.mediaDevices;
+    if (!md || typeof md.getUserMedia !== 'function') {
+      return { stream: null, status: 'unavailable', error: 'Microphone capture is unavailable.' };
+    }
+    try {
+      const stream = await md.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        },
+        video: false,
+      });
+      const audioTracks = typeof stream?.getAudioTracks === 'function' ? stream.getAudioTracks() : [];
+      if (audioTracks.length === 0) {
+        stopTracksOf(stream);
+        return { stream: null, status: 'unavailable', error: 'No microphone audio track returned.' };
+      }
+      return { stream, track: audioTracks[0], status: 'active', error: '' };
+    } catch (err) {
+      const status = isMicPermissionError(err) ? 'permission_required' : 'unavailable';
+      return {
+        stream: null,
+        track: null,
+        status,
+        error: err?.message || String(err || 'Microphone unavailable'),
+      };
+    }
+  }
+
+  _buildStreamFromTracks(tracks) {
+    const StreamCtor = this._MediaStreamCtor || globalThis.MediaStream;
+    if (typeof StreamCtor === 'function') {
+      return new StreamCtor(tracks);
+    }
+    return {
+      getTracks: () => tracks.slice(),
+      getVideoTracks: () => tracks.filter((t) => t?.kind === 'video'),
+      getAudioTracks: () => tracks.filter((t) => t?.kind === 'audio'),
+    };
+  }
+
+  _composeRecordingStream(displayStream, micStream) {
+    const videoTracks = typeof displayStream.getVideoTracks === 'function' ? displayStream.getVideoTracks() : [];
+    const displayAudioTracks =
+      typeof displayStream.getAudioTracks === 'function' ? displayStream.getAudioTracks() : [];
+    const micAudioTracks =
+      micStream && typeof micStream.getAudioTracks === 'function' ? micStream.getAudioTracks() : [];
+
+    if (micAudioTracks.length === 0) {
+      return displayStream;
+    }
+
+    if (displayAudioTracks.length === 0) {
+      return this._buildStreamFromTracks([...videoTracks, ...micAudioTracks]);
+    }
+
+    // Both tab/system audio AND microphone narration exist: mix into one clean WebM audio track
+    const AudioCtx =
+      this._AudioContextCtor || globalThis.AudioContext || globalThis.webkitAudioContext;
+    if (typeof AudioCtx === 'function') {
+      try {
+        const audioCtx = new AudioCtx();
+        if (audioCtx.state === 'suspended' && typeof audioCtx.resume === 'function') {
+          try {
+            const resumeRes = audioCtx.resume();
+            if (resumeRes && typeof resumeRes.catch === 'function') {
+              resumeRes.catch(() => {});
+            }
+          } catch {
+            // Ignore resume errors
+          }
+        }
+        const dest = audioCtx.createMediaStreamDestination();
+        const displayAudioStream = this._buildStreamFromTracks(displayAudioTracks);
+        const displaySrc = audioCtx.createMediaStreamSource(displayAudioStream);
+        displaySrc.connect(dest);
+
+        const micSrc = audioCtx.createMediaStreamSource(micStream);
+        const micGain = typeof audioCtx.createGain === 'function' ? audioCtx.createGain() : null;
+        if (micGain) {
+          micGain.gain.value = this._micMuted ? 0 : 1;
+          micSrc.connect(micGain);
+          micGain.connect(dest);
+          this._micGainNode = micGain;
+        } else {
+          micSrc.connect(dest);
+        }
+
+        const mixedAudioTracks =
+          typeof dest.stream?.getAudioTracks === 'function' ? dest.stream.getAudioTracks() : [];
+        if (mixedAudioTracks.length > 0) {
+          this._audioContext = audioCtx;
+          return this._buildStreamFromTracks([...videoTracks, ...mixedAudioTracks]);
+        }
+        audioCtx.close?.();
+      } catch {
+        // Fall through to mic-priority stream if Web Audio mixing fails
+      }
+    }
+
+    return this._buildStreamFromTracks([...videoTracks, ...micAudioTracks]);
+  }
+
+  async start({
+    target = 'chat',
+    includeAudio = true,
+    includeMic = true,
+    filenamePrefix = 'screen-recording',
+  } = {}) {
     if (this.state !== 'idle') {
       throw new Error('A screen recording is already in progress.');
     }
@@ -342,6 +542,9 @@ export class ScreenRecorder {
     this._stopReason = 'user';
     this._cancelled = false;
     this._finalized = false;
+    this._micMuted = false;
+    this._micStatus = 'off';
+    this._micError = '';
     this._stopPromise = null;
     this._resolveStop = null;
     this._rejectStop = null;
@@ -358,15 +561,7 @@ export class ScreenRecorder {
 
     // In case cancel() was called while waiting for the browser picker
     if (this._cancelled) {
-      if (typeof stream?.getTracks === 'function') {
-        for (const t of stream.getTracks()) {
-          try {
-            t?.stop?.();
-          } catch {
-            // ignore
-          }
-        }
-      }
+      stopTracksOf(stream);
       this._setState('idle');
       const cancelErr = new Error('Screen sharing was cancelled.');
       cancelErr.code = 'cancelled';
@@ -374,11 +569,31 @@ export class ScreenRecorder {
     }
 
     this._stream = stream;
+
+    if (includeMic) {
+      const micResult = await this._acquireMicStream();
+      if (this._cancelled) {
+        stopTracksOf(micResult.stream);
+        this._stopStreamTracks();
+        this._setState('idle');
+        const cancelErr = new Error('Screen sharing was cancelled.');
+        cancelErr.code = 'cancelled';
+        throw cancelErr;
+      }
+      this._micStream = micResult.stream || null;
+      this._micTrack = micResult.track || null;
+      this._micStatus = micResult.status || 'off';
+      this._micError = micResult.error || '';
+    }
+
+    const recordingStream = this._composeRecordingStream(stream, this._micStream);
+    this._recordingStream = recordingStream;
+
     const preferredMime = selectBestRecordingMimeType(Ctor);
 
     let recorder;
     try {
-      recorder = this._createMediaRecorder(stream, preferredMime);
+      recorder = this._createMediaRecorder(recordingStream, preferredMime);
     } catch (err) {
       this._stopStreamTracks();
       this._setState('idle');
@@ -458,6 +673,9 @@ export class ScreenRecorder {
       target: this.target,
       mimeType: this._mimeType,
       startedAt: this._startedAt,
+      micActive: Boolean(this._micTrack),
+      micStatus: this._micStatus,
+      micError: this._micError,
     };
   }
 
@@ -552,6 +770,7 @@ export class ScreenRecorder {
     const target = this.target;
     const cancelled = this._cancelled;
     const prefix = this._filenamePrefix || 'screen-recording';
+    const hasMicAudio = Boolean(this._micTrack);
 
     this._chunks = [];
     this._recorder = null;
@@ -598,6 +817,7 @@ export class ScreenRecorder {
       durationMs,
       stopReason,
       target,
+      hasMicAudio,
     };
 
     if (typeof resolveStop === 'function') {

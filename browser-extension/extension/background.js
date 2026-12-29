@@ -10,6 +10,7 @@ import {
   normalizePickedElement,
   probeFrameworkMetadataInMainWorld,
 } from './lib/element-picker.js';
+import { injectPageAnnotatorController } from './lib/page-annotator.js';
 import {
   BRIDGE_SETTINGS_STORAGE_KEY,
   detectChangedCredentialKeysFromSync,
@@ -56,10 +57,11 @@ commandRouter = createCommandRouter({ cdpManager, eventForwarder });
 const uiPorts = new Set();
 const UI_PORT_NAMES = new Set(['pax-sidepanel', 'pax-popup']);
 
-// Element picker runtime state (in-memory; buffered if triggered while sidepanel is opening)
+// Element picker & page annotator runtime state (in-memory)
 let activePickerTabId = null;
 let pendingPickedElements = [];
 let pendingPickerError = null;
+let activeAnnotatorTabId = null;
 
 function configureSidePanelBehavior() {
   if (chrome.sidePanel?.setPanelBehavior) {
@@ -149,6 +151,116 @@ function broadcastPickerState() {
   });
 }
 
+function broadcastAnnotatorState() {
+  broadcastToUiPorts({
+    type: 'annotatorState',
+    active: activeAnnotatorTabId !== null,
+    tabId: activeAnnotatorTabId,
+  });
+}
+
+async function stopAnnotatorOnTab(tabId) {
+  if (tabId == null) return;
+  try {
+    await chrome.scripting.executeScript({
+      target: { tabId },
+      world: 'ISOLATED',
+      func: injectPageAnnotatorController,
+      args: ['stop'],
+    });
+  } catch {
+    // Tab may have navigated, closed, or been restricted
+  }
+}
+
+async function controlPageAnnotator(mode = 'toggle', { tabId = null } = {}) {
+  if (mode === 'stop') {
+    const prevTabId = activeAnnotatorTabId;
+    activeAnnotatorTabId = null;
+    if (prevTabId !== null) {
+      await stopAnnotatorOnTab(prevTabId);
+    }
+    broadcastAnnotatorState();
+    return { ok: true, active: false, tabId: null };
+  }
+
+  if (mode === 'clear') {
+    if (activeAnnotatorTabId !== null) {
+      try {
+        await chrome.scripting.executeScript({
+          target: { tabId: activeAnnotatorTabId },
+          world: 'ISOLATED',
+          func: injectPageAnnotatorController,
+          args: ['clear'],
+        });
+      } catch {
+        // Ignore stale tab
+      }
+    }
+    return { ok: true, active: activeAnnotatorTabId !== null, tabId: activeAnnotatorTabId };
+  }
+
+  const tab = await resolvePickerTargetTab(tabId);
+  if (!tab || tab.id == null) {
+    return { ok: false, active: false, error: 'No active browser tab found.' };
+  }
+
+  if (mode === 'toggle' && activeAnnotatorTabId === tab.id) {
+    activeAnnotatorTabId = null;
+    await stopAnnotatorOnTab(tab.id);
+    broadcastAnnotatorState();
+    return { ok: true, active: false, tabId: null };
+  }
+
+  if (!isInspectableTabUrl(tab.url)) {
+    if (activeAnnotatorTabId !== null) {
+      const prev = activeAnnotatorTabId;
+      activeAnnotatorTabId = null;
+      await stopAnnotatorOnTab(prev);
+      broadcastAnnotatorState();
+    }
+    return {
+      ok: false,
+      active: false,
+      error: 'Drawing overlay works on http(s) pages only (Chrome restricts chrome:// and extension pages).',
+    };
+  }
+
+  // Ensure element picker is cleanly dismissed before activating drawing overlay
+  if (activePickerTabId !== null) {
+    const prevPicker = activePickerTabId;
+    activePickerTabId = null;
+    await stopPickerOnTab(prevPicker);
+    broadcastPickerState();
+  }
+
+  if (activeAnnotatorTabId !== null && activeAnnotatorTabId !== tab.id) {
+    await stopAnnotatorOnTab(activeAnnotatorTabId);
+    activeAnnotatorTabId = null;
+  }
+
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      world: 'ISOLATED',
+      func: injectPageAnnotatorController,
+      args: [mode === 'toggle' ? 'toggle' : 'start'],
+    });
+    const active = Boolean(results?.[0]?.result?.active);
+    activeAnnotatorTabId = active ? tab.id : null;
+    broadcastAnnotatorState();
+    return { ok: true, active, tabId: activeAnnotatorTabId };
+  } catch (err) {
+    activeAnnotatorTabId = null;
+    broadcastAnnotatorState();
+    return {
+      ok: false,
+      active: false,
+      error: `Cannot activate drawing overlay on this page (${err?.message || 'restricted page'}).`,
+    };
+  }
+}
+
 async function stopPickerOnTab(tabId) {
   if (tabId == null) return;
   try {
@@ -209,6 +321,13 @@ async function controlElementPicker(mode = 'toggle', { tabId = null } = {}) {
       active: false,
       error: 'Element picker works on http(s) pages only (Chrome restricts chrome:// and extension pages).',
     };
+  }
+
+  if (activeAnnotatorTabId !== null) {
+    const prevAnnotator = activeAnnotatorTabId;
+    activeAnnotatorTabId = null;
+    await stopAnnotatorOnTab(prevAnnotator);
+    broadcastAnnotatorState();
   }
 
   if (activePickerTabId !== null && activePickerTabId !== tab.id) {
@@ -352,6 +471,10 @@ if (chrome.tabs?.onRemoved) {
       activePickerTabId = null;
       broadcastPickerState();
     }
+    if (tabId === activeAnnotatorTabId) {
+      activeAnnotatorTabId = null;
+      broadcastAnnotatorState();
+    }
   });
 }
 
@@ -360,6 +483,10 @@ if (chrome.tabs?.onUpdated) {
     if (tabId === activePickerTabId && changeInfo.status === 'loading') {
       activePickerTabId = null;
       broadcastPickerState();
+    }
+    if (tabId === activeAnnotatorTabId && changeInfo.status === 'loading') {
+      activeAnnotatorTabId = null;
+      broadcastAnnotatorState();
     }
     if (tab?.active && (changeInfo.title || changeInfo.url || changeInfo.status === 'complete')) {
       broadcastActiveTab();
@@ -388,6 +515,11 @@ chrome.runtime.onConnect.addListener((port) => {
         type: 'pickerState',
         active: activePickerTabId !== null,
         tabId: activePickerTabId,
+      });
+      port.postMessage({
+        type: 'annotatorState',
+        active: activeAnnotatorTabId !== null,
+        tabId: activeAnnotatorTabId,
       });
       if (pendingPickerError) {
         const errText = pendingPickerError;
@@ -478,6 +610,22 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         if (activePickerTabId === sender?.tab?.id || sender?.tab == null) {
           activePickerTabId = null;
           broadcastPickerState();
+        }
+        return { ok: true, active: false };
+      case 'startPageAnnotator':
+        return await controlPageAnnotator('start', { tabId: message.tabId ?? null });
+      case 'stopPageAnnotator':
+        return await controlPageAnnotator('stop');
+      case 'togglePageAnnotator':
+        return await controlPageAnnotator('toggle', { tabId: message.tabId ?? null });
+      case 'clearPageAnnotator':
+        return await controlPageAnnotator('clear');
+      case 'getPageAnnotatorState':
+        return { active: activeAnnotatorTabId !== null, tabId: activeAnnotatorTabId };
+      case 'pageAnnotatorClosed':
+        if (activeAnnotatorTabId === sender?.tab?.id || sender?.tab == null) {
+          activeAnnotatorTabId = null;
+          broadcastAnnotatorState();
         }
         return { ok: true, active: false };
       case 'micPermissionGranted':

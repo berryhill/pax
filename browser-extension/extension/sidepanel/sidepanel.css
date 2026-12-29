@@ -2357,6 +2357,7 @@ html[data-theme="light"] .drop-zone-overlay {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
   gap: 8px;
   flex-shrink: 0;
 }
@@ -2411,8 +2412,19 @@ html[data-theme="light"] .drop-zone-overlay {
 .recording-strip-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  flex-wrap: wrap;
+  gap: 5px;
   flex-shrink: 0;
+}
+
+.btn-rec-active {
+  background: var(--pax-accent-tint);
+  border-color: var(--pax-accent-border);
+  color: var(--pax-accent);
+}
+
+.btn-rec-muted {
+  opacity: 0.78;
 }
 
 .context-chip-record[aria-pressed="true"] {
@@ -2425,6 +2437,17 @@ html[data-theme="light"] .drop-zone-overlay {
   background: var(--pax-danger);
   box-shadow: 0 0 8px rgba(248, 113, 113, 0.8);
   animation: pax-rec-pulse 1.2s ease-in-out infinite;
+}
+
+.context-chip-draw[aria-pressed="true"] {
+  background: var(--pax-accent-tint);
+  border-color: var(--pax-accent-border);
+  color: var(--pax-accent);
+}
+
+.context-chip-draw[aria-pressed="true"] .chip-dot {
+  background: var(--pax-accent);
+  box-shadow: 0 0 8px rgba(56, 189, 248, 0.8);
 }
 
 .staged-att-thumb-wrap {
