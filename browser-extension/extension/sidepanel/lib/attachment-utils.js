@@ -34,6 +34,10 @@ export function isImageMime(mimeType) {
   return typeof mimeType === 'string' && mimeType.toLowerCase().startsWith('image/');
 }
 
+export function isVideoMime(mimeType) {
+  return typeof mimeType === 'string' && mimeType.toLowerCase().startsWith('video/');
+}
+
 export function isGeminiInlineMime(mimeType) {
   if (typeof mimeType !== 'string' || !mimeType.trim()) return false;
   const clean = mimeType.split(';')[0].trim().toLowerCase();
@@ -209,6 +213,87 @@ async function renderScaledImage(bytes, mimeType, { maxDim = 160, quality = 0.72
 }
 
 /**
+ * Render a compact JPEG poster thumbnail from the first frame of a video blob in browser environments.
+ * Safely returns null in non-DOM test environments or if decoding times out.
+ */
+async function renderVideoPosterThumbnail(
+  bytes,
+  mimeType,
+  { maxDim = 160, quality = 0.72, timeoutMs = 1500 } = {}
+) {
+  if (!isVideoMime(mimeType)) return null;
+  if (
+    typeof document === 'undefined' ||
+    typeof Blob === 'undefined' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function'
+  ) {
+    return null;
+  }
+
+  let objectUrl = '';
+  let video = null;
+  try {
+    const blob = new Blob([bytes], { type: mimeType });
+    objectUrl = URL.createObjectURL(blob);
+    video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+    video.preload = 'auto';
+    video.src = objectUrl;
+
+    await new Promise((resolve, reject) => {
+      let settled = false;
+      const done = (err) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (err) reject(err);
+        else resolve();
+      };
+      const timer = setTimeout(() => done(new Error('video poster timeout')), timeoutMs);
+      video.addEventListener('loadeddata', () => done(null), { once: true });
+      video.addEventListener('error', () => done(new Error('video poster load error')), { once: true });
+    });
+
+    const vw = video.videoWidth || 0;
+    const vh = video.videoHeight || 0;
+    if (vw <= 0 || vh <= 0) return null;
+
+    const scale = Math.min(1, maxDim / Math.max(vw, vh));
+    const targetW = Math.max(1, Math.round(vw * scale));
+    const targetH = Math.max(1, Math.round(vh * scale));
+    const canvas = document.createElement('canvas');
+    canvas.width = targetW;
+    canvas.height = targetH;
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.drawImage(video, 0, 0, targetW, targetH);
+    const dataUrl = canvas.toDataURL('image/jpeg', quality);
+    return dataUrl && dataUrl.startsWith('data:image/') ? dataUrl : null;
+  } catch {
+    return null;
+  } finally {
+    try {
+      if (video) {
+        video.pause();
+        video.removeAttribute('src');
+        video.load();
+      }
+    } catch {
+      // Ignore cleanup errors
+    }
+    if (objectUrl) {
+      try {
+        URL.revokeObjectURL(objectUrl);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
+}
+
+/**
  * Convert a File/Blob or raw Uint8Array into a staged attachment object ready for UI preview & send.
  */
 export async function buildStagedAttachment({
@@ -216,6 +301,7 @@ export async function buildStagedAttachment({
   bytes = null,
   name = '',
   mimeType = '',
+  durationMs = null,
   maxBytes = MAX_ATTACHMENT_BYTES,
 }) {
   let rawBytes = bytes instanceof Uint8Array ? bytes : null;
@@ -250,7 +336,14 @@ export async function buildStagedAttachment({
     } else if (rawBytes.byteLength <= 64 * 1024) {
       thumbDataUrl = `data:${resolvedMime};base64,${bytesToBase64(rawBytes)}`;
     }
+  } else if (isVideoMime(resolvedMime)) {
+    thumbDataUrl = (await renderVideoPosterThumbnail(rawBytes, resolvedMime)) || '';
   }
+
+  const cleanDurationMs =
+    typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs > 0
+      ? Math.round(durationMs)
+      : null;
 
   const id = `stage_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
   return {
@@ -261,6 +354,8 @@ export async function buildStagedAttachment({
     bytes: rawBytes,
     thumbDataUrl,
     isImage: isImageMime(resolvedMime),
+    isVideo: isVideoMime(resolvedMime),
+    ...(cleanDurationMs !== null ? { durationMs: cleanDurationMs } : {}),
   };
 }
 
@@ -285,11 +380,19 @@ export async function buildStagedAttachmentFromDataUrl(dataUrl, { name = '' } = 
  * Strip heavy binary bytes so persisted conversation history stays well under Chrome storage quotas.
  */
 export function toPersistedAttachmentSummary(attachment) {
+  const cleanDurationMs =
+    typeof attachment?.durationMs === 'number' &&
+    Number.isFinite(attachment.durationMs) &&
+    attachment.durationMs > 0
+      ? Math.round(attachment.durationMs)
+      : null;
   return {
     name: String(attachment?.name || 'attachment'),
     mimeType: String(attachment?.mimeType || 'application/octet-stream'),
     sizeBytes: Number(attachment?.sizeBytes || 0),
     isImage: Boolean(attachment?.isImage || isImageMime(attachment?.mimeType)),
+    isVideo: Boolean(attachment?.isVideo || isVideoMime(attachment?.mimeType)),
+    ...(cleanDurationMs !== null ? { durationMs: cleanDurationMs } : {}),
     ...(attachment?.thumbDataUrl && attachment.thumbDataUrl.length <= 28_000
       ? { thumbDataUrl: attachment.thumbDataUrl }
       : {}),

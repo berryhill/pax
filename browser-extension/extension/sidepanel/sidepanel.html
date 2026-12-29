@@ -48,6 +48,21 @@
         </div>
       </header>
 
+      <!-- Global Screen Recording Strip (visible across Chat & Activity tabs while active) -->
+      <section id="recordingStrip" class="recording-strip hidden" aria-live="polite" aria-label="Screen recording in progress">
+        <div class="recording-strip-left">
+          <span class="rec-dot" aria-hidden="true"></span>
+          <div class="recording-strip-meta">
+            <div id="recordingStateLabel" class="recording-state-label">Recording screen...</div>
+            <div id="recordingMetaLabel" class="recording-meta-sub">00:00 · 0 B / 25.0 MB</div>
+          </div>
+        </div>
+        <div class="recording-strip-actions">
+          <button id="cancelRecordingBtn" class="btn btn-secondary btn-sm" type="button">Cancel</button>
+          <button id="stopRecordingBtn" class="btn btn-danger btn-sm" type="button">Stop &amp; attach</button>
+        </div>
+      </section>
+
       <!-- CHAT TAB -->
       <main id="chatTab" class="tab-panel active">
         <div id="dropZoneOverlay" class="drop-zone-overlay hidden" aria-hidden="true">
@@ -127,6 +142,16 @@
               <span id="pickElementLabel" class="chip-prefix">Pick element</span>
             </button>
             <button
+              id="recordScreenChipBtn"
+              class="context-chip context-chip-record"
+              type="button"
+              aria-pressed="false"
+              title="Record your screen, a window, or a tab directly into Pax context (WebM)"
+            >
+              <span class="chip-dot"></span>
+              <span id="recordScreenChipLabel" class="chip-prefix">Record screen</span>
+            </button>
+            <button
               id="syncChatGptBtn"
               class="context-chip context-chip-chatgpt hidden"
               type="button"
@@ -181,6 +206,9 @@
                 </button>
                 <button id="captureTabMenuBtn" class="attach-menu-item" type="button" role="menuitem">
                   Capture visible tab
+                </button>
+                <button id="recordScreenMenuBtn" class="attach-menu-item" type="button" role="menuitem">
+                  Record screen / tab
                 </button>
               </div>
               <input id="fileUploadInput" type="file" multiple class="hidden" aria-hidden="true" />
@@ -265,7 +293,10 @@
               <textarea id="dispatchPromptInput" rows="3" placeholder="Describe the task to run on your paired computer (paste screenshots/files too)..."></textarea>
             </div>
             <div class="dispatch-attach-row">
-              <button id="dispatchAttachBtn" class="btn btn-secondary btn-sm" type="button">+ Attach files</button>
+              <div class="dispatch-attach-actions">
+                <button id="dispatchAttachBtn" class="btn btn-secondary btn-sm" type="button">+ Attach files</button>
+                <button id="dispatchRecordScreenBtn" class="btn btn-secondary btn-sm" type="button">Record screen</button>
+              </div>
               <input id="dispatchFileInput" type="file" multiple class="hidden" aria-hidden="true" />
               <div id="dispatchAttachmentsList" class="staged-attachments-list"></div>
             </div>

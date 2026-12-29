@@ -100,6 +100,8 @@ import {
   uploadBridgeAttachment,
 } from './lib/bridge-chat-client.js';
 import {
+  MAX_ATTACHMENT_BYTES,
+  MAX_CLOUD_INLINE_BYTES,
   MAX_STAGED_ATTACHMENTS,
   buildCloudAttachmentParts,
   buildStagedAttachment,
@@ -107,9 +109,14 @@ import {
   extractFilesFromClipboard,
   extractFilesFromDataTransfer,
   formatBytes,
+  isVideoMime,
   prepareLiveImageFrame,
   toPersistedAttachmentSummary,
 } from './lib/attachment-utils.js';
+import {
+  ScreenRecorder,
+  formatRecordingDuration,
+} from './lib/screen-recorder.js';
 import { MicCapture, PcmPlaybackQueue } from './audio/audio-io.js';
 
 const TEXT_MODELS_CACHE_KEY = 'paxAvailableTextModels';
@@ -199,6 +206,7 @@ const els = {
   dispatchWorkdirInput: document.getElementById('dispatchWorkdirInput'),
   dispatchPromptInput: document.getElementById('dispatchPromptInput'),
   dispatchAttachBtn: document.getElementById('dispatchAttachBtn'),
+  dispatchRecordScreenBtn: document.getElementById('dispatchRecordScreenBtn'),
   dispatchFileInput: document.getElementById('dispatchFileInput'),
   dispatchAttachmentsList: document.getElementById('dispatchAttachmentsList'),
   dispatchJobStatus: document.getElementById('dispatchJobStatus'),
@@ -229,10 +237,18 @@ const els = {
   muteVoiceBtn: document.getElementById('muteVoiceBtn'),
   endVoiceBtn: document.getElementById('endVoiceBtn'),
 
+  recordingStrip: document.getElementById('recordingStrip'),
+  recordingStateLabel: document.getElementById('recordingStateLabel'),
+  recordingMetaLabel: document.getElementById('recordingMetaLabel'),
+  cancelRecordingBtn: document.getElementById('cancelRecordingBtn'),
+  stopRecordingBtn: document.getElementById('stopRecordingBtn'),
+
   includeTabBtn: document.getElementById('includeTabBtn'),
   activeTabLabel: document.getElementById('activeTabLabel'),
   pickElementBtn: document.getElementById('pickElementBtn'),
   pickElementLabel: document.getElementById('pickElementLabel'),
+  recordScreenChipBtn: document.getElementById('recordScreenChipBtn'),
+  recordScreenChipLabel: document.getElementById('recordScreenChipLabel'),
   pickedElementsBar: document.getElementById('pickedElementsBar'),
   pickedElementsList: document.getElementById('pickedElementsList'),
   clearPickedElementsBtn: document.getElementById('clearPickedElementsBtn'),
@@ -246,6 +262,7 @@ const els = {
   attachMenu: document.getElementById('attachMenu'),
   attachFilesMenuBtn: document.getElementById('attachFilesMenuBtn'),
   captureTabMenuBtn: document.getElementById('captureTabMenuBtn'),
+  recordScreenMenuBtn: document.getElementById('recordScreenMenuBtn'),
   fileUploadInput: document.getElementById('fileUploadInput'),
   chatInput: document.getElementById('chatInput'),
   voiceBtn: document.getElementById('voiceBtn'),
@@ -538,12 +555,26 @@ function renderAttachmentTray(listEl, items, onRemove) {
     chip.className = 'staged-att-chip';
     chip.title = `${att.name} (${att.mimeType}, ${formatBytes(att.sizeBytes)})`;
 
-    if (att.isImage && att.thumbDataUrl) {
-      const img = document.createElement('img');
-      img.className = 'staged-att-thumb';
-      img.src = att.thumbDataUrl;
-      img.alt = att.name;
-      chip.appendChild(img);
+    if ((att.isImage || att.isVideo) && att.thumbDataUrl) {
+      if (att.isVideo) {
+        const thumbWrap = document.createElement('span');
+        thumbWrap.className = 'staged-att-thumb-wrap';
+        const img = document.createElement('img');
+        img.className = 'staged-att-thumb';
+        img.src = att.thumbDataUrl;
+        img.alt = att.name;
+        const badge = document.createElement('span');
+        badge.className = 'staged-att-video-tag';
+        badge.textContent = 'VID';
+        thumbWrap.append(img, badge);
+        chip.appendChild(thumbWrap);
+      } else {
+        const img = document.createElement('img');
+        img.className = 'staged-att-thumb';
+        img.src = att.thumbDataUrl;
+        img.alt = att.name;
+        chip.appendChild(img);
+      }
     } else {
       const icon = document.createElement('span');
       icon.className = 'staged-att-icon';
@@ -558,7 +589,9 @@ function renderAttachmentTray(listEl, items, onRemove) {
     nameSpan.textContent = att.name;
     const sizeSpan = document.createElement('span');
     sizeSpan.className = 'staged-att-size';
-    sizeSpan.textContent = formatBytes(att.sizeBytes);
+    sizeSpan.textContent = att.durationMs
+      ? `${formatRecordingDuration(att.durationMs)} · ${formatBytes(att.sizeBytes)}`
+      : formatBytes(att.sizeBytes);
     meta.append(nameSpan, sizeSpan);
 
     const removeBtn = document.createElement('button');
@@ -646,6 +679,166 @@ async function captureVisibleTabScreenshot() {
       `Could not capture tab screenshot: ${err?.message || String(err)} (chrome:// pages cannot be captured).`,
       { level: 'warn' }
     );
+  }
+}
+
+function updateRecordingUi(progress = screenRecorder.getProgress()) {
+  const state = progress?.state || screenRecorder.state;
+  const isActive = state !== 'idle';
+  const isRecording = state === 'recording';
+  const isStarting = state === 'starting';
+  const isStopping = state === 'stopping';
+  const target = progress?.target || screenRecorder.target || 'chat';
+  const elapsedLabel = formatRecordingDuration(progress?.elapsedMs || 0);
+  const sizeLabel = formatBytes(progress?.bytesRecorded || 0);
+  const maxLabel = formatBytes(progress?.maxBytes || MAX_ATTACHMENT_BYTES);
+
+  if (els.recordingStrip) {
+    els.recordingStrip.classList.toggle('hidden', !isActive);
+  }
+  if (els.recordingStateLabel) {
+    if (isStarting) {
+      els.recordingStateLabel.textContent = 'Choose screen, window, or tab...';
+    } else if (isStopping) {
+      els.recordingStateLabel.textContent = 'Finalizing recording...';
+    } else {
+      els.recordingStateLabel.textContent =
+        target === 'dispatch' ? 'Recording for Dispatch...' : 'Recording screen...';
+    }
+  }
+  if (els.recordingMetaLabel) {
+    els.recordingMetaLabel.textContent = isStarting
+      ? 'Waiting for Chrome screen picker...'
+      : `${elapsedLabel} · ${sizeLabel} / ${maxLabel}`;
+  }
+  if (els.stopRecordingBtn) {
+    els.stopRecordingBtn.disabled = isStarting || isStopping;
+  }
+  if (els.recordScreenChipBtn) {
+    els.recordScreenChipBtn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+  }
+  if (els.recordScreenChipLabel) {
+    if (isRecording) {
+      els.recordScreenChipLabel.textContent = `Stop ${elapsedLabel}`;
+    } else if (isStarting) {
+      els.recordScreenChipLabel.textContent = 'Choosing...';
+    } else if (isStopping) {
+      els.recordScreenChipLabel.textContent = 'Saving...';
+    } else {
+      els.recordScreenChipLabel.textContent = 'Record screen';
+    }
+  }
+  if (els.recordScreenMenuBtn) {
+    els.recordScreenMenuBtn.textContent = isRecording
+      ? 'Stop recording & attach'
+      : 'Record screen / tab';
+  }
+  if (els.dispatchRecordScreenBtn) {
+    els.dispatchRecordScreenBtn.textContent =
+      isRecording && target === 'dispatch' ? `Stop (${elapsedLabel})` : 'Record screen';
+  }
+}
+
+async function handleCompletedScreenRecording(recording) {
+  if (!recording) return;
+  const target = recording.target === 'dispatch' ? 'dispatch' : 'chat';
+  const list = target === 'dispatch' ? dispatchAttachments : stagedAttachments;
+  if (list.length >= MAX_STAGED_ATTACHMENTS) {
+    const msg = `Up to ${MAX_STAGED_ATTACHMENTS} files can be attached per message.`;
+    if (target === 'dispatch') setFormStatus(els.dispatchJobStatus, msg, 'err');
+    else showBanner(msg, { level: 'warn' });
+    return;
+  }
+
+  try {
+    const staged = await buildStagedAttachment({
+      bytes: recording.bytes,
+      name: recording.name,
+      mimeType: recording.mimeType,
+      durationMs: recording.durationMs,
+    });
+    list.push(staged);
+    if (target === 'dispatch') {
+      renderDispatchAttachments();
+      if (recording.stopReason === 'size_limit') {
+        setFormStatus(
+          els.dispatchJobStatus,
+          `Recording reached the ${formatBytes(MAX_ATTACHMENT_BYTES)} cap and was attached (${staged.name}).`,
+          'ok'
+        );
+      } else {
+        setFormStatus(
+          els.dispatchJobStatus,
+          `Attached ${staged.name} (${formatBytes(staged.sizeBytes)}).`,
+          'ok'
+        );
+      }
+      els.dispatchPromptInput?.focus();
+      return;
+    }
+
+    renderStagedAttachments();
+    const activeRoute = updateTextRouteStatus();
+    if (recording.stopReason === 'size_limit') {
+      showBanner(
+        `Screen recording reached the ${formatBytes(MAX_ATTACHMENT_BYTES)} limit and was attached automatically (${staged.name}).`,
+        { level: 'warn' }
+      );
+    } else if (recording.stopReason === 'duration_limit') {
+      showBanner(
+        `Screen recording reached the 5-minute limit and was attached automatically (${staged.name}).`,
+        { level: 'warn' }
+      );
+    } else if (activeRoute.route === 'cloud' && staged.sizeBytes > MAX_CLOUD_INLINE_BYTES) {
+      showBanner(
+        `${staged.name} (${formatBytes(staged.sizeBytes)}) exceeds the ${formatBytes(MAX_CLOUD_INLINE_BYTES)} Cloud inline limit — pair a Pax Bridge for clips up to ${formatBytes(MAX_ATTACHMENT_BYTES)} or record a shorter clip.`,
+        { level: 'warn' }
+      );
+    }
+    els.chatInput?.focus();
+  } catch (err) {
+    const msg = `Could not stage screen recording: ${err?.message || String(err)}`;
+    if (target === 'dispatch') setFormStatus(els.dispatchJobStatus, msg, 'err');
+    else showBanner(msg, { level: 'warn' });
+  }
+}
+
+const screenRecorder = new ScreenRecorder({
+  onStateChange: (_state, progress) => updateRecordingUi(progress),
+  onProgress: (progress) => updateRecordingUi(progress),
+  onComplete: (recording) => handleCompletedScreenRecording(recording),
+  onCancel: () => updateRecordingUi(),
+  onError: (err) => {
+    updateRecordingUi();
+    showBanner(`Screen recording failed: ${err?.message || String(err)}`, { level: 'warn' });
+  },
+});
+
+async function startOrStopScreenRecording(target = 'chat') {
+  closeAttachMenu();
+  if (screenRecorder.isRecording) {
+    await screenRecorder.stop('user').catch(() => {});
+    return;
+  }
+  if (screenRecorder.isActive) {
+    return;
+  }
+  const list = target === 'dispatch' ? dispatchAttachments : stagedAttachments;
+  if (list.length >= MAX_STAGED_ATTACHMENTS) {
+    const msg = `Up to ${MAX_STAGED_ATTACHMENTS} files can be attached per message.`;
+    if (target === 'dispatch') setFormStatus(els.dispatchJobStatus, msg, 'err');
+    else showBanner(msg, { level: 'warn' });
+    return;
+  }
+
+  try {
+    await screenRecorder.start({ target, includeAudio: true });
+  } catch (err) {
+    updateRecordingUi();
+    if (err?.code === 'cancelled') return;
+    const msg = `Could not start screen recording: ${err?.message || String(err)}`;
+    if (target === 'dispatch') setFormStatus(els.dispatchJobStatus, msg, 'err');
+    else showBanner(msg, { level: 'warn' });
   }
 }
 
@@ -891,10 +1084,24 @@ function renderTimeline() {
           img.alt = att.name || 'Attached image';
           img.title = `${att.name || 'image'} (${formatBytes(att.sizeBytes)})`;
           attWrap.appendChild(img);
+        } else if ((att.isVideo || isVideoMime(att.mimeType)) && att.thumbDataUrl) {
+          const wrap = document.createElement('span');
+          wrap.className = 'msg-att-video-wrap';
+          wrap.title = `${att.name || 'video'} (${formatBytes(att.sizeBytes)})`;
+          const img = document.createElement('img');
+          img.className = 'msg-att-thumb';
+          img.src = att.thumbDataUrl;
+          img.alt = att.name || 'Attached video';
+          const badge = document.createElement('span');
+          badge.className = 'msg-att-video-badge';
+          badge.textContent = att.durationMs ? formatRecordingDuration(att.durationMs) : 'VID';
+          wrap.append(img, badge);
+          attWrap.appendChild(wrap);
         } else {
           const pill = document.createElement('span');
           pill.className = 'msg-att-pill';
-          pill.textContent = `${att.name || 'file'} · ${formatBytes(att.sizeBytes)}`;
+          const durationPart = att.durationMs ? ` · ${formatRecordingDuration(att.durationMs)}` : '';
+          pill.textContent = `${att.name || 'file'}${durationPart} · ${formatBytes(att.sizeBytes)}`;
           attWrap.appendChild(pill);
         }
       }
@@ -4552,6 +4759,22 @@ els.captureTabMenuBtn?.addEventListener('click', () => {
   captureVisibleTabScreenshot();
 });
 
+els.recordScreenMenuBtn?.addEventListener('click', () => {
+  startOrStopScreenRecording('chat');
+});
+
+els.recordScreenChipBtn?.addEventListener('click', () => {
+  startOrStopScreenRecording('chat');
+});
+
+els.stopRecordingBtn?.addEventListener('click', () => {
+  screenRecorder.stop('user').catch(() => {});
+});
+
+els.cancelRecordingBtn?.addEventListener('click', () => {
+  screenRecorder.cancel();
+});
+
 els.fileUploadInput?.addEventListener('change', async () => {
   const files = Array.from(els.fileUploadInput.files || []);
   els.fileUploadInput.value = '';
@@ -4634,9 +4857,13 @@ els.chatTab?.addEventListener('drop', async (e) => {
   }
 });
 
-// Activity tab + Dispatch attachments (file picker + screenshot paste)
+// Activity tab + Dispatch attachments (file picker + screen recording + screenshot paste)
 els.dispatchAttachBtn?.addEventListener('click', () => {
   els.dispatchFileInput?.click();
+});
+
+els.dispatchRecordScreenBtn?.addEventListener('click', () => {
+  startOrStopScreenRecording('dispatch');
 });
 
 els.dispatchFileInput?.addEventListener('change', async () => {
@@ -4876,6 +5103,7 @@ window.addEventListener('beforeunload', () => {
   if (isPickingElement) {
     sendBgAction('stopElementPicker').catch(() => {});
   }
+  screenRecorder.cancel();
   micCapture.stop();
   playbackQueue.close();
   liveClient.close();
