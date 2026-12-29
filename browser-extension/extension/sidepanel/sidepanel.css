@@ -2340,6 +2340,134 @@ html[data-theme="light"] .drop-zone-overlay {
   gap: 6px;
 }
 
+.dispatch-attach-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+/* Screen Recording Strip & Controls */
+.recording-strip {
+  margin: 8px 12px 0;
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: var(--pax-danger-tint);
+  border: 1px solid var(--pax-danger-border);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.recording-strip-left {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.recording-strip-meta {
+  min-width: 0;
+}
+
+.rec-dot {
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--pax-danger);
+  box-shadow: 0 0 10px rgba(248, 113, 113, 0.85);
+  flex-shrink: 0;
+  animation: pax-rec-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes pax-rec-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.84);
+  }
+}
+
+.recording-state-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--pax-text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.recording-meta-sub {
+  font-size: 10px;
+  color: var(--pax-text-secondary);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+.recording-strip-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.context-chip-record[aria-pressed="true"] {
+  background: var(--pax-danger-tint);
+  border-color: var(--pax-danger-border);
+  color: var(--pax-danger-text);
+}
+
+.context-chip-record[aria-pressed="true"] .chip-dot {
+  background: var(--pax-danger);
+  box-shadow: 0 0 8px rgba(248, 113, 113, 0.8);
+  animation: pax-rec-pulse 1.2s ease-in-out infinite;
+}
+
+.staged-att-thumb-wrap {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+}
+
+.staged-att-video-tag {
+  position: absolute;
+  right: 2px;
+  bottom: 2px;
+  padding: 0 3px;
+  border-radius: 3px;
+  background: rgba(11, 15, 23, 0.82);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 7.5px;
+  font-weight: 700;
+  line-height: 1.3;
+  letter-spacing: 0.02em;
+}
+
+.msg-att-video-wrap {
+  position: relative;
+  display: inline-flex;
+  border-radius: 7px;
+  overflow: hidden;
+}
+
+.msg-att-video-badge {
+  position: absolute;
+  left: 4px;
+  bottom: 4px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: rgba(11, 15, 23, 0.84);
+  color: #f8fafc;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 9px;
+  font-weight: 700;
+}
+
 .msg-attachments {
   display: flex;
   flex-wrap: wrap;
