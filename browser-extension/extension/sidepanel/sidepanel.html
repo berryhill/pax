@@ -54,10 +54,26 @@
           <span class="rec-dot" aria-hidden="true"></span>
           <div class="recording-strip-meta">
             <div id="recordingStateLabel" class="recording-state-label">Recording screen...</div>
-            <div id="recordingMetaLabel" class="recording-meta-sub">00:00 · 0 B / 25.0 MB</div>
+            <div id="recordingMetaLabel" class="recording-meta-sub">00:00 · Mic · 0 B / 25.0 MB</div>
           </div>
         </div>
         <div class="recording-strip-actions">
+          <button
+            id="toggleRecMicBtn"
+            class="btn btn-secondary btn-sm"
+            type="button"
+            title="Mute or unmute microphone narration"
+          >
+            Mic On
+          </button>
+          <button
+            id="toggleRecDrawBtn"
+            class="btn btn-secondary btn-sm"
+            type="button"
+            title="Draw arrows, boxes, and freehand marks directly on the active browser tab"
+          >
+            Draw
+          </button>
           <button id="cancelRecordingBtn" class="btn btn-secondary btn-sm" type="button">Cancel</button>
           <button id="stopRecordingBtn" class="btn btn-danger btn-sm" type="button">Stop &amp; attach</button>
         </div>
@@ -146,10 +162,20 @@
               class="context-chip context-chip-record"
               type="button"
               aria-pressed="false"
-              title="Record your screen, a window, or a tab directly into Pax context (WebM)"
+              title="Record your screen, window, or tab with voice narration directly into Pax context (WebM)"
             >
               <span class="chip-dot"></span>
               <span id="recordScreenChipLabel" class="chip-prefix">Record screen</span>
+            </button>
+            <button
+              id="annotatePageBtn"
+              class="context-chip context-chip-draw"
+              type="button"
+              aria-pressed="false"
+              title="Draw freehand marks, arrows, boxes, and highlights directly on the active tab"
+            >
+              <span class="chip-dot"></span>
+              <span id="annotatePageLabel" class="chip-prefix">Draw</span>
             </button>
             <button
               id="syncChatGptBtn"
@@ -208,7 +234,10 @@
                   Capture visible tab
                 </button>
                 <button id="recordScreenMenuBtn" class="attach-menu-item" type="button" role="menuitem">
-                  Record screen / tab
+                  Record screen / tab (with mic)
+                </button>
+                <button id="annotatePageMenuBtn" class="attach-menu-item" type="button" role="menuitem">
+                  Draw on active tab
                 </button>
               </div>
               <input id="fileUploadInput" type="file" multiple class="hidden" aria-hidden="true" />

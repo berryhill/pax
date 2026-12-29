@@ -240,6 +240,8 @@ const els = {
   recordingStrip: document.getElementById('recordingStrip'),
   recordingStateLabel: document.getElementById('recordingStateLabel'),
   recordingMetaLabel: document.getElementById('recordingMetaLabel'),
+  toggleRecMicBtn: document.getElementById('toggleRecMicBtn'),
+  toggleRecDrawBtn: document.getElementById('toggleRecDrawBtn'),
   cancelRecordingBtn: document.getElementById('cancelRecordingBtn'),
   stopRecordingBtn: document.getElementById('stopRecordingBtn'),
 
@@ -249,6 +251,8 @@ const els = {
   pickElementLabel: document.getElementById('pickElementLabel'),
   recordScreenChipBtn: document.getElementById('recordScreenChipBtn'),
   recordScreenChipLabel: document.getElementById('recordScreenChipLabel'),
+  annotatePageBtn: document.getElementById('annotatePageBtn'),
+  annotatePageLabel: document.getElementById('annotatePageLabel'),
   pickedElementsBar: document.getElementById('pickedElementsBar'),
   pickedElementsList: document.getElementById('pickedElementsList'),
   clearPickedElementsBtn: document.getElementById('clearPickedElementsBtn'),
@@ -263,6 +267,7 @@ const els = {
   attachFilesMenuBtn: document.getElementById('attachFilesMenuBtn'),
   captureTabMenuBtn: document.getElementById('captureTabMenuBtn'),
   recordScreenMenuBtn: document.getElementById('recordScreenMenuBtn'),
+  annotatePageMenuBtn: document.getElementById('annotatePageMenuBtn'),
   fileUploadInput: document.getElementById('fileUploadInput'),
   chatInput: document.getElementById('chatInput'),
   voiceBtn: document.getElementById('voiceBtn'),
@@ -682,6 +687,67 @@ async function captureVisibleTabScreenshot() {
   }
 }
 
+let isAnnotatingPage = false;
+let annotatorStartedDuringRecording = false;
+let pendingMicGrantForRecording = false;
+
+function openMicPermissionTabForRecording() {
+  pendingMicGrantForRecording = true;
+  chrome.tabs.create({
+    url: chrome.runtime.getURL('sidepanel/mic-permission.html'),
+    active: true,
+  });
+}
+
+function renderAnnotatorButton() {
+  if (els.annotatePageBtn) {
+    els.annotatePageBtn.setAttribute('aria-pressed', isAnnotatingPage ? 'true' : 'false');
+  }
+  if (els.annotatePageLabel) {
+    els.annotatePageLabel.textContent = isAnnotatingPage ? 'Drawing...' : 'Draw';
+  }
+  if (els.annotatePageMenuBtn) {
+    els.annotatePageMenuBtn.textContent = isAnnotatingPage
+      ? 'Close drawing overlay'
+      : 'Draw on active tab';
+  }
+  if (els.toggleRecDrawBtn) {
+    els.toggleRecDrawBtn.textContent = isAnnotatingPage ? 'Drawing' : 'Draw';
+    els.toggleRecDrawBtn.classList.toggle('btn-rec-active', isAnnotatingPage);
+  }
+}
+
+async function togglePageAnnotator({ fromRecording = false } = {}) {
+  closeAttachMenu();
+  const res = await sendBgAction('togglePageAnnotator').catch((err) => ({
+    ok: false,
+    error: err?.message || String(err),
+  }));
+  if (!res?.ok) {
+    isAnnotatingPage = false;
+    annotatorStartedDuringRecording = false;
+    renderAnnotatorButton();
+    if (res?.error) {
+      showBanner(res.error, { level: 'warn' });
+    }
+    return;
+  }
+  isAnnotatingPage = Boolean(res.active);
+  annotatorStartedDuringRecording = Boolean(fromRecording && isAnnotatingPage);
+  renderAnnotatorButton();
+}
+
+function cleanupRecordingAnnotatorIfNeeded() {
+  if (annotatorStartedDuringRecording && isAnnotatingPage) {
+    annotatorStartedDuringRecording = false;
+    isAnnotatingPage = false;
+    renderAnnotatorButton();
+    sendBgAction('stopPageAnnotator').catch(() => {});
+  } else {
+    annotatorStartedDuringRecording = false;
+  }
+}
+
 function updateRecordingUi(progress = screenRecorder.getProgress()) {
   const state = progress?.state || screenRecorder.state;
   const isActive = state !== 'idle';
@@ -692,6 +758,15 @@ function updateRecordingUi(progress = screenRecorder.getProgress()) {
   const elapsedLabel = formatRecordingDuration(progress?.elapsedMs || 0);
   const sizeLabel = formatBytes(progress?.bytesRecorded || 0);
   const maxLabel = formatBytes(progress?.maxBytes || MAX_ATTACHMENT_BYTES);
+  const micStatus = progress?.micStatus || screenRecorder.micStatus || 'off';
+  const micLabel =
+    micStatus === 'active'
+      ? 'Mic'
+      : micStatus === 'muted'
+        ? 'Mic muted'
+        : micStatus === 'permission_required'
+          ? 'Mic blocked'
+          : 'No mic';
 
   if (els.recordingStrip) {
     els.recordingStrip.classList.toggle('hidden', !isActive);
@@ -709,7 +784,28 @@ function updateRecordingUi(progress = screenRecorder.getProgress()) {
   if (els.recordingMetaLabel) {
     els.recordingMetaLabel.textContent = isStarting
       ? 'Waiting for Chrome screen picker...'
-      : `${elapsedLabel} · ${sizeLabel} / ${maxLabel}`;
+      : `${elapsedLabel} · ${micLabel} · ${sizeLabel} / ${maxLabel}`;
+  }
+  if (els.toggleRecMicBtn) {
+    els.toggleRecMicBtn.classList.toggle('btn-rec-active', micStatus === 'active');
+    els.toggleRecMicBtn.classList.toggle('btn-rec-muted', micStatus === 'muted');
+    if (micStatus === 'active') {
+      els.toggleRecMicBtn.textContent = 'Mic On';
+      els.toggleRecMicBtn.disabled = isStarting || isStopping;
+      els.toggleRecMicBtn.title = 'Mute microphone narration';
+    } else if (micStatus === 'muted') {
+      els.toggleRecMicBtn.textContent = 'Mic Off';
+      els.toggleRecMicBtn.disabled = isStarting || isStopping;
+      els.toggleRecMicBtn.title = 'Unmute microphone narration';
+    } else if (micStatus === 'permission_required') {
+      els.toggleRecMicBtn.textContent = 'Enable Mic';
+      els.toggleRecMicBtn.disabled = isStarting || isStopping;
+      els.toggleRecMicBtn.title = 'Grant microphone permission in Chrome for voice narration';
+    } else {
+      els.toggleRecMicBtn.textContent = 'No Mic';
+      els.toggleRecMicBtn.disabled = true;
+      els.toggleRecMicBtn.title = 'No microphone available';
+    }
   }
   if (els.stopRecordingBtn) {
     els.stopRecordingBtn.disabled = isStarting || isStopping;
@@ -731,15 +827,17 @@ function updateRecordingUi(progress = screenRecorder.getProgress()) {
   if (els.recordScreenMenuBtn) {
     els.recordScreenMenuBtn.textContent = isRecording
       ? 'Stop recording & attach'
-      : 'Record screen / tab';
+      : 'Record screen / tab (with mic)';
   }
   if (els.dispatchRecordScreenBtn) {
     els.dispatchRecordScreenBtn.textContent =
       isRecording && target === 'dispatch' ? `Stop (${elapsedLabel})` : 'Record screen';
   }
+  renderAnnotatorButton();
 }
 
 async function handleCompletedScreenRecording(recording) {
+  cleanupRecordingAnnotatorIfNeeded();
   if (!recording) return;
   const target = recording.target === 'dispatch' ? 'dispatch' : 'chat';
   const list = target === 'dispatch' ? dispatchAttachments : stagedAttachments;
@@ -807,8 +905,12 @@ const screenRecorder = new ScreenRecorder({
   onStateChange: (_state, progress) => updateRecordingUi(progress),
   onProgress: (progress) => updateRecordingUi(progress),
   onComplete: (recording) => handleCompletedScreenRecording(recording),
-  onCancel: () => updateRecordingUi(),
+  onCancel: () => {
+    cleanupRecordingAnnotatorIfNeeded();
+    updateRecordingUi();
+  },
   onError: (err) => {
+    cleanupRecordingAnnotatorIfNeeded();
     updateRecordingUi();
     showBanner(`Screen recording failed: ${err?.message || String(err)}`, { level: 'warn' });
   },
@@ -832,7 +934,18 @@ async function startOrStopScreenRecording(target = 'chat') {
   }
 
   try {
-    await screenRecorder.start({ target, includeAudio: true });
+    const startInfo = await screenRecorder.start({
+      target,
+      includeAudio: true,
+      includeMic: true,
+    });
+    if (startInfo?.micStatus === 'permission_required') {
+      showBanner('Recording screen without microphone — grant mic access to narrate recordings.', {
+        level: 'warn',
+        actionLabel: 'Enable Mic',
+        onAction: () => openMicPermissionTabForRecording(),
+      });
+    }
   } catch (err) {
     updateRecordingUi();
     if (err?.code === 'cancelled') return;
@@ -4767,6 +4880,26 @@ els.recordScreenChipBtn?.addEventListener('click', () => {
   startOrStopScreenRecording('chat');
 });
 
+els.annotatePageBtn?.addEventListener('click', () => {
+  togglePageAnnotator({ fromRecording: screenRecorder.isRecording });
+});
+
+els.annotatePageMenuBtn?.addEventListener('click', () => {
+  togglePageAnnotator({ fromRecording: screenRecorder.isRecording });
+});
+
+els.toggleRecMicBtn?.addEventListener('click', () => {
+  if (screenRecorder.micStatus === 'permission_required') {
+    openMicPermissionTabForRecording();
+    return;
+  }
+  screenRecorder.toggleMicMuted();
+});
+
+els.toggleRecDrawBtn?.addEventListener('click', () => {
+  togglePageAnnotator({ fromRecording: true });
+});
+
 els.stopRecordingBtn?.addEventListener('click', () => {
   screenRecorder.stop('user').catch(() => {});
 });
@@ -5069,15 +5202,27 @@ function connectBackgroundPort() {
       } else if (msg?.type === 'pickerState') {
         isPickingElement = Boolean(msg.active);
         renderPickerButton();
+      } else if (msg?.type === 'annotatorState') {
+        isAnnotatingPage = Boolean(msg.active);
+        if (!isAnnotatingPage) annotatorStartedDuringRecording = false;
+        renderAnnotatorButton();
       } else if (msg?.type === 'elementPicked' && msg.element) {
         attachPickedElement(msg.element, { multi: Boolean(msg.multi) });
       } else if (msg?.type === 'pickerError' && msg.error) {
         isPickingElement = false;
         renderPickerButton();
         showBanner(msg.error, { level: 'warn' });
-      } else if (msg?.type === 'micPermissionGranted' && pendingVoiceAfterMicGrant) {
-        pendingVoiceAfterMicGrant = false;
-        startVoiceSession();
+      } else if (msg?.type === 'micPermissionGranted') {
+        if (pendingVoiceAfterMicGrant) {
+          pendingVoiceAfterMicGrant = false;
+          startVoiceSession();
+        }
+        if (pendingMicGrantForRecording) {
+          pendingMicGrantForRecording = false;
+          showBanner('Microphone enabled — your next screen recording will include voice narration!', {
+            level: 'info',
+          });
+        }
       }
     });
     port.onDisconnect.addListener(() => {
@@ -5102,6 +5247,9 @@ window.addEventListener('beforeunload', () => {
   }
   if (isPickingElement) {
     sendBgAction('stopElementPicker').catch(() => {});
+  }
+  if (isAnnotatingPage) {
+    sendBgAction('stopPageAnnotator').catch(() => {});
   }
   screenRecorder.cancel();
   micCapture.stop();

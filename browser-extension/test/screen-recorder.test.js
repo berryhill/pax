@@ -64,6 +64,27 @@ function createMockStream() {
     getStoppedCount: () => stoppedCount,
     getTracks: () => [videoTrack, audioTrack],
     getVideoTracks: () => [videoTrack],
+    getAudioTracks: () => [audioTrack],
+  };
+}
+
+function createMockMicStream() {
+  let stopped = 0;
+  const micTrack = {
+    kind: 'audio',
+    enabled: true,
+    stopped: false,
+    stop() {
+      this.stopped = true;
+      stopped += 1;
+    },
+  };
+  return {
+    micTrack,
+    getStoppedCount: () => stopped,
+    getTracks: () => [micTrack],
+    getVideoTracks: () => [],
+    getAudioTracks: () => [micTrack],
   };
 }
 
@@ -386,21 +407,141 @@ test('ScreenRecorder auto-stops at size cap and duration cap, and cancel discard
   assert.equal(stream3.getStoppedCount(), 2);
 });
 
-test('sidepanel HTML and JS expose screen recording controls cleanly without inline handlers', () => {
+test('ScreenRecorder captures microphone narration, mixes with display audio, supports live mute, and falls back when mic is blocked', async () => {
+  const displayStream = createMockStream();
+  const micStream = createMockMicStream();
+  const MockMR = createMockMediaRecorderClass();
+
+  let resumed = false;
+  let closed = false;
+  const mixedTrack = { kind: 'audio', id: 'mixed-audio' };
+  let gainNodeRef = null;
+  let connectedSources = 0;
+
+  class MockAudioContext {
+    constructor() {
+      this.state = 'suspended';
+    }
+    resume() {
+      resumed = true;
+      this.state = 'running';
+      return Promise.resolve();
+    }
+    createMediaStreamDestination() {
+      return {
+        stream: {
+          getAudioTracks: () => [mixedTrack],
+          getTracks: () => [mixedTrack],
+        },
+      };
+    }
+    createMediaStreamSource(_stream) {
+      connectedSources += 1;
+      return {
+        connect(target) {
+          return target;
+        },
+      };
+    }
+    createGain() {
+      gainNodeRef = {
+        gain: { value: 1 },
+        connect(target) {
+          return target;
+        },
+      };
+      return gainNodeRef;
+    }
+    close() {
+      closed = true;
+      return Promise.resolve();
+    }
+  }
+
+  const recorder = new ScreenRecorder({
+    mediaDevices: {
+      getDisplayMedia: async () => displayStream,
+      getUserMedia: async () => micStream,
+    },
+    MediaRecorderCtor: MockMR,
+    AudioContextCtor: MockAudioContext,
+    setIntervalImpl: () => 55,
+    clearIntervalImpl: () => {},
+  });
+
+  const started = await recorder.start({ target: 'chat', includeAudio: true, includeMic: true });
+  assert.equal(started.micActive, true);
+  assert.equal(started.micStatus, 'active');
+  assert.equal(resumed, true);
+  assert.equal(connectedSources, 2);
+
+  // Verify MediaRecorder received the video track + mixed audio track
+  const recStream = MockMR.instances[0].stream;
+  assert.equal(recStream.getVideoTracks().length, 1);
+  assert.deepEqual(recStream.getAudioTracks(), [mixedTrack]);
+
+  // Live mute / unmute toggles both track.enabled and Web Audio gain
+  assert.equal(recorder.toggleMicMuted(), true);
+  assert.equal(recorder.micStatus, 'muted');
+  assert.equal(micStream.micTrack.enabled, false);
+  assert.equal(gainNodeRef.gain.value, 0);
+
+  assert.equal(recorder.toggleMicMuted(), false);
+  assert.equal(recorder.micStatus, 'active');
+  assert.equal(micStream.micTrack.enabled, true);
+  assert.equal(gainNodeRef.gain.value, 1);
+
+  MockMR.instances[0].emitChunk(new Uint8Array([1, 2, 3, 4]));
+  const rec = await recorder.stop('user');
+  assert.equal(rec.hasMicAudio, true);
+  assert.equal(micStream.getStoppedCount(), 1);
+  assert.equal(displayStream.getStoppedCount(), 2);
+  assert.equal(closed, true);
+
+  // Mic permission denied should NOT abort screen recording; reports micStatus='permission_required'
+  const displayStream2 = createMockStream();
+  const fallbackRecorder = new ScreenRecorder({
+    mediaDevices: {
+      getDisplayMedia: async () => displayStream2,
+      getUserMedia: async () => {
+        const err = new Error('Permission denied');
+        err.name = 'NotAllowedError';
+        throw err;
+      },
+    },
+    MediaRecorderCtor: MockMR,
+    setIntervalImpl: () => 56,
+    clearIntervalImpl: () => {},
+  });
+
+  const info2 = await fallbackRecorder.start({ includeMic: true });
+  assert.equal(info2.micActive, false);
+  assert.equal(info2.micStatus, 'permission_required');
+  assert.equal(fallbackRecorder.isRecording, true);
+  fallbackRecorder.cancel();
+});
+
+test('sidepanel HTML and JS expose screen recording, mic narration, and draw controls cleanly without inline handlers', () => {
   const html = fs.readFileSync(SIDEPANEL_HTML_PATH, 'utf8');
   const js = fs.readFileSync(SIDEPANEL_JS_PATH, 'utf8');
 
   assert.match(html, /id="recordingStrip"/);
   assert.match(html, /id="recordingStateLabel"/);
   assert.match(html, /id="recordingMetaLabel"/);
+  assert.match(html, /id="toggleRecMicBtn"/);
+  assert.match(html, /id="toggleRecDrawBtn"/);
   assert.match(html, /id="stopRecordingBtn"/);
   assert.match(html, /id="cancelRecordingBtn"/);
   assert.match(html, /id="recordScreenChipBtn"/);
   assert.match(html, /id="recordScreenMenuBtn"/);
+  assert.match(html, /id="annotatePageBtn"/);
+  assert.match(html, /id="annotatePageMenuBtn"/);
   assert.match(html, /id="dispatchRecordScreenBtn"/);
   assert.doesNotMatch(html, /\son[a-z]+\s*=/i);
 
   assert.match(js, /from '\.\/lib\/screen-recorder\.js'/);
   assert.match(js, /startOrStopScreenRecording/);
+  assert.match(js, /togglePageAnnotator/);
+  assert.match(js, /screenRecorder\.toggleMicMuted\(\)/);
   assert.match(js, /screenRecorder\.cancel\(\)/);
 });
