@@ -11,7 +11,10 @@ export const TEXT_MODEL_PRESETS = Object.freeze([
   'gemini-3.1-pro',
   'gemini-2.5-flash',
 ]);
-export const DEFAULT_MAX_TOOL_ITERATIONS = 8;
+export const DEFAULT_MAX_TOOL_ITERATIONS = 25;
+
+const FINAL_ITERATION_WRAP_UP_INSTRUCTION =
+  'You have reached the tool call limit for this turn. Do not call any more tools. Provide a clear, concise final response summarizing what you completed or discovered so far and any remaining next steps if the task is not finished.';
 
 const EXCLUDED_TEXT_MODEL_RE =
   /(embedding|imagen|veo|tts|aqa|native-audio|live|robotics|computer-use|image-generation|bisociative)/i;
@@ -284,6 +287,34 @@ function ensurePlainObjectResponse(value) {
   return { result: value === undefined ? null : value };
 }
 
+function canonicalizeForKey(value) {
+  if (value === null || typeof value !== 'object') {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map(canonicalizeForKey).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${canonicalizeForKey(value[k])}`).join(',')}}`;
+}
+
+function buildMaxIterationsFallbackText(toolRecords = []) {
+  const count = Array.isArray(toolRecords) ? toolRecords.length : 0;
+  if (count === 0) {
+    return 'Reached maximum tool iterations before a final response was produced.';
+  }
+  const seenTools = [];
+  for (const rec of toolRecords) {
+    if (rec?.name && !seenTools.includes(rec.name)) {
+      seenTools.push(rec.name);
+    }
+  }
+  const shown = seenTools.slice(0, 5).join(', ');
+  const extra = seenTools.length > 5 ? `, +${seenTools.length - 5} more` : '';
+  const toolsNote = shown ? ` (${shown}${extra})` : '';
+  return `Reached the tool-step limit after ${count} tool ${count === 1 ? 'call' : 'calls'}${toolsNote} before a final response was produced. Reply "continue" to keep going.`;
+}
+
 /**
  * Execute a turn-based Gemini `generateContent` conversation with an iterative
  * MCP tool-calling loop.
@@ -323,8 +354,16 @@ export async function runTurnBasedChat({
   let contents = appendUserTurn(Array.isArray(history) ? history : [], promptText, inlineParts);
   const toolRecords = [];
   let lastText = '';
+  let finalIterationText = '';
+  let lastErrorSig = '';
+  let consecutiveIdenticalErrors = 0;
 
   const limit = Math.max(1, Number(maxIterations) || DEFAULT_MAX_TOOL_ITERATIONS);
+  const baseSystemInstruction =
+    systemInstruction && String(systemInstruction).trim()
+      ? String(systemInstruction).trim()
+      : '';
+  const hasTools = Array.isArray(tools) && tools.length > 0;
 
   for (let iteration = 1; iteration <= limit; iteration += 1) {
     if (signal?.aborted) {
@@ -333,16 +372,33 @@ export async function runTurnBasedChat({
       throw abortErr;
     }
 
+    const isFinalIteration = iteration === limit;
+    const needsFinalWrapUp = isFinalIteration && toolRecords.length > 0;
+
     const requestBody = {
       contents,
     };
-    if (systemInstruction && String(systemInstruction).trim()) {
+    const effectiveSystemInstruction = needsFinalWrapUp
+      ? [baseSystemInstruction, FINAL_ITERATION_WRAP_UP_INSTRUCTION].filter(Boolean).join('\n\n')
+      : baseSystemInstruction;
+    if (effectiveSystemInstruction) {
       requestBody.systemInstruction = {
-        parts: [{ text: String(systemInstruction).trim() }],
+        parts: [{ text: effectiveSystemInstruction }],
       };
     }
-    if (Array.isArray(tools) && tools.length > 0 && iteration < limit) {
-      requestBody.tools = tools;
+    if (hasTools) {
+      if (!isFinalIteration) {
+        requestBody.tools = tools;
+      } else if (toolRecords.length > 0) {
+        // Keep tool declarations present for functionCall/functionResponse history
+        // while explicitly prohibiting new function calls so Gemini produces a final answer.
+        requestBody.tools = tools;
+        requestBody.toolConfig = {
+          functionCallingConfig: {
+            mode: 'NONE',
+          },
+        };
+      }
     }
 
     const res = await invokeFetch(fetchImpl, endpoint, {
@@ -374,8 +430,12 @@ export async function runTurnBasedChat({
     const textParts = parts
       .filter((part) => !part?.thought && typeof part?.text === 'string' && part.text.length > 0)
       .map((part) => part.text);
-    if (textParts.length > 0) {
-      lastText = textParts.join('\n').trim();
+    const currentText = textParts.join('\n').trim();
+    if (currentText) {
+      lastText = currentText;
+      if (isFinalIteration) {
+        finalIterationText = currentText;
+      }
     }
 
     const functionCalls = parts
@@ -391,18 +451,29 @@ export async function runTurnBasedChat({
 
     if (functionCalls.length === 0) {
       const finishReason = candidate?.finishReason;
-      if (!lastText && finishReason && finishReason !== 'STOP') {
-        lastText = `(No response returned — finishReason: ${finishReason})`;
+      let finalText = currentText || lastText;
+      if (!finalText && finishReason && finishReason !== 'STOP') {
+        finalText = `(No response returned — finishReason: ${finishReason})`;
+      }
+      if (!finalText && needsFinalWrapUp) {
+        finalText = buildMaxIterationsFallbackText(toolRecords);
       }
       return {
-        text: lastText,
+        text: finalText,
         toolCalls: toolRecords,
         iterations: iteration,
+        reachedMaxIterations: needsFinalWrapUp,
       };
     }
 
     if (typeof onToolCall !== 'function') {
       throw new Error(`Model requested tool '${functionCalls[0].name}', but no tool executor is connected.`);
+    }
+
+    // Do not execute new tool calls on the final wrap-up iteration since there
+    // is no subsequent model turn to consume their results.
+    if (isFinalIteration) {
+      break;
     }
 
     // Preserve exact model content parts (including any thoughtSignature metadata)
@@ -412,6 +483,7 @@ export async function runTurnBasedChat({
     });
 
     const responseParts = [];
+    const responseImageParts = [];
     for (const call of functionCalls) {
       if (signal?.aborted) {
         const abortErr = new Error('Generation stopped');
@@ -459,6 +531,19 @@ export async function runTurnBasedChat({
         resultText = JSON.stringify(responseObj);
       }
 
+      if (isError) {
+        const errSig = `${call.name}|${canonicalizeForKey(call.args)}|${resultText.slice(0, 300)}`;
+        if (errSig === lastErrorSig) {
+          consecutiveIdenticalErrors += 1;
+        } else {
+          lastErrorSig = errSig;
+          consecutiveIdenticalErrors = 1;
+        }
+      } else {
+        lastErrorSig = '';
+        consecutiveIdenticalErrors = 0;
+      }
+
       const record = {
         name: call.name,
         args: call.args,
@@ -476,15 +561,24 @@ export async function runTurnBasedChat({
         }
       }
 
+      const modelResponseObj =
+        isError && consecutiveIdenticalErrors >= 3
+          ? {
+              ...responseObj,
+              retryWarning:
+                'This exact tool call failed multiple times consecutively with the same error. Do not repeat it verbatim; try a different approach or explain the issue to the user.',
+            }
+          : responseObj;
+
       responseParts.push({
         functionResponse: {
           ...(call.id ? { id: call.id } : {}),
           name: call.name,
-          response: responseObj,
+          response: modelResponseObj,
         },
       });
       for (const img of inlineImages) {
-        responseParts.push({
+        responseImageParts.push({
           inlineData: {
             mimeType: img.mimeType,
             data: img.data,
@@ -495,13 +589,21 @@ export async function runTurnBasedChat({
 
     contents.push({
       role: 'user',
-      parts: responseParts,
+      parts: [...responseParts, ...responseImageParts],
     });
   }
 
+  const fallbackText = buildMaxIterationsFallbackText(toolRecords);
+  const text = finalIterationText
+    ? finalIterationText
+    : lastText
+      ? `${lastText}\n\n${fallbackText}`
+      : fallbackText;
+
   return {
-    text: lastText || 'Reached maximum tool iterations before a final response was produced.',
+    text,
     toolCalls: toolRecords,
     iterations: limit,
+    reachedMaxIterations: true,
   };
 }

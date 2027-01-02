@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  DEFAULT_MAX_TOOL_ITERATIONS,
   DEFAULT_TEXT_MODEL,
   fetchAvailableTextModels,
   filterAndSortGeminiTextModels,
@@ -319,4 +320,237 @@ test('fetchAvailableTextModels fetches and filters v1beta/models cleanly', async
     res.models.map((m) => m.id),
     ['gemini-4-hydrogen', 'gemini-3.5-flash-lite']
   );
+});
+
+test('DEFAULT_MAX_TOOL_ITERATIONS supports multi-step tool chains beyond 8 iterations', async () => {
+  assert.ok(DEFAULT_MAX_TOOL_ITERATIONS >= 20);
+
+  let turn = 0;
+  let toolExecCount = 0;
+  const fetchImpl = async () => {
+    turn += 1;
+    if (turn <= 10) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ functionCall: { name: 'browser_command', args: { step: turn } } }],
+                },
+              },
+            ],
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: 'Completed all 10 browser steps.' }] },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+    };
+  };
+
+  const res = await runTurnBasedChat({
+    apiKey: 'fake-key',
+    userMessage: 'Run a 10-step workflow',
+    tools: [{ functionDeclarations: [{ name: 'browser_command', description: 'Run browser command' }] }],
+    fetchImpl,
+    onToolCall: async ({ args }) => {
+      toolExecCount += 1;
+      return { isError: false, response: { ok: true, step: args.step } };
+    },
+  });
+
+  assert.equal(toolExecCount, 10);
+  assert.equal(res.iterations, 11);
+  assert.equal(res.reachedMaxIterations, false);
+  assert.equal(res.text, 'Completed all 10 browser steps.');
+});
+
+test('runTurnBasedChat enforces functionCallingConfig mode NONE and wrap-up instruction on final iteration', async () => {
+  const requests = [];
+  const tools = [{ functionDeclarations: [{ name: 'browser_inspect', description: 'Inspect tab' }] }];
+
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    if (requests.length < 3) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ functionCall: { name: 'browser_inspect', args: { pass: requests.length } } }],
+                },
+              },
+            ],
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: {
+                role: 'model',
+                parts: [{ text: 'Summary of the 2 inspections completed so far.' }],
+              },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+    };
+  };
+
+  let execCount = 0;
+  const res = await runTurnBasedChat({
+    apiKey: 'fake-key',
+    systemInstruction: 'You are Pax.',
+    userMessage: 'Inspect repeatedly',
+    tools,
+    maxIterations: 3,
+    fetchImpl,
+    onToolCall: async () => {
+      execCount += 1;
+      return { isError: false, response: { ok: true, pass: execCount } };
+    },
+  });
+
+  assert.equal(requests.length, 3);
+  assert.equal(execCount, 2);
+  assert.equal(res.reachedMaxIterations, true);
+  assert.equal(res.text, 'Summary of the 2 inspections completed so far.');
+
+  // Earlier iterations allow tools normally without toolConfig override
+  assert.deepEqual(requests[0].tools, tools);
+  assert.equal(requests[0].toolConfig, undefined);
+  assert.deepEqual(requests[1].tools, tools);
+  assert.equal(requests[1].toolConfig, undefined);
+
+  // Final iteration keeps tools for history validity, sets mode NONE, and adds wrap-up guidance
+  assert.deepEqual(requests[2].tools, tools);
+  assert.deepEqual(requests[2].toolConfig, { functionCallingConfig: { mode: 'NONE' } });
+  const finalSys = requests[2].systemInstruction.parts[0].text;
+  assert.match(finalSys, /You are Pax\./);
+  assert.match(finalSys, /Do not call any more tools/i);
+});
+
+test('runTurnBasedChat skips executing tool calls on final iteration and returns actionable fallback if model ignores mode NONE', async () => {
+  let execCount = 0;
+  const fetchImpl = async () => ({
+    ok: true,
+    status: 200,
+    text: async () =>
+      JSON.stringify({
+        candidates: [
+          {
+            content: {
+              role: 'model',
+              parts: [{ functionCall: { name: 'browser_inspect', args: {} } }],
+            },
+          },
+        ],
+      }),
+  });
+
+  const res = await runTurnBasedChat({
+    apiKey: 'fake-key',
+    userMessage: 'Inspect',
+    tools: [{ functionDeclarations: [{ name: 'browser_inspect', description: 'Inspect' }] }],
+    maxIterations: 3,
+    fetchImpl,
+    onToolCall: async () => {
+      execCount += 1;
+      return { isError: false, response: { ok: true } };
+    },
+  });
+
+  assert.equal(execCount, 2);
+  assert.equal(res.toolCalls.length, 2);
+  assert.equal(res.iterations, 3);
+  assert.equal(res.reachedMaxIterations, true);
+  assert.match(res.text, /2 tool calls \(browser_inspect\)/);
+  assert.match(res.text, /continue/i);
+});
+
+test('runTurnBasedChat injects retryWarning after 3 consecutive identical tool errors without mutating toolCalls record', async () => {
+  const requests = [];
+  let callNum = 0;
+
+  const fetchImpl = async (_url, init) => {
+    const body = JSON.parse(init.body);
+    requests.push(body);
+    callNum += 1;
+    if (callNum <= 3) {
+      return {
+        ok: true,
+        status: 200,
+        text: async () =>
+          JSON.stringify({
+            candidates: [
+              {
+                content: {
+                  role: 'model',
+                  parts: [{ functionCall: { name: 'browser_command', args: { method: 'dom.click', selector: '#missing' } } }],
+                },
+              },
+            ],
+          }),
+      };
+    }
+    return {
+      ok: true,
+      status: 200,
+      text: async () =>
+        JSON.stringify({
+          candidates: [
+            {
+              content: { role: 'model', parts: [{ text: 'Could not find #missing on the page.' }] },
+              finishReason: 'STOP',
+            },
+          ],
+        }),
+    };
+  };
+
+  const res = await runTurnBasedChat({
+    apiKey: 'fake-key',
+    userMessage: 'Click #missing',
+    tools: [{ functionDeclarations: [{ name: 'browser_command', description: 'Browser command' }] }],
+    maxIterations: 6,
+    fetchImpl,
+    onToolCall: async () => ({
+      isError: true,
+      response: { error: 'Element not found: #missing' },
+      text: '{"error":"Element not found: #missing"}',
+    }),
+  });
+
+  assert.equal(res.text, 'Could not find #missing on the page.');
+  assert.equal(res.toolCalls.length, 3);
+  assert.equal(res.toolCalls[2].response.retryWarning, undefined);
+
+  // 2nd request carries 1st error (no retryWarning); 4th request carries 3rd identical error with retryWarning
+  const firstFnResp = requests[1].contents[requests[1].contents.length - 1].parts[0].functionResponse.response;
+  assert.equal(firstFnResp.retryWarning, undefined);
+  const thirdFnResp = requests[3].contents[requests[3].contents.length - 1].parts[0].functionResponse.response;
+  assert.match(thirdFnResp.retryWarning, /failed multiple times consecutively/i);
 });
